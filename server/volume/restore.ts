@@ -1,15 +1,13 @@
 // 数据卷恢复：pg_restore 到目标库 + 强制 manifest 校验
-// 设计契约：docs/product/Stock_策略演进系统_产品方案_v2.0.md §九
+// 本分支不携带迁移、启动不跑 DDL：目标库必须已经具备现有表结构。
 // 流程：读取并校验 manifest（sha256 防篡改）→ 目标库建 schema → pg_restore →
 // 强制校验 manifest vs 库内计数（不一致列出差异并抛错，不静默通过）→ 写 volume_snapshot 恢复记录。
-// 默认模式要求目标库为空库（pg_restore 全量恢复 schema+数据，随后 runMigrations 补齐更新迁移）；
-// --data-only 模式先 db:migrate 建 schema，再 pg_restore --data-only --disable-triggers。
+// --data-only 模式只恢复数据，要求目标库已有 schema。
 import fs from "node:fs/promises";
 import path from "node:path";
 import pg from "pg";
 import { PROJECT_ROOT } from "../config.js";
 import { createPool } from "../db/client.js";
-import { runMigrations } from "../db/migrate.js";
 import { findPgTool, runPgRestore, serverMajorVersion, type PgTool } from "./export.js";
 import { manifestSha256, verifyManifest, type VolumeManifest } from "./manifest.js";
 
@@ -58,7 +56,7 @@ export async function readManifest(dumpPath: string): Promise<VolumeManifest> {
 
 /**
  * 恢复数据卷并强制校验。任一校验失败抛错（message 含差异清单），由 CLI 非零退出。
- * 成功后写 volume_snapshot(kind='manual') 恢复记录（在校验之后，不影响对账）。
+ * 按传入模式执行：data-only 恢复要求目标库已有结构；全量恢复要求空库。
  */
 export async function restoreVolume(opts: {
   dumpPath: string;
@@ -76,7 +74,7 @@ export async function restoreVolume(opts: {
     const tool = findPgTool("pg_restore", major);
     if (!tool) {
       throw new Error(
-        `pg_restore 不可用：本机无主版本 ${major} 的 pg_restore，docker compose postgres 容器也不可用`,
+        `pg_restore 不可用：请安装 PostgreSQL ${major} 的本机工具或显式设置 WORKBENCH_PG_TOOL=docker:<容器名>`,
       );
     }
     const reg = await pool.query<{ exists: boolean }>(
@@ -84,17 +82,17 @@ export async function restoreVolume(opts: {
     );
     const hasSchema = reg.rows[0]?.exists ?? false;
     if (dataOnly) {
-      await runMigrations(pool);
+      if (!hasSchema) {
+        throw new Error("目标库缺少表结构：请接入已具备现行结构的实例");
+      }
       await runPgRestore(tool, opts.targetUrl, dumpPath, { dataOnly: true });
     } else {
       if (hasSchema) {
         throw new Error(
-          "目标库已存在 schema：请换一个空库，或显式使用 --data-only（先迁移建 schema 再仅恢复数据）",
+          "目标库已存在 schema：请换一个空库，或显式使用 --data-only（仅恢复数据）",
         );
       }
       await runPgRestore(tool, opts.targetUrl, dumpPath, { dataOnly: false });
-      // 快照之后新增的迁移在此补齐（幂等）
-      await runMigrations(pool);
     }
 
     const diffs = await verifyManifest(pool, manifest);

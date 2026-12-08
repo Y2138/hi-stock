@@ -1,10 +1,21 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="warm">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f97316'/%3E%3Cpath d='M15 42l10-11 8 7 16-18' fill='none' stroke='white' stroke-width='6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
-  <title>Stock 策略演进系统</title>
+  <title>资产配置与投资研究工作台</title>
+  <script>
+    // 首屏前定主题，避免明暗切换闪烁（DESIGN.md §6.1）：本地选择优先，否则跟随系统
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("hs_theme"); } catch (error) {}
+      var theme = saved === "dark" || saved === "light"
+        ? saved
+        : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
 </head>
 <body>
   <div id="app"></div>

@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>期货行情交互原型（示例数据）</title>
+<style>
+:root{
+  --hs-bg-canvas:#F5F2EB;--hs-bg-sidebar:#EDE9E0;--hs-bg-topbar:#F9F7F2;--hs-bg-surface:#FFFFFF;--hs-bg-surface-hover:#FAF8F4;--hs-bg-inset:#F7F4ED;--hs-bg-popover:#FFFFFF;
+  --hs-border-subtle:#E4DED3;--hs-border-strong:#C9C1B3;--hs-text-primary:#1B1916;--hs-text-secondary:#534D44;--hs-text-muted:#7E766B;
+  --hs-accent:#B4530F;--hs-accent-soft:#FAEDE3;--hs-accent-border:#E6BD9E;--hs-accent-text:#96430A;
+  --hs-market-up:#C63628;--hs-market-up-fill:rgba(198,54,40,.08);--hs-market-down:#1A7A50;--hs-market-down-fill:rgba(26,122,80,.08);
+  --hs-status-warn:#9E6309;--hs-status-danger:#B83226;--hs-status-ok:#1F7A52;--hs-chart-ref:rgba(27,25,22,.24);--hs-chart-grid:rgba(27,25,22,.06);
+}
+[data-theme="dark"]{
+  --hs-bg-canvas:#101214;--hs-bg-sidebar:#14171A;--hs-bg-topbar:#121518;--hs-bg-surface:#16191D;--hs-bg-surface-hover:#1C2026;--hs-bg-inset:#111417;--hs-bg-popover:#1B1F24;
+  --hs-border-subtle:rgba(255,255,255,.08);--hs-border-strong:rgba(255,255,255,.18);--hs-text-primary:#F2F5F8;--hs-text-secondary:#A6B0BC;--hs-text-muted:#757E89;
+  --hs-accent:#E59A4B;--hs-accent-soft:rgba(229,154,75,.14);--hs-accent-border:rgba(229,154,75,.38);--hs-accent-text:#F4C488;
+  --hs-market-up:#F0685A;--hs-market-up-fill:rgba(240,104,90,.14);--hs-market-down:#39B980;--hs-market-down-fill:rgba(57,185,128,.14);
+  --hs-status-warn:#E5A93B;--hs-status-danger:#F0685A;--hs-status-ok:#3FB97C;--hs-chart-ref:rgba(255,255,255,.24);--hs-chart-grid:rgba(255,255,255,.05);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--hs-bg-canvas);color:var(--hs-text-primary);font:13px/1.62 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;font-feature-settings:"tnum";transition:background-color 160ms ease,color 160ms ease}
+.num{font-variant-numeric:tabular-nums;font-feature-settings:"tnum"}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,Monaco,Consolas,monospace}
+h1,h2,h3,p{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--hs-accent);outline-offset:2px}
+.small{font-size:12px;color:var(--hs-text-secondary)}
+.muted{color:var(--hs-text-muted);font-size:11.5px}
+.code{font-family:ui-monospace,"SF Mono",Menlo,Monaco,Consolas,monospace;font-size:11.5px;color:var(--hs-text-muted)}
+.card{background:var(--hs-bg-surface);border:1px solid var(--hs-border-subtle);border-radius:10px}
+.inset{background:var(--hs-bg-inset);border-radius:7px}
+.badge{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:10.5px;line-height:1.6;border:1px solid var(--hs-border-subtle);color:var(--hs-text-secondary)}
+.badge.accent{background:var(--hs-accent-soft);border-color:var(--hs-accent-border);color:var(--hs-accent-text)}
+.badge.warn{border-color:var(--hs-status-warn);color:var(--hs-status-warn)}
+.badge.ok{border-color:var(--hs-status-ok);color:var(--hs-status-ok)}
+.badge.danger{border-color:var(--hs-status-danger);color:var(--hs-status-danger)}
+.up{color:var(--hs-market-up)}.down{color:var(--hs-market-down)}
+.row{display:flex;align-items:center;gap:8px;min-width:0}
+.spread{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+
+/* 原型提示条（非产品元素，仅评审用） */
+.proto{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 14px;background:var(--hs-accent-soft);border-bottom:1px solid var(--hs-accent-border);font-size:11.5px;color:var(--hs-accent-text)}
+.proto .tag{font-weight:600;letter-spacing:.04em}
+.proto button{border:1px solid var(--hs-accent-border);border-radius:999px;padding:2px 9px;font-size:11px}
+.proto button[aria-pressed="true"]{background:var(--hs-accent);color:var(--hs-bg-canvas);border-color:var(--hs-accent)}
+.proto .grow{margin-left:auto}
+
+.shell{display:grid;grid-template-columns:206px minmax(0,1fr);min-height:calc(100vh - 34px)}
+.rail{background:var(--hs-bg-sidebar);border-right:1px solid var(--hs-border-subtle);padding:12px 10px;display:flex;flex-direction:column;gap:14px}
+.brand{display:flex;align-items:center;gap:8px;padding:2px 6px 10px;border-bottom:1px solid var(--hs-border-subtle)}
+.brand b{font-size:13.5px;letter-spacing:.01em}
+.brand span{font-size:10px;color:var(--hs-text-muted);letter-spacing:.06em}
+.navgroup{display:flex;flex-direction:column;gap:2px}
+.navlabel{font-size:10.5px;letter-spacing:.08em;color:var(--hs-text-muted);padding:0 6px 4px}
+.navitem{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:7px;color:var(--hs-text-secondary);font-size:12.5px;text-align:left}
+.navitem:hover{background:var(--hs-bg-surface-hover);color:var(--hs-text-primary)}
+.navitem[aria-current="page"]{background:var(--hs-accent-soft);color:var(--hs-accent-text);font-weight:600;box-shadow:inset 2px 0 0 var(--hs-accent)}
+.navitem.disabled{opacity:.45;cursor:not-allowed}
+.railfoot{margin-top:auto;display:flex;flex-direction:column;gap:8px;padding:10px 6px 2px;border-top:1px solid var(--hs-border-subtle)}
+.seg{display:inline-flex;border:1px solid var(--hs-border-strong);border-radius:7px;overflow:hidden}
+.seg button{padding:4px 10px;font-size:11.5px;color:var(--hs-text-secondary)}
+.seg button[aria-pressed="true"]{background:var(--hs-accent-soft);color:var(--hs-accent-text);font-weight:600}
+
+.workspace{min-width:0;display:flex;flex-direction:column}
+.statusbar{height:52px;display:flex;align-items:center;gap:10px;padding:0 18px;background:var(--hs-bg-topbar);border-bottom:1px solid var(--hs-border-subtle)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--hs-accent);box-shadow:0 0 0 3px var(--hs-accent-soft)}
+main{padding:18px 24px 32px;min-width:0}
+.pagehead{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+.eyebrow{font-size:10.5px;letter-spacing:.08em;color:var(--hs-text-muted);margin-bottom:4px}
+h1{font-size:16px;font-weight:700;letter-spacing:-.01em}
+h1:focus{outline:none}
+
+.layout{display:grid;grid-template-columns:292px minmax(0,1fr);gap:14px;align-items:start}
+.catalog{padding:12px;position:sticky;top:12px}
+.search{height:36px;display:flex;align-items:center;gap:6px;padding:0 10px;border:1px solid var(--hs-border-strong);border-radius:7px;background:var(--hs-bg-inset)}
+.search input{flex:1;min-width:0;border:0;background:none;color:var(--hs-text-primary);font:inherit;outline:none}
+.search input:focus{outline:none}
+.search:focus-within{box-shadow:0 0 0 2px var(--hs-accent-soft);border-color:var(--hs-accent)}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.chip{border:1px solid var(--hs-border-subtle);border-radius:999px;padding:2px 9px;font-size:11.5px;color:var(--hs-text-secondary)}
+.chip[aria-pressed="true"]{background:var(--hs-accent-soft);border-color:var(--hs-accent-border);color:var(--hs-accent-text);font-weight:600}
+.filter{position:relative;margin-bottom:8px}
+.filterbtn{width:100%;height:32px;display:flex;align-items:center;justify-content:space-between;padding:0 10px;border:1px solid var(--hs-border-strong);border-radius:7px;font-size:12px;background:var(--hs-bg-inset)}
+.menu{position:absolute;z-index:20;left:0;right:0;top:36px;background:var(--hs-bg-popover);border:1px solid var(--hs-border-strong);border-radius:7px;padding:4px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.menu[hidden]{display:none}
+.menu button{display:block;width:100%;text-align:left;padding:6px 8px;border-radius:5px;font-size:12px;color:var(--hs-text-secondary)}
+.menu button:hover{background:var(--hs-bg-surface-hover);color:var(--hs-text-primary)}
+.menu button[aria-selected="true"]{color:var(--hs-accent-text);background:var(--hs-accent-soft)}
+.list{max-height:52vh;overflow:auto;display:flex;flex-direction:column;gap:2px;padding-right:2px}
+.pgroup{font-size:10.5px;letter-spacing:.06em;color:var(--hs-text-muted);padding:8px 6px 2px}
+.pitem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:7px;text-align:left;width:100%}
+.pitem:hover{background:var(--hs-bg-surface-hover)}
+.pitem[aria-current="true"]{background:var(--hs-accent-soft);box-shadow:inset 2px 0 0 var(--hs-accent)}
+.pitem b{font-weight:600;font-size:12.5px}
+.pitem .meta{display:flex;flex-direction:column;align-items:flex-end;gap:1px}
+.citem{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:6px;width:100%;text-align:left;font-size:12px}
+.citem:hover{background:var(--hs-bg-surface-hover)}
+.citem[aria-current="true"]{background:var(--hs-bg-inset);border:1px solid var(--hs-accent-border)}
+
+.stage{display:flex;flex-direction:column;gap:12px;min-width:0}
+.head{padding:14px 16px}
+.head h2{font-size:15px;font-weight:700;letter-spacing:-.01em}
+.head .attrs{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--hs-text-secondary)}
+.quote{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:12px;padding:14px 16px;align-items:start}
+.price{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.1}
+.chg{font-size:13.5px;font-weight:600}
+.fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.f{background:var(--hs-bg-inset);border-radius:7px;padding:6px 8px}
+.f span{display:block;font-size:10.5px;color:var(--hs-text-muted);letter-spacing:.02em}
+.f b{font-size:12.5px;font-weight:600}
+.srcline{display:flex;gap:14px;flex-wrap:wrap;padding:0 16px 14px;font-size:11px;color:var(--hs-text-muted)}
+.warnbar{display:flex;gap:8px;align-items:flex-start;margin:0 16px 12px;padding:8px 10px;border:1px solid var(--hs-status-warn);border-radius:7px;color:var(--hs-status-warn);font-size:11.5px;background:var(--hs-accent-soft)}
+
+.chartwrap{padding:12px 16px 16px}
+.chart{width:100%;height:260px;display:block}
+.chart .grid{stroke:var(--hs-chart-grid)}
+.chart .axis{fill:var(--hs-text-muted);font-size:10px;font-family:ui-monospace,Menlo,monospace}
+.chart .candle-up{fill:var(--hs-market-up)}
+.chart .candle-down{fill:var(--hs-market-down)}
+.chart .wick-up{stroke:var(--hs-market-up)}
+.chart .wick-down{stroke:var(--hs-market-down)}
+.chart .vol-up{fill:var(--hs-market-up-fill)}
+.chart .vol-down{fill:var(--hs-market-down-fill)}
+.chart .roll{stroke:var(--hs-accent);stroke-dasharray:4 3}
+.ranges{display:inline-flex;border:1px solid var(--hs-border-subtle);border-radius:7px;overflow:hidden}
+.ranges button{padding:4px 10px;font-size:11.5px;color:var(--hs-text-secondary)}
+.ranges button[aria-pressed="true"]{background:var(--hs-accent-soft);color:var(--hs-accent-text);font-weight:600}
+
+.tabs{display:flex;gap:6px;flex-wrap:wrap;padding:0 16px 12px;border-bottom:1px solid var(--hs-border-subtle)}
+.tab{padding:5px 11px;border-radius:7px;font-size:12px;color:var(--hs-text-secondary);border:1px solid transparent}
+.tab:hover{background:var(--hs-bg-surface-hover)}
+.tab[aria-selected="true"]{background:var(--hs-accent-soft);border-color:var(--hs-accent-border);color:var(--hs-accent-text);font-weight:600}
+.panel{padding:14px 16px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--hs-border-subtle);white-space:nowrap}
+th{font-size:10.5px;letter-spacing:.03em;color:var(--hs-text-muted);font-weight:600;background:var(--hs-bg-inset)}
+th:first-child,td:first-child{text-align:left}
+.scroll{overflow:auto;border:1px solid var(--hs-border-subtle);border-radius:7px}
+.emptybox{display:flex;flex-direction:column;gap:6px;padding:18px;border:1px dashed var(--hs-border-strong);border-radius:7px;color:var(--hs-text-secondary);font-size:12px;background:var(--hs-bg-inset)}
+.emptybox b{font-size:12.5px;color:var(--hs-text-primary)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.unitnote{font-size:11px;color:var(--hs-status-warn);margin-bottom:8px}
+#panel table{font-size:11px}
+#panel th,#panel td{padding:4px 6px}
+.covergrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.cover{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--hs-border-subtle);border-radius:7px;background:var(--hs-bg-inset)}
+.cover b{font-size:12px}
+.cover span{font-size:11px;color:var(--hs-text-muted)}
+
+.dialog{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;z-index:50}
+.dialog[open]{display:block}
+.sheet{position:absolute;left:0;right:0;bottom:0;max-height:82vh;overflow:auto;background:var(--hs-bg-surface);border-top-left-radius:12px;border-top-right-radius:12px;padding:14px}
+.sheethead{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+
+@media (max-width: 1023px){
+  .layout{grid-template-columns:minmax(0,1fr)}
+  .catalog{position:static}
+  .list{max-height:40vh}
+}
+@media (max-width: 767px){
+  .shell{grid-template-columns:minmax(0,1fr)}
+  .rail{display:none}
+  main{padding:12px 14px 24px}
+  .statusbar{padding:0 14px;gap:8px;overflow:hidden}
+  .statusbar .long{display:none}
+  .quote{grid-template-columns:minmax(0,1fr)}
+  .fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .two,.covergrid{grid-template-columns:minmax(0,1fr)}
+  .price{font-size:28px}
+  .chart{height:200px}
+  .catalog{display:none}
+  .mobileonly{display:inline-flex !important}
+  .charthead{flex-wrap:wrap;gap:8px}
+  .charthead .ranges{width:100%;justify-content:space-between;display:flex}
+  .charthead .ranges button{flex:1}
+}
+.mobileonly{display:none}
+@media (prefers-reduced-motion: reduce){*{transition:none !important}}
+</style>
+</head>
+<body>
+<div class="proto" role="note" aria-label="原型说明">
+  <span class="tag">原型 · 合成样本</span>
+  <span>全部行情、换月、仓单与库存为假数据，不连 8899、不触发采集；仅用于评审结构与时点口径。</span>
+  <span class="grow"></span>
+  <span>评审状态</span>
+  <button data-proto="normal" aria-pressed="true">正常</button>
+  <button data-proto="empty" aria-pressed="false">无行情</button>
+  <button data-proto="missing" aria-pressed="false">缺项</button>
+  <button id="themeBtn" aria-pressed="false" title="切换明暗">浅色</button>
+</div>
+
+<div class="shell">
+  <aside class="rail" aria-label="工作台导航">
+    <div class="brand"><b>hi-stock</b><span>2.0</span></div>
+    <div class="navgroup">
+      <div class="navlabel">工作区</div>
+      <button class="navitem">首页驾驶舱</button>
+      <button class="navitem">大盘结论</button>
+      <button class="navitem">板块分析</button>
+      <button class="navitem">关注池</button>
+      <button class="navitem">自选研究</button>
+      <button class="navitem">市场消息</button>
+    </div>
+    <div class="navgroup">
+      <div class="navlabel">市场与远期</div>
+      <button class="navitem" aria-current="page">期货 <span class="badge accent">NEW</span></button>
+      <button class="navitem disabled" disabled>商品研究 <span class="badge">远期</span></button>
+    </div>
+    <div class="navgroup">
+      <div class="navlabel">控制面</div>
+      <button class="navitem">任务管理</button>
+      <button class="navitem">设置 · Agent</button>
+    </div>
+    <div class="railfoot">
+      <div class="seg" role="group" aria-label="主题">
+        <button data-theme-btn="dark" aria-pressed="true">暗色</button>
+        <button data-theme-btn="light" aria-pressed="false">浅色</button>
+      </div>
+      <div class="muted">原型 · 只读查阅 · 非正式数据</div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="statusbar">
+      <span class="dot" aria-hidden="true"></span>
+      <span class="small num">2026-12-07 周一 · 已收盘 · 合成时点 15:00</span>
+      <span class="small long muted">最近同步批次 #合成-样例 · 期货日更</span>
+      <span class="grow" style="margin-left:auto"></span>
+      <span class="badge">消息偏向 · 合成</span>
+    </header>
+
+    <main>
+      <div class="pagehead">
+        <div>
+          <div class="eyebrow">市场与远期 / 期货</div>
+          <h1 tabindex="-1" id="pageTitle">期货 · 品种与合约查阅</h1>
+          <p class="small">按品种查找，切换主连与真实合约，查阅日线、换月映射、仓单与库存。数据缺席时说明原因与最新可得日。</p>
+        </div>
+        <div class="row wrap">
+          <button class="small mobileonly" id="openSheet" style="border:1px solid var(--hs-border-strong);border-radius:7px;padding:6px 10px">切换品种</button>
+          <button class="small" id="copyLink" style="border:1px solid var(--hs-border-strong);border-radius:7px;padding:6px 10px">复制深链</button>
+        </div>
+      </div>
+
+      <div class="layout">
+        <section class="card catalog" aria-label="品种与合约目录">
+          <div class="search" role="search">
+            <span class="muted" aria-hidden="true">⌕</span>
+            <input id="q" type="search" placeholder="搜品种 / 品种码 / 合约代码" aria-label="搜索品种或合约">
+          </div>
+          <div class="chips" id="groups" role="group" aria-label="品类分组"></div>
+          <div class="filter">
+            <button class="filterbtn" id="typeBtn" aria-haspopup="listbox" aria-expanded="false">
+              <span id="typeLabel">全部合约</span><span class="muted" aria-hidden="true">▾</span>
+            </button>
+            <div class="menu" id="typeMenu" role="listbox" aria-label="合约类型" hidden></div>
+          </div>
+          <div class="list" id="catalog"></div>
+        </section>
+
+        <section class="stage" aria-label="合约舞台">
+          <div class="card head" id="head"></div>
+          <div class="card" id="quoteCard"></div>
+          <div class="card">
+            <div class="row spread charthead" style="padding:12px 16px 8px">
+              <div class="row">
+                <h2 id="chartTitle" style="font-size:13px;font-weight:600">日线 · 成交量</h2>
+                <span class="badge" id="chartMeta"></span>
+              </div>
+              <div class="ranges" role="group" aria-label="区间" id="ranges"></div>
+            </div>
+            <div class="chartwrap"><svg class="chart" id="chart" role="img" aria-label="日线 K 线与成交量（合成）"></svg></div>
+            <div class="tabs" role="tablist" aria-label="次级视图" id="tabs"></div>
+            <div class="panel" id="panel"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="dialog" id="sheetDialog" aria-hidden="true">
+  <div class="sheet" role="dialog" aria-modal="true" aria-label="品种与合约目录">
+    <div class="sheethead"><b>切换品种 / 合约</b><button id="closeSheet" style="border:1px solid var(--hs-border-strong);border-radius:7px;padding:4px 10px">关闭</button></div>
+    <div id="sheetBody"></div>
+  </div>
+</div>
+
+<script>
+"use strict";
+/* ============ 合成数据（非真实行情） ============ */
+const PRODUCTS = [
+  {code:"CU",name:"沪铜",group:"有色",exchange:"上期所",unit:"元/吨",multiplier:"5 吨/手",tick:"10 元/吨",main:"CUZL.SHF",legacy:"CU0",listed:["CU2601.SHF","CU2603.SHF","CU2607.SHF"],sync:"2026-12-04",receipts:true,inventory:true},
+  {code:"AL",name:"沪铝",group:"有色",exchange:"上期所",unit:"元/吨",multiplier:"5 吨/手",tick:"5 元/吨",main:"ALZL.SHF",legacy:null,listed:["AL2601.SHF","AL2603.SHF"],sync:"2026-12-04",receipts:true,inventory:false},
+  {code:"AU",name:"沪金",group:"贵金属",exchange:"上期所",unit:"元/克",multiplier:"1000 克/手",tick:"0.02 元/克",main:"AUZL.SHF",legacy:null,listed:["AU2602.SHF","AU2606.SHF"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"SC",name:"原油",group:"能化",exchange:"上期能源",unit:"元/桶",multiplier:"1000 桶/手",tick:"0.1 元/桶",main:"SCZL.INE",legacy:null,listed:["SC2601.INE","SC2603.INE"],sync:"2026-11-27",receipts:false,inventory:false},
+  {code:"LH",name:"生猪",group:"农副",exchange:"大商所",unit:"元/吨",multiplier:"16 吨/手",tick:"5 元/吨",main:"LHZL.DCE",legacy:null,listed:["LH2601.DCE","LH2603.DCE"],sync:"2026-12-04",receipts:false,inventory:false,noBars:true},
+  {code:"RB",name:"螺纹钢",group:"黑色",exchange:"上期所",unit:"元/吨",multiplier:"10 吨/手",tick:"1 元/吨",main:"RBZL.SHF",legacy:null,listed:["RB2601.SHF","RB2605.SHF"],sync:"2026-12-04",receipts:true,inventory:false},
+  {code:"I",name:"铁矿石",group:"黑色",exchange:"大商所",unit:"元/吨",multiplier:"100 吨/手",tick:"0.5 元/吨",main:"IZL.DCE",legacy:null,listed:["I2601.DCE","I2605.DCE"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"J",name:"焦炭",group:"黑色",exchange:"大商所",unit:"元/吨",multiplier:"100 吨/手",tick:"0.5 元/吨",main:"JZL.DCE",legacy:null,listed:["J2601.DCE","J2605.DCE"],sync:"2026-12-03",receipts:false,inventory:false},
+  {code:"MA",name:"甲醇",group:"能化",exchange:"郑商所",unit:"元/吨",multiplier:"10 吨/手",tick:"1 元/吨",main:"MAZL.CZC",legacy:null,listed:["MA601.CZC","MA605.CZC"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"TA",name:"PTA",group:"能化",exchange:"郑商所",unit:"元/吨",multiplier:"5 吨/手",tick:"2 元/吨",main:"TAZL.CZC",legacy:null,listed:["TA601.CZC","TA605.CZC"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"UR",name:"尿素",group:"能化",exchange:"郑商所",unit:"元/吨",multiplier:"20 吨/手",tick:"1 元/吨",main:"URZL.CZC",legacy:null,listed:["UR601.CZC"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"PP",name:"聚丙烯",group:"能化",exchange:"大商所",unit:"元/吨",multiplier:"5 吨/手",tick:"1 元/吨",main:"PPZL.DCE",legacy:null,listed:["PP2601.DCE"],sync:"2026-12-04",receipts:false,inventory:false},
+  {code:"LC",name:"碳酸锂",group:"新能源",exchange:"广期所",unit:"元/吨",multiplier:"1 吨/手",tick:"20 元/吨",main:"LCZL.GFEX",legacy:"LC0",listed:["LC2601.GFEX","LC2605.GFEX"],sync:"2026-12-04",receipts:true,inventory:false}
+];
+const GROUPS = ["全部","有色","贵金属","黑色","能化","农副","新能源"];
+const TYPE_LABEL = { all:"全部合约", main:"仅主连", listed:"仅真实合约" };
+
+/* 换月映射（合成） */
+const MAPPING = {
+  CU:{ rows:[
+    ["2026-09-18","CUZL.SHF","CU2611.SHF","持仓量切换","前月持仓低于次月，算法换月","hithink_futures"],
+    ["2026-10-21","CUZL.SHF","CU2612.SHF","成交额占比","主力成交额连续两日居首","hithink_futures"],
+    ["2026-11-20","CUZL.SHF","CU2601.SHF","持仓量切换","持仓量反超，完成换月","hithink_futures"]
+  ], gaps:["供应商换月算法未披露","历史成分映射未覆盖 2026-08 之前"]},
+  LC:{ rows:[
+    ["2026-10-16","LCZL.GFEX","LC2611.GFEX","成交额占比","主力成交额居首","hithink_futures"],
+    ["2026-11-19","LCZL.GFEX","LC2601.GFEX","持仓量切换","持仓量反超","hithink_futures"]
+  ], gaps:["历史成分映射未覆盖"]},
+  default:{ rows:[
+    ["2026-11-19","—","—","持仓量切换","主力持仓量反超","hithink_futures"]
+  ], gaps:["供应商换月算法未披露"]}
+};
+
+/* 仓单（合成，原始单位未披露） */
+const RECEIPTS = {
+  CU:[
+    ["2026-12-04","CU2601.SHF","62,410","-1,208","12,482","hithink_futures","2026-12-04 15:12"],
+    ["2026-12-03","CU2601.SHF","63,618","+430","12,724","hithink_futures","2026-12-04 15:12"],
+    ["2026-12-02","CU2601.SHF","63,188","-2,050","12,638","hithink_futures","2026-12-04 15:12"]
+  ],
+  RB:[
+    ["2026-12-04","RB2601.SHF","118,420","+1,350","11,842","hithink_futures","2026-12-04 15:12"]
+  ],
+  LC:[
+    ["2026-12-04","LC2601.GFEX","24,860","-320","24,860","hithink_futures","2026-12-04 15:12"]
+  ]
+};
+
+/* 品种周总库存（合成，仅沪铜接入） */
+const INVENTORY = {
+  CU:[
+    ["shfe.cu.inventory.total","2026-11-28","182,410","吨","-3,120","2026-11-29 08:30","3","shfe"],
+    ["shfe.cu.inventory.total","2026-11-21","185,530","吨","+1,860","2026-11-22 08:30","2","shfe"],
+    ["shfe.cu.inventory.total","2026-11-14","183,670","吨","-2,410","2026-11-15 08:30","1","shfe"]
+  ]
+};
+
+/* ============ 确定性伪随机，保证同一合约每次渲染一致 ============ */
+function seedOf(str){let h=2166136261;for(let i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619)}return h>>>0}
+function rng(seed){let a=seed>>>0;return function(){a=(a+0x6D2B79F5)>>>0;let t=a;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296}}
+const TODAY = new Date("2026-12-04T00:00:00+08:00");
+function seriesFor(code, base){
+  const rand = rng(seedOf(code));
+  const bars=[]; let close=base;
+  const days=[]; const d=new Date(TODAY);
+  while(days.length<260){ const wd=d.getDay(); if(wd!==0&&wd!==6) days.push(new Date(d)); d.setDate(d.getDate()-1); }
+  days.reverse();
+  for(const day of days){
+    const drift=(rand()-0.5)*0.018;
+    const open=close*(1+(rand()-0.5)*0.006);
+    close=Math.max(1, close*(1+drift));
+    const high=Math.max(open,close)*(1+rand()*0.006);
+    const low=Math.min(open,close)*(1-rand()*0.006);
+    bars.push({date:day.toISOString().slice(0,10),open,high,low,close,volume:Math.round((0.6+rand())*60000),oi:Math.round((1.6+rand()*0.4)*100000)});
+  }
+  return bars;
+}
+const BASE = {CU:74210,AL:20340,AU:612.4,SC:521.8,LH:13860,RB:3318,I:812.5,J:1742,MA:2478,TA:5680,UR:1826,PP:7422,LC:69240};
+
+/* ============ 状态 ============ */
+const state = { product:"CU", code:"CUZL.SHF", range:"3M", tab:"daily", group:"全部", type:"all", q:"", proto:"normal" };
+const RANGE_DAYS = {"1M":30,"3M":92,"6M":183,"1Y":366};
+
+function productOf(code){ return PRODUCTS.find(p=>p.code===state.product); }
+function contractOf(code){ return contractMeta(code); }
+function contractMeta(code){
+  const p=productOf(code);
+  if(!p) return null;
+  const inListed=p.listed.includes(code);
+  const isMain=code===p.main, isLegacy=code===p.legacy;
+  const rawMonth=(code.match(/(\d{4}|\d{3})\./)||[])[0]?.replace(".","")||"";
+  const month=rawMonth?("20"+rawMonth.slice(0,2)+"-"+rawMonth.slice(2)):"";
+  return {code,name:p.name+(isMain?" 主连":isLegacy?" 历史主连":` ${month}`),kind:isMain?"main_continuous":isLegacy?"legacy_main":"listed",month:isLegacy?"":month,
+    exchange:p.exchange,unit:p.unit,multiplier:p.multiplier,tick:p.tick,
+    lastTrade:inListed?`${month}-15`:"—",source:isLegacy?"legacy":"hithink_futures",latest:p.sync,listed:inListed};
+}
+function contractsOf(p){
+  const out=[{code:p.main,label:`${p.name} 主连`,kind:"main"}];
+  if(p.legacy) out.push({code:p.legacy,label:`${p.name} 历史主连`,kind:"legacy"});
+  for(const c of p.listed) out.push({code:c,label:c,kind:"listed"});
+  return out;
+}
+
+/* ============ 渲染：目录 ============ */
+function renderGroups(){
+  const el=document.getElementById("groups");
+  el.innerHTML=GROUPS.map(g=>`<button class="chip" data-group="${g}" aria-pressed="${state.group===g}">${g}</button>`).join("");
+}
+function renderTypeMenu(){
+  const el=document.getElementById("typeMenu");
+  el.innerHTML=Object.entries(TYPE_LABEL).map(([k,v])=>`<button role="option" data-type="${k}" aria-selected="${state.type===k}">${v}</button>`).join("");
+  document.getElementById("typeLabel").textContent=TYPE_LABEL[state.type];
+}
+function matches(p){
+  const q=state.q.trim().toLowerCase();
+  if(state.group!=="全部" && p.group!==state.group) return false;
+  if(!q) return true;
+  return [p.name,p.code,p.main,...p.listed].some(s=>s.toLowerCase().includes(q));
+}
+function renderCatalog(target){
+  const el=target||document.getElementById("catalog");
+  const list=PRODUCTS.filter(matches);
+  if(list.length===0){ el.innerHTML=`<div class="emptybox"><b>没有匹配的品种</b><span>试试品种中文名或合约代码。</span></div>`; return; }
+  const order=["有色","贵金属","黑色","能化","农副","新能源"];
+  let html="";
+  for(const g of order){
+    const group=list.filter(p=>p.group===g);
+    if(!group.length) continue;
+    html+=`<div class="pgroup">${g}</div>`;
+    for(const p of group){
+      const selected=p.code===state.product;
+      const contracts=contractsOf(p).filter(c=> state.type==="all" || (state.type==="main"&&c.kind==="main") || (state.type==="listed"&&c.kind==="listed"));
+      html+=`<button class="pitem" data-product="${p.code}" aria-current="${selected}">
+        <span><b>${p.name}</b> <span class="code">${p.code}</span></span>
+        <span class="meta"><span class="muted">${p.exchange} · ${p.sync}</span></span>
+      </button>`;
+      if(selected){
+        html+=`<div style="display:flex;flex-direction:column;gap:1px;margin:2px 0 6px 8px;border-left:1px solid var(--hs-border-subtle);padding-left:8px">`;
+        for(const c of contracts){
+          const on=c.code===state.code;
+          const kindBadge=c.kind==="main"?`<span class="badge accent">主连</span>`:c.kind==="legacy"?`<span class="badge warn">历史主连</span>`:`<span class="badge">真实</span>`;
+          html+=`<button class="citem" data-contract="${c.code}" aria-current="${on}">
+            <span class="mono" style="font-size:11.5px">${c.code}</span>${kindBadge}
+          </button>`;
+        }
+        html+=`</div>`;
+      }
+    }
+  }
+  el.innerHTML=html;
+}
+
+/* ============ 渲染：抬头、报价、图表 ============ */
+function visibleBars(){
+  const p=productOf();
+  if(state.proto==="empty" || p.noBars) return [];
+  const base=BASE[p.code]||1000;
+  const all=seriesFor(state.code, base);
+  const n=RANGE_DAYS[state.range]||92;
+  const slice=all.slice(Math.max(0,all.length-n));
+  if(state.proto==="missing"){
+    // 缺项演示：结算价与持仓缺失、最新日停在更早日期
+    return slice.map((b,i)=> i===slice.length-1 ? {...b, settlement:null, prevSettlement:null, oi:null, volume:null, stale:true} : b);
+  }
+  // 扶摇日 K 不提供结算价：全部留空，不用收盘替代（接口差异 D8）。
+  return slice.map((b)=>({...b, settlement:null, prevSettlement:null}));
+}
+function fmt(n,d=2){ return n===null||n===undefined||Number.isNaN(n) ? "—" : Number(n).toFixed(d); }
+function signed(n,d=2,suffix=""){ if(n===null||n===undefined) return "—"; const s=n>0?"+":n<0?"−":""; return `${s}${Math.abs(n).toFixed(d)}${suffix}`; }
+function directionOf(n){ return n>0?"up":n<0?"down":""; }
+
+function renderHead(){
+  const p=productOf(), c=contractMeta(state.code);
+  const kind=c.kind==="main_continuous"?`<span class="badge accent">主连</span>`:c.kind==="legacy_main"?`<span class="badge warn">历史主连</span>`:`<span class="badge">真实合约</span>`;
+  const src=c.source==="legacy"?`<span class="badge">来源：旧专项 CU0/LC0</span>`:`<span class="badge">来源：hithink_futures</span>`;
+  document.getElementById("head").innerHTML=`
+    <div class="row spread wrap">
+      <div class="row wrap" style="gap:8px">
+        <h2>${c.name}</h2>
+        <span class="code">${c.code}</span>
+        ${kind}${src}
+      </div>
+      <div class="row wrap" style="gap:6px">
+        ${c.kind!=="listed"?`<button class="badge accent" data-contract="${p.listed[0]}">切到真实主力 ${p.listed[0]} →</button>`:`<button class="badge accent" data-contract="${p.main}">切到主连 ${p.main} →</button>`}
+      </div>
+    </div>
+    <div class="attrs">
+      <span>交易所 <b>${c.exchange}</b></span>
+      <span>报价 <b>${c.unit}</b></span>
+      <span>合约乘数 <b>${c.multiplier}</b></span>
+      <span>最小变动 <b>${c.tick}</b></span>
+      <span>最后交易日 <b class="num">${c.lastTrade}</b></span>
+      <span>最新日线 <b class="num">${c.latest}</b></span>
+    </div>`;
+}
+function renderQuote(){
+  const bars=visibleBars(); const c=contractMeta(state.code);
+  const el=document.getElementById("quoteCard");
+  if(!bars.length){
+    el.innerHTML=`<div class="panel"><div class="emptybox"><b>该合约暂无本地日线</b>
+      <span>${c.code} 在本地库没有可用日线（合成演示）。可切到同品种主连或其他合约查看；数据由期货日更任务持续更新。</span>
+      <span class="muted">最新同步日 ${productOf().sync} · 不显示模拟价格</span></div></div>`;
+    return;
+  }
+  const last=bars[bars.length-1], prev=bars[bars.length-2];
+  const chg = prev ? last.close/prev.close-1 : null;
+  const stale = state.proto==="missing" || productOf().sync < "2026-12-04";
+  el.innerHTML=`
+    ${stale?`<div class="warnbar"><b>行情较旧</b><span>最新日线 ${last.date}，晚于它的同步日 ${productOf().sync} 尚未写入；页面不补造当日价格。</span></div>`:""}
+    <div class="quote">
+      <div>
+        <div class="row" style="gap:10px;align-items:baseline">
+          <span class="price num ${directionOf(chg)}">${fmt(last.close)}</span>
+          <span class="chg num ${directionOf(chg)}">${chg===null?"缺前收":`${chg>0?"▲":"▼"} ${signed(chg*100,2,"%")}`}</span>
+        </div>
+        <div class="small" style="margin-top:6px">收盘 <b class="num">${fmt(last.close)}</b> · 结算 <b class="num">${last.settlement===null||last.settlement===undefined?"—":fmt(last.settlement)}</b> · 前结算 <b class="num">${last.prevSettlement===null||last.prevSettlement===undefined?"—":fmt(last.prevSettlement)}</b></div>
+        <div class="muted" style="margin-top:4px">${last.settlement===null||last.settlement===undefined?"当前日 K 源不提供结算价，未用收盘替代。":""}</div>
+      </div>
+      <div class="fields">
+        <div class="f"><span>开盘</span><b class="num">${fmt(last.open)}</b></div>
+        <div class="f"><span>最高</span><b class="num">${fmt(last.high)}</b></div>
+        <div class="f"><span>最低</span><b class="num">${fmt(last.low)}</b></div>
+        <div class="f"><span>成交量（手）</span><b class="num">${last.volume===null||last.volume===undefined?"—":last.volume.toLocaleString()}</b></div>
+        <div class="f"><span>持仓量（手）</span><b class="num">${last.oi===null||last.oi===undefined?"—":last.oi.toLocaleString()}</b></div>
+        <div class="f"><span>成交额</span><b class="num">—</b></div>
+      </div>
+    </div>
+    <div class="srcline">
+      <span>原始价（不复权）</span><span>来源 hithink_futures · 合成</span>
+      <span>业务时点 ${last.date} 15:00</span><span>抓取时点 2026-12-04 15:12（合成）</span>
+    </div>`;
+}
+function renderChart(){
+  const svg=document.getElementById("chart");
+  const bars=visibleBars();
+  document.getElementById("chartMeta").textContent = bars.length ? `${bars.length} 根 · ${state.range} · 合成` : "无数据";
+  if(!bars.length){ svg.innerHTML=`<text x="50%" y="46%" text-anchor="middle" class="axis">无可用日线</text>`; return; }
+  const W=880,H=260,padL=8,padR=56,padT=12,padB=54;
+  const plotH=H-padT-padB, volH=36;
+  const max=Math.max(...bars.map(b=>b.high)), min=Math.min(...bars.map(b=>b.low));
+  const span=max-min||1;
+  const y=v=>padT+(max-v)/span*plotH;
+  const step=(W-padL-padR)/bars.length;
+  const bw=Math.max(2,Math.min(9,step*0.62));
+  let out=`<line class="grid" x1="${padL}" y1="${padT}" x2="${W-padR}" y2="${padT}"/>`;
+  for(let i=1;i<4;i++){const yy=padT+plotH*i/4;out+=`<line class="grid" x1="${padL}" y1="${yy}" x2="${W-padR}" y2="${yy}"/>`;}
+  const up=bars[bars.length-1].close>=bars[0].close;
+  let axisText=`<text x="${W-padR+2}" y="${y(max)+4}" class="axis">${fmt(max)}</text>`;
+  axisText+=`<text x="${W-padR+2}" y="${y(min)+4}" class="axis">${fmt(min)}</text>`;
+  const rollIdx = state.code===productOf().main && bars.length>40 ? Math.floor(bars.length*0.62) : -1;
+  bars.forEach((b,i)=>{
+    const x=padL+i*step+step/2; const isUp=b.close>=b.open;
+    out+=`<line class="wick ${isUp?"wick-up":"wick-down"}" x1="${x}" y1="${y(b.high)}" x2="${x}" y2="${y(b.low)}" stroke-width="1"/>`;
+    const top=y(Math.max(b.open,b.close)), bot=y(Math.min(b.open,b.close));
+    out+=`<rect class="${isUp?"candle-up":"candle-down"}" x="${x-bw/2}" y="${top}" width="${bw}" height="${Math.max(1,bot-top)}"/>`;
+    const vh=(b.volume||0)/70000*volH;
+    out+=`<rect class="${isUp?"vol-up":"vol-down"}" x="${x-bw/2}" y="${H-padB+8+ (volH-vh)}" width="${bw}" height="${vh}"/>`;
+  });
+  if(rollIdx>0){ const x=padL+rollIdx*step+step/2;
+    out+=`<line class="roll" x1="${x}" y1="${padT}" x2="${x}" y2="${H-padB}"/>`;
+    out+=`<text x="${x+4}" y="${padT+12}" class="axis" fill="var(--hs-accent-text)">换月</text>`; }
+  const first=bars[0].date, last=bars[bars.length-1].date;
+  out+=`<text x="${padL}" y="${H-10}" class="axis">${first}</text>`;
+  out+=`<text x="${W-padR}" y="${H-10}" text-anchor="end" class="axis">${last}</text>`;
+  out+=axisText;
+  svg.setAttribute("viewBox",`0 0 ${W} ${H}`);
+  svg.innerHTML=out;
+}
+function renderRanges(){
+  document.getElementById("ranges").innerHTML=Object.keys(RANGE_DAYS)
+    .map(r=>`<button data-range="${r}" aria-pressed="${state.range===r}">${r==="1M"?"1 月":r==="3M"?"3 月":r==="6M"?"6 月":"1 年"}</button>`).join("");
+}
+
+/* ============ 渲染：次级页签 ============ */
+const TABS=[["daily","日线 · 结算与持仓"],["roll","主连换月"],["stock","仓单与库存"],["cover","数据覆盖"]];
+function renderTabs(){
+  document.getElementById("tabs").innerHTML=TABS.map(([k,l])=>
+    `<button class="tab" role="tab" data-tab="${k}" aria-selected="${state.tab===k}">${l}</button>`).join("");
+}
+function renderPanel(){
+  const p=productOf(); const el=document.getElementById("panel");
+  if(state.tab==="daily"){ el.innerHTML=panelDaily(); return; }
+  if(state.tab==="roll"){ el.innerHTML=panelRoll(p); return; }
+  if(state.tab==="stock"){ el.innerHTML=panelStock(p); return; }
+  el.innerHTML=panelCover(p);
+}
+function panelDaily(){
+  const bars=visibleBars();
+  if(!bars.length) return `<div class="emptybox"><b>无日线可列</b><span>该合约当前没有本地日线；不生成模拟结算与持仓。</span></div>`;
+  const rows=bars.slice(-12).reverse().map(b=>{
+    const prev=bars[bars.indexOf(b)-1]; const chg=prev?b.close/prev.close-1:null;
+    return `<tr><td class="num">${b.date}</td><td class="num">${fmt(b.open)}</td><td class="num">${fmt(b.high)}</td><td class="num">${fmt(b.low)}</td><td class="num">${fmt(b.close)}</td>
+      <td class="num ${directionOf(chg)}">${chg===null?"—":signed(chg*100,2,"%")}</td>
+      <td class="num">${b.settlement===null||b.settlement===undefined?"—":fmt(b.settlement)}</td>
+      <td class="num">${b.prevSettlement===null||b.prevSettlement===undefined?"—":fmt(b.prevSettlement)}</td>
+      <td class="num">${b.volume===null||b.volume===undefined?"—":b.volume.toLocaleString()}</td>
+      <td class="num">${b.oi===null||b.oi===undefined?"—":b.oi.toLocaleString()}</td></tr>`;
+  }).join("");
+  const unsupported=bars.every(b=>b.settlement===null||b.settlement===undefined);
+  return `${unsupported?`<div class="unitnote">日 K 源不提供结算价；表格留 — 并注明原因，不用收盘替代。</div>`:""}
+    <div class="scroll"><table><thead><tr><th>交易日</th><th>开盘</th><th>最高</th><th>最低</th><th>收盘</th><th>涨跌幅</th><th>结算价</th><th>前结算</th><th>成交量(手)</th><th>持仓量(手)</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="muted" style="margin-top:8px">仅展示最近 12 个交易日；完整区间切换在图表区。</p>`;
+}
+function panelRoll(p){
+  const map=MAPPING[p.code]||MAPPING.default;
+  const rows=map.rows.map(r=>`<tr><td class="num">${r[0]}</td><td class="mono">${r[1]}</td><td class="mono">${r[2]}</td><td>${r[3]}</td><td style="text-align:left">${r[4]}</td><td>${r[5]}</td></tr>`).join("");
+  return `<div class="scroll"><table><thead><tr><th>交易日</th><th>主连</th><th>映射真实主力</th><th>映射方式</th><th>说明</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="unitnote" style="margin-top:10px">换月缺口：${map.gaps.join("；")}。真实合约视角暂不反查其主连区间（接口差异 D4）。</div>`;
+}
+function panelStock(p){
+  const receipts=state.proto==="missing" ? [] : (RECEIPTS[p.code]||[]);
+  const inv=state.proto==="missing" ? [] : (INVENTORY[p.code]||[]);
+  const recBlock = receipts.length
+    ? `<div class="scroll"><table><thead><tr><th>报告日</th><th>对应合约</th><th>仓单数量</th><th>日变动</th><th>折合手数</th></tr></thead>
+        <tbody>${receipts.map(r=>`<tr><td class="num">${r[0]}</td><td class="mono">${r[1]}</td><td class="num">${r[2]}</td><td class="num">${r[3]}</td><td class="num">${r[4]}</td></tr>`).join("")}</tbody></table></div>
+        <p class="muted" style="margin-top:6px">来源 ${receipts[0][5]} · 抓取 ${receipts[0][6]}</p>`
+    : `<div class="emptybox"><b>该品种无仓单记录</b><span>${state.proto==="missing"?"合成：当前无仓单数据集。":"本地库没有该品种的仓单观测；不强行填满。"}</span>
+        <span class="muted">覆盖状态：${state.proto==="missing"?"unsupported（合成）":"未接入 → 最新可得日 "+(p.sync||"—")}</span></div>`;
+  const invBlock = inv.length
+    ? `<div class="scroll"><table><thead><tr><th>报告期</th><th>总库存</th><th>单位</th><th>环比</th><th>发布</th></tr></thead>
+        <tbody>${inv.map(r=>`<tr><td class="num">${r[1]}</td><td class="num">${r[2]}</td><td>${r[3]}</td><td class="num">${r[4]}</td><td class="num">${r[5]}</td></tr>`).join("")}</tbody></table></div>
+        <p class="muted" style="margin-top:6px">序列 ${inv[0][0]} · 修订号 ${inv[0][6]} · 来源 ${inv[0][7]}</p>`
+    : `<div class="emptybox"><b>该品种无周总库存</b><span>仅沪铜接入历史可核周总库存；其余品种不强行填满。</span>
+        <span class="muted">铜专项定时已退役，最新可得日期 2026-11-28（合成）。</span></div>`;
+  return `<div class="unitnote">仓单与总库存是两个数据集：仓单原始数量单位未披露，不作换算；总库存单位以序列为准。</div>
+    <div class="two">
+      <div><div class="row spread" style="margin-bottom:6px"><b>交易所仓单</b><span class="badge">按来源报告日</span></div>${recBlock}
+        <p class="muted" style="margin-top:6px">原始数量单位未披露，不作换算。</p></div>
+      <div><div class="row spread" style="margin-bottom:6px"><b>品种周总库存</b><span class="badge">独立数据集</span></div>${invBlock}
+        <p class="muted" style="margin-top:6px">库存不是仓单，不合并列、不互相换算。</p></div>
+    </div>`;
+}
+function panelCover(p){
+  const stale=p.sync<"2026-12-04";
+  const rows=[
+    ["目录（合约）", "ok", `${p.listed.length+ (p.legacy?2:1)} 个合约`, p.sync],
+    ["活跃合约日线", p.noBars||state.proto==="empty"?"empty":"ok", p.noBars?"0 行":"约 260 行", p.noBars?"—":p.sync],
+    ["主连与映射", "ok", "2–3 次换月", p.sync],
+    ["仓单", p.receipts?"ok":"unsupported", p.receipts?"3 行":"未接入", p.receipts?p.sync:"—"],
+    ["结算价", "unsupported", "日 K 源不提供", "—"],
+    ["总库存", p.inventory?"ok":"unsupported", p.inventory?"3 期":"仅沪铜", p.inventory?"2026-11-28":"—"]
+  ];
+  const badge=(s)=> s==="ok"?`<span class="badge ok">正常</span>`:s==="unsupported"?`<span class="badge">未接入</span>`:`<span class="badge warn">空</span>`;
+  return `${stale?`<div class="unitnote">该品种最新同步日 ${p.sync}，晚于通用同步日 2026-12-04：行情较旧，页面不补造。</div>`:""}
+    <div class="covergrid">${rows.map(r=>`<div class="cover"><div><b>${r[0]}</b><br><span>${r[2]}</span></div><div style="text-align:right">${badge(r[1])}<br><span class="num">${r[3]}</span></div></div>`).join("")}</div>
+    <p class="muted" style="margin-top:10px">覆盖状态用于解释某个页签为何为空；不暴露原始 SQL 与上游凭据，不提供快照入口。</p>`;
+}
+
+/* ============ 交互 ============ */
+function setProduct(code){
+  state.product=code; const p=productOf(code);
+  state.code=p.main; state.tab="daily";
+  renderAll();
+}
+function setContract(code){ state.code=code; renderAll(); }
+function renderAll(){
+  renderHead(); renderQuote(); renderChart(); renderRanges(); renderTabs(); renderPanel(); renderCatalog(); renderGroups(); renderTypeMenu(); syncLink();
+}
+function syncLink(){
+  const hash=`#/futures?product=${state.product}&code=${encodeURIComponent(state.code)}&range=${state.range}&tab=${state.tab}`;
+  if(location.hash!==hash) history.replaceState(null,"",hash);
+  document.getElementById("pageTitle").textContent=`期货 · ${contractMeta(state.code).name}`;
+}
+function initFromHash(){
+  const h=location.hash.replace(/^#\/futures\??/,"");
+  if(!h) return;
+  const q=new URLSearchParams(h);
+  const p=q.get("product"), c=q.get("code"), r=q.get("range"), t=q.get("tab");
+  if(p && PRODUCTS.some(x=>x.code===p)) state.product=p;
+  const contracts=contractsOf(productOf()).map(x=>x.code);
+  if(c && contracts.includes(c)) state.code=c; else state.code=productOf().main;
+  if(r && RANGE_DAYS[r]) state.range=r;
+  if(t && TABS.some(([k])=>k===t)) state.tab=t;
+}
+
+document.addEventListener("click",(e)=>{
+  const t=e.target.closest("[data-product],[data-contract],[data-group],[data-type],[data-range],[data-tab],[data-proto],[data-theme-btn],#themeBtn,#copyLink,#openSheet,#closeSheet,#typeBtn");
+  if(!t) { document.getElementById("typeMenu").hidden=true; return; }
+  if(t.dataset.product){ setProduct(t.dataset.product); closeSheet(); return; }
+  if(t.dataset.contract){ setContract(t.dataset.contract); closeSheet(); return; }
+  if(t.dataset.group){ state.group=t.dataset.group; renderGroups(); renderCatalog(); return; }
+  if(t.dataset.type){ state.type=t.dataset.type; document.getElementById("typeMenu").hidden=true; document.getElementById("typeBtn").setAttribute("aria-expanded","false"); renderTypeMenu(); renderCatalog(); return; }
+  if(t.dataset.range){ state.range=t.dataset.range; renderChart(); renderRanges(); syncLink(); return; }
+  if(t.dataset.tab){ state.tab=t.dataset.tab; renderTabs(); renderPanel(); syncLink(); return; }
+  if(t.dataset.proto){ state.proto=t.dataset.proto; document.querySelectorAll("[data-proto]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.proto===state.proto))); renderQuote(); renderChart(); renderPanel(); return; }
+  if(t.id==="typeBtn"){ const m=document.getElementById("typeMenu"); m.hidden=!m.hidden; t.setAttribute("aria-expanded",String(!m.hidden)); return; }
+  if(t.dataset.themeBtn!==undefined || t.id==="themeBtn"){ toggleTheme(); return; }
+  if(t.id==="copyLink"){ copyLink(); return; }
+  if(t.id==="openSheet"){ openSheet(); return; }
+  if(t.id==="closeSheet"){ closeSheet(); return; }
+});
+document.getElementById("q").addEventListener("input",(e)=>{ state.q=e.target.value; renderCatalog(); renderSheet(); });
+document.addEventListener("keydown",(e)=>{ if(e.key==="Escape"){ document.getElementById("typeMenu").hidden=true; closeSheet(); } });
+
+function toggleTheme(){
+  const next=document.documentElement.dataset.theme==="dark"?"light":"dark";
+  applyTheme(next);
+}
+function applyTheme(theme){
+  document.documentElement.dataset.theme=theme;
+  document.getElementById("themeBtn").setAttribute("aria-pressed",String(theme==="light"));
+  document.getElementById("themeBtn").textContent=theme==="dark"?"浅色":"暗色";
+  document.querySelectorAll("[data-theme-btn]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.themeBtn===theme)));
+  try{ localStorage.setItem("hs_theme",theme); }catch(err){}
+}
+function copyLink(){
+  const text=location.href;
+  const done=()=>{ const b=document.getElementById("copyLink"); const old=b.textContent; b.textContent="已复制"; setTimeout(()=>b.textContent=old,1200); };
+  if(navigator.clipboard&&navigator.clipboard.writeText){ navigator.clipboard.writeText(text).then(done,()=>fallbackCopy(text,done)); }
+  else fallbackCopy(text,done);
+}
+function fallbackCopy(text,done){
+  const ta=document.createElement("textarea"); ta.value=text; document.body.appendChild(ta); ta.select();
+  try{ document.execCommand("copy"); done(); }catch(err){ alert("深链（可手动复制）：\n"+text); }
+  document.body.removeChild(ta);
+}
+function openSheet(){
+  const dlg=document.getElementById("sheetDialog"); dlg.setAttribute("open",""); dlg.setAttribute("aria-hidden","false");
+  renderSheet(); document.getElementById("closeSheet").focus();
+}
+function closeSheet(){
+  const dlg=document.getElementById("sheetDialog"); dlg.removeAttribute("open"); dlg.setAttribute("aria-hidden","true");
+}
+function renderSheet(){
+  const body=document.getElementById("sheetBody"); if(!body) return;
+  const t=document.createElement("div"); t.id="sheetCatalog"; t.className="list"; renderCatalog(t); body.innerHTML=""; body.appendChild(t);
+}
+
+/* 初始化 */
+initFromHash();
+applyTheme(location.hash && new URLSearchParams(location.hash.replace(/^#\/futures\??/,"")).get("theme")==="light" ? "light" : (document.documentElement.dataset.theme||"dark"));
+renderAll();
+</script>
+</body>
+</html>

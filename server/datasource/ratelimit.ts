@@ -52,6 +52,8 @@ export interface BackoffOptions {
   /** 退避基数毫秒，缺省 2000；第 n 次重试等待 base * 2^(n-1)，封顶 maxDelayMs */
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** 服务端 Retry-After 的上限，缺省 60000：供应商给出超长等待时不能把整条队列挂住 */
+  maxRetryAfterMs?: number;
   sleep?: SleepFn;
   /** 判断错误是否可重试；缺省全部可重试 */
   shouldRetry?: (err: unknown) => boolean;
@@ -77,7 +79,9 @@ export async function withBackoff<T>(fn: () => Promise<T>, opts: BackoffOptions 
       }
       attempt += 1;
       const hint = opts.retryAfterMs?.(err);
-      const delay = hint != null && hint > 0 ? hint : Math.min(base * 2 ** (attempt - 1), cap);
+      // Retry-After 必须封顶：供应商偶发返回超长等待时，不能让单条请求把整条队列挂住数十分钟。
+      const maxHint = opts.maxRetryAfterMs ?? 60_000;
+      const delay = hint != null && hint > 0 ? Math.min(hint, maxHint) : Math.min(base * 2 ** (attempt - 1), cap);
       await sleep(delay, opts.signal);
     }
   }

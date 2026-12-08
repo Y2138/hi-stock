@@ -16,8 +16,8 @@ export async function getSystemSettings(db: SystemSettingsDb): Promise<SystemSet
     `SELECT ${SAFE_COLUMNS} FROM system_setting WHERE singleton = true`,
   );
   const row = result.rows[0];
-  if (!row) throw new Error("system_setting 单例记录不存在");
-  return row;
+  // 空库还没有单例行时按"未配置"返回，读取接口不应报错。
+  return row ?? { hithink_api_key_configured: false, updated_at: new Date(0).toISOString() };
 }
 
 /** 仅供 datasource 服务端认证使用；不得把返回值放入 API、日志或审计。 */
@@ -32,30 +32,14 @@ export async function updateHithinkApiKey(
   db: SystemSettingsDb,
   apiKey: string | null,
 ): Promise<SystemSettings> {
+  // 空库没有单例行时先建行，否则 UPDATE 影响 0 行会静默"成功"。
   const result = await db.query<SystemSettings>(
-    `UPDATE system_setting
-        SET hithink_api_key = $1, updated_at = now()
-      WHERE singleton = true
-      RETURNING ${SAFE_COLUMNS}`,
+    `INSERT INTO system_setting (singleton, hithink_api_key, updated_at)
+     VALUES (true, $1, now())
+     ON CONFLICT (singleton) DO UPDATE
+       SET hithink_api_key = EXCLUDED.hithink_api_key, updated_at = now()
+     RETURNING ${SAFE_COLUMNS}`,
     [apiKey],
   );
-  const row = result.rows[0];
-  if (!row) throw new Error("system_setting 单例记录不存在");
-  return row;
-}
-
-/** 0040 上线兼容：只在库中尚无 Key 时接收一次旧 env 值，运行时请求不再读取 env。 */
-export async function importLegacyHithinkApiKey(
-  db: SystemSettingsDb,
-  legacyValue: string | undefined,
-): Promise<boolean> {
-  const apiKey = legacyValue?.trim();
-  if (!apiKey) return false;
-  const result = await db.query(
-    `UPDATE system_setting
-        SET hithink_api_key = $1, updated_at = now()
-      WHERE singleton = true AND hithink_api_key IS NULL`,
-    [apiKey],
-  );
-  return (result.rowCount ?? 0) > 0;
+  return result.rows[0]!;
 }

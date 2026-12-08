@@ -45,6 +45,7 @@ export interface BarRow {
   rsi14: number | null;
   adjustment: string | null;
   channel: string;
+  fetched_at?: string | null;
 }
 
 export interface TradingCalendarRow {
@@ -136,7 +137,7 @@ export async function listBars(
             CASE WHEN $3 THEN indicator.dea::float ELSE NULL END AS dea,
             CASE WHEN $3 THEN indicator.macd_hist::float ELSE NULL END AS macd_hist,
             CASE WHEN $3 THEN indicator.rsi14::float ELSE NULL END AS rsi14,
-            bar.adjustment, bar.channel
+            bar.adjustment, bar.channel, bar.fetched_at::text
        FROM market_bar bar
        LEFT JOIN market_indicator_value indicator
          ON indicator.instrument_id = bar.instrument_id AND indicator.freq = bar.freq
@@ -191,7 +192,7 @@ export interface LatestDailyBarRow {
 }
 
 /** 最新日线快照：供 Agent 的兼容 snapshot 工具使用，不读取盘中采样。 */
-export async function listLatestDailyBars(db: Db, codes: string[], asOf?: string): Promise<LatestDailyBarRow[]> {
+export async function listLatestDailyBars(db: Db, codes: string[], asOf?: string, availableBefore?: string): Promise<LatestDailyBarRow[]> {
   const result = await db.query<Omit<LatestDailyBarRow, "change_pct">>(
     `SELECT instrument.code, instrument.name, instrument.kind,
             CASE WHEN instrument.kind = 'futures' THEN 'futures_day' ELSE 'day' END AS freq,
@@ -210,12 +211,13 @@ export async function listLatestDailyBars(db: Db, codes: string[], asOf?: string
               WHERE bar.instrument_id = instrument.id
                 AND bar.freq = CASE WHEN instrument.kind = 'futures' THEN 'futures_day' ELSE 'day' END
                 AND ($2::date IS NULL OR bar.bar_date <= $2::date)
+                AND ($3::timestamptz IS NULL OR bar.fetched_at <= $3::timestamptz)
            ) history
           ORDER BY history.bar_date DESC, history.bar_time DESC LIMIT 1
        ) latest ON true
       WHERE instrument.code = ANY($1::text[])
       ORDER BY array_position($1::text[], instrument.code)`,
-    [codes, asOf ?? null],
+    [codes, asOf ?? null, availableBefore ?? null],
   );
   return result.rows.map((row) => ({
     ...row,

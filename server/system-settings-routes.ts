@@ -1,3 +1,4 @@
+import { assertWorkbenchWriteAllowed } from "./modules/workbench/write-guard.js";
 import type http from "node:http";
 import type pg from "pg";
 import { apiErrors } from "./http/router.js";
@@ -18,6 +19,7 @@ export const systemSettingsRoutes = {
   },
 
   async update({ pool, body }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw apiErrors.badRequest("请求体必须是对象");
     }

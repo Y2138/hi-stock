@@ -323,8 +323,12 @@ export async function activateLlmModel(db: Db, id: string): Promise<boolean> {
     [id],
   );
   if ((exists.rowCount ?? 0) === 0) return false;
+  // 空库没有 llm_setting 单例行时，UPDATE 会影响 0 行并静默"成功"；这里必须 upsert。
   await db.query(
-    `UPDATE llm_setting SET active_model_id = $1, updated_at = now() WHERE singleton = true`,
+    `INSERT INTO llm_setting (singleton, active_model_id, updated_at)
+     VALUES (true, $1, now())
+     ON CONFLICT (singleton) DO UPDATE
+       SET active_model_id = EXCLUDED.active_model_id, updated_at = now()`,
     [id],
   );
   return true;

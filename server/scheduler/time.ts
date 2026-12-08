@@ -29,13 +29,19 @@ export function shanghaiDate(date: Date): string {
   return shanghaiDateFormatter.format(date);
 }
 
+export function isCalendarDate(value: string): boolean {
+  if (!/^[1-9]\d{3}-\d{2}-\d{2}$/u.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 /** 历史目标日必须有显式交易日历；仅未来目标日允许暂时按工作日降级。 */
 export function isWeekdayDate(date: string): boolean {
   const day = new Date(`${date}T00:00:00Z`).getUTCDay();
   return day >= 1 && day <= 5;
 }
 
-function shanghaiMinuteOfDay(date: Date): number {
+export function shanghaiMinuteOfDay(date: Date): number {
   const parts = Object.fromEntries(
     shanghaiClockFormatter.formatToParts(date).map((part) => [part.type, part.value]),
   );
@@ -122,6 +128,28 @@ export function cronOccurrences(
     }
   }
   return result;
+}
+
+/** 未来几次计划执行时间（页面用）；坏配置直接返回空数组，不抛错打断清单。 */
+export function upcomingCronRuns(expression: string, count: number, after = new Date()): string[] {
+  try {
+    const cron = new Cron(assertCron(expression), {
+      paused: true,
+      timezone: SCHEDULER_TIMEZONE,
+      mode: "5-part",
+    });
+    const result: string[] = [];
+    let cursor = after;
+    for (let index = 0; index < count; index += 1) {
+      const next = cron.nextRun(cursor);
+      if (!next) break;
+      result.push(next.toISOString());
+      cursor = next;
+    }
+    return result;
+  } catch {
+    return [];
+  }
 }
 
 export function nextCronRun(expression: string, after = new Date()): Date | null {

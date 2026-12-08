@@ -30,9 +30,20 @@ function valuationPercentile(rows: ValuationPeriod[], field: "pe_ttm" | "pb") {
       ? samples.filter(value => value <= current).length / samples.length * 100 : null };
 }
 
-export async function queryStockResearch(db: Db, codes: string[], asOf = shanghaiDate()) {
+/**
+ * availableBefore：按"入库时点"过滤，用于复刻某次运行的冻结事实。
+ * 估值表与财报表只有 created_at（写入时间），日线/分红才是 fetched_at；
+ * 不传时保持原来的"只看 as_of_date"，供页面实时查询使用。
+ */
+export async function queryStockResearch(
+  db: Db,
+  codes: string[],
+  asOf = shanghaiDate(),
+  options: { availableBefore?: string } = {},
+) {
+  const availableBefore = options.availableBefore?.trim() || null;
   const [quotes, evidence, histories] = await Promise.all([
-    listLatestDailyBars(db, codes, asOf),
+    listLatestDailyBars(db, codes, asOf, availableBefore ?? undefined),
     db.query<{
       code: string;
       profile: Record<string, unknown> | null;
@@ -49,7 +60,8 @@ export async function queryStockResearch(db: Db, codes: string[], asOf = shangha
          FROM market_instrument instrument
          LEFT JOIN LATERAL (
            SELECT id, status FROM market_indicator_run
-            WHERE instrument_id = instrument.id AND freq = 'day' ORDER BY id DESC LIMIT 1
+            WHERE instrument_id = instrument.id AND freq = 'day'
+              AND ($4::timestamptz IS NULL OR finished_at <= $4::timestamptz) ORDER BY id DESC LIMIT 1
          ) latest_run ON true
          LEFT JOIN LATERAL (
            SELECT metric.as_of_date::text, metric.calculation_version, run.input_sha256,
@@ -61,6 +73,7 @@ export async function queryStockResearch(db: Db, codes: string[], asOf = shangha
             WHERE metric.instrument_id = instrument.id AND metric.calculation_version = $2
               AND metric.indicator_run_id = latest_run.id AND run.status = 'success'
               AND metric.as_of_date <= $3::date
+              AND ($4::timestamptz IS NULL OR metric.computed_at <= $4::timestamptz)
             ORDER BY metric.as_of_date DESC, metric.computed_at DESC LIMIT 1
          ) profile ON true
          LEFT JOIN LATERAL (
@@ -68,16 +81,18 @@ export async function queryStockResearch(db: Db, codes: string[], asOf = shangha
                   roe, gross_margin, debt_ratio, source
              FROM fundamental_snapshot WHERE instrument_id = instrument.id
               AND as_of_date <= $3::date AND report_period <= $3::date
+              AND ($4::timestamptz IS NULL OR created_at <= $4::timestamptz)
             ORDER BY as_of_date DESC, report_period DESC NULLS LAST, id DESC LIMIT 1
          ) fundamental ON true
          LEFT JOIN LATERAL (
            SELECT as_of_date::text, pe_ttm, pb, ps_ttm, dividend_yield, market_cap, source
              FROM valuation_snapshot WHERE instrument_id = instrument.id
               AND as_of_date <= $3::date
+              AND ($4::timestamptz IS NULL OR created_at <= $4::timestamptz)
             ORDER BY as_of_date DESC, id DESC LIMIT 1
          ) valuation ON true
         WHERE instrument.code = ANY($1::text[])`,
-      [codes, STOCK_CHARACTER_CALCULATION_VERSION, asOf],
+      [codes, STOCK_CHARACTER_CALCULATION_VERSION, asOf, availableBefore],
     ),
     db.query<{ code: string; fundamental_periods: FundamentalPeriod[]; valuations: ValuationPeriod[] }>(
       `SELECT instrument.code,
@@ -90,6 +105,7 @@ export async function queryStockResearch(db: Db, codes: string[], asOf = shangha
                     revenue, net_profit, operating_cashflow, roe, gross_margin, debt_ratio, source
                FROM fundamental_snapshot
               WHERE instrument_id=instrument.id AND as_of_date<=$2::date AND report_period<=$2::date
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
                 AND raw_summary->>'disclosure_date_basis'='reported'
                  AND CASE WHEN jsonb_typeof(raw_summary->'report_date_ms')='number'
                               AND (raw_summary->>'report_date_ms')::numeric > 0
@@ -102,11 +118,12 @@ export async function queryStockResearch(db: Db, codes: string[], asOf = shangha
            SELECT jsonb_agg(to_jsonb(value) ORDER BY value.as_of_date) AS items FROM (
              SELECT as_of_date::text, pe_ttm, pb, source FROM valuation_snapshot
               WHERE instrument_id=instrument.id AND as_of_date<=$2::date
+                AND ($3::timestamptz IS NULL OR created_at <= $3::timestamptz)
               ORDER BY as_of_date, id
            ) value
          ) valuations ON true
         WHERE instrument.code=ANY($1::text[])`,
-      [codes, asOf],
+      [codes, asOf, availableBefore],
     ),
   ]);
   const quoteByCode = new Map(quotes.map((row) => [row.code, row]));

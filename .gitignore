@@ -24,25 +24,21 @@ artifacts/
 .zcode/
 .pi-subagents/
 .playwright-mcp/
+.playwright-cli/
+__tmp/
 
 # 本机业务数据、附件与私有备份
 datavolume/
 private-backups/
 server/uploads/
 server/public/app/
+backend/data/
+backend/bin/
 *.dump
 
-# 固定资产只提交人工确认的当前 v4 包；时间戳导出默认不进入 Git
-bootstrap/*
-!bootstrap/stock_init_2026-08-21_135650.manifest.json
-!bootstrap/stock_init_2026-08-21_135650.ndjson.gz
+bootstrap/
 
-# 研究中间数据（连板回测等，本机保留不入库）
-支撑/tmp/
-
-# 工具临时产物（截图、外部接口调试输出）
+# 工具临时产物
 browser-screenshots/
-i18.json
 
-# 研究台账：结构、模板与每日产物全部入库（用户 2026-11-16 要求每日更新入库）
-# 图表、结论表和评分历史都是分析师产出，不含行情原始数据与密钥。
+# 研究台账保留模板、图表、研究结论和评分历史，原始行情附件放 artifacts/。

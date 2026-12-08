@@ -13,6 +13,8 @@ import {
   updateLlmProvider,
 } from "./repo.js";
 import { LLM_API_PROTOCOLS, type LlmApiProtocol } from "./types.js";
+import { assertWorkbenchWriteAllowed } from "../../modules/workbench/write-guard.js";
+import { probeModel } from "./probe.js";
 
 interface Ctx {
   pool: pg.Pool;
@@ -108,6 +110,7 @@ export const llmConfigRoutes = {
   },
 
   async createProvider({ pool, body }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const b = bodyOf(body);
     const providerKey = requiredString(b, "provider_key").toLowerCase();
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(providerKey)) {
@@ -124,6 +127,7 @@ export const llmConfigRoutes = {
   },
 
   async updateProvider({ pool, params, body }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const b = bodyOf(body);
     const patch: Parameters<typeof updateLlmProvider>[2] = {};
     const name = optionalString(b, "name");
@@ -145,6 +149,7 @@ export const llmConfigRoutes = {
   },
 
   async deleteProvider({ pool, params }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const deleted = await deleteLlmProvider(pool, params.id!);
     if (!deleted) {
       const providers = await listLlmProviders(pool);
@@ -157,6 +162,7 @@ export const llmConfigRoutes = {
   },
 
   async createModel({ pool, params, body }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const b = bodyOf(body);
     const id = await createLlmModel(pool, params.id!, {
       model_key: requiredString(b, "model_key"),
@@ -171,6 +177,7 @@ export const llmConfigRoutes = {
   },
 
   async updateModel({ pool, params, body }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const b = bodyOf(body);
     const patch: Parameters<typeof updateLlmModel>[2] = {};
     for (const key of ["model_key", "name"] as const) {
@@ -193,13 +200,20 @@ export const llmConfigRoutes = {
   },
 
   async deleteModel({ pool, params }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     const result = await deleteLlmModel(pool, params.id!);
     if (result === "active") throw apiErrors.conflict("不能删除当前启用模型，请先切换");
     if (result === "missing") throw apiErrors.notFound(`模型不存在：${params.id}`);
     return { data: await currentList(pool) };
   },
 
+  /** 拨测：不再要求单独的写能力；只对库里已保存的模型发一次最小探测，不改任何配置。 */
+  async probeModel({ pool, params }: Ctx) {
+    return { data: await probeModel(pool, params.id!) };
+  },
+
   async activateModel({ pool, params }: Ctx) {
+    await assertWorkbenchWriteAllowed(pool, "settings");
     if (!(await activateLlmModel(pool, params.id!))) {
       throw apiErrors.notFound(`模型不存在、已停用或所属厂商已停用：${params.id}`);
     }

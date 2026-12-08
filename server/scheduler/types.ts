@@ -1,10 +1,14 @@
 import type pg from "pg";
 
 export type Db = Pick<pg.Pool, "query">;
+/** 数据库 CHECK 允许的四种任务类型；工作台首期只执行 datasource。 */
 export type JobType = "datasource" | "agent_flow" | "analysis" | "worker";
 export type JobStatus =
+  | "planned"
   | "queued"
+  | "acquiring"
   | "running"
+  | "committing"
   | "success"
   | "failed"
   | "partial"
@@ -20,19 +24,12 @@ export interface JobDefinitionRow {
   job_type: JobType;
   config: Record<string, unknown>;
   prompt_id: string | null;
-  /** Agent 任务固定模型；空值表示创建运行会话时跟随系统当前模型。 */
   model_id: string | null;
-  /** 任务职责与产出：说明读取哪些事实、做出什么判断、留下什么结果。 */
   purpose: string | null;
-  /** 调度时段特征：盘前/盘中/盘后/夜间/周末；用于任务分组，不参与调度计算。 */
   phase: JobPhase | null;
-  /** 重要性排序权重：数值越小越靠前。 */
   priority: number | null;
-  /** 单策略任务关联的运行时策略；组合聚合和数据任务为空。 */
   strategy_code: string | null;
-  /** 任务在策略运行时中的受控角色。 */
   agent_role: string | null;
-  /** 仅交易日执行：目标日非交易所日历开市日时 cron/missed 触发不入队；周维护任务为 false。 */
   trading_day_only: boolean;
   execution_scope: "global" | "account";
   enabled: boolean;
@@ -44,6 +41,11 @@ export const JOB_PHASES = ["盘前", "盘中", "盘后", "夜间", "周末"] as 
 export type JobPhase = (typeof JOB_PHASES)[number];
 
 export interface JobRunRow {
+  /** 分域编号：data / agent 各一条序列，旧运行不回填。 */
+  dispatch_scope?: "data" | "agent" | null;
+  dispatch_no?: string | number | null;
+  backfill_of?: string | null;
+  side_effect_policy?: "none" | "full";
   id: string;
   job_id: string;
   prompt_revision_id: string | null;
@@ -87,6 +89,14 @@ export interface JobRunOutputRow {
 export interface JobDefinitionWithLatest extends JobDefinitionRow {
   latest_run: Partial<JobRunRow> | null;
   next_run: string | null;
+  /** 可读执行时机（schedule-text 翻译 cron）；无法翻译时为 null。 */
+  schedule_text?: string | null;
+  /** 未来三次计划执行时间（含 next_run），只给页面展示。 */
+  upcoming?: string[];
+  /** 页面分组：数据任务 / Agent 任务 / 运维任务。 */
+  group?: "data" | "agent" | "ops";
+  /** 新调度是否能认领这条定义；旧系统历史任务为 false。 */
+  unsupported: boolean;
 }
 
 export type DatasourcePipeline =
@@ -98,23 +108,11 @@ export type DatasourcePipeline =
   | "full_market_indicator_refresh"
   | "commodity_copper_sync"
   | "commodity_copper_inventory_sync"
-  | "commodity_copper_macro_sync"
-  | "value_candidate_sync";
+  | "commodity_copper_macro_sync";
 
 export interface DatasourceJobConfig {
   pipeline: DatasourcePipeline;
   export_volume: boolean;
 }
 
-export interface AnalysisJobConfig {
-  analysis_type: "sector_temperature" | "key_levels" | "long_valuation" | "value_monthly_rank" | "ultra_short_auction";
-  request?: { codes?: string[]; as_of?: string; lookback?: number; force?: boolean };
-}
-
-export type AgentFlowJobConfig = Record<string, never>;
-
-export interface WorkerJobConfig {
-  interval_seconds: number;
-}
-
-export type ValidatedJobConfig = DatasourceJobConfig | AnalysisJobConfig | AgentFlowJobConfig | WorkerJobConfig;
+export type ValidatedJobConfig = DatasourceJobConfig;

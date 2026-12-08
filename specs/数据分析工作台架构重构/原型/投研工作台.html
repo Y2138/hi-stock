@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>投研工作台交互原型</title>
+<script>
+try {const saved=localStorage.getItem('hs_theme'); document.documentElement.dataset.theme=['light','dark'].includes(saved)?saved:(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');} catch {}
+</script>
+<style>
+/* 色值仅在令牌定义中声明；复制自工作台 theme.css，确保独立预览。 */
+:root{
+ --hs-bg-canvas:#F5F2EB;--hs-bg-sidebar:#EDE9E0;--hs-bg-topbar:#F9F7F2;--hs-bg-surface:#FFFFFF;--hs-bg-surface-hover:#FAF8F4;--hs-bg-inset:#F7F4ED;--hs-bg-popover:#FFFFFF;
+ --hs-border-subtle:#E4DED3;--hs-border-strong:#C9C1B3;--hs-text-primary:#1B1916;--hs-text-secondary:#534D44;--hs-accent:#B4530F;--hs-accent-soft:#FAEDE3;--hs-accent-border:#E6BD9E;--hs-accent-text:#96430A;
+ --hs-market-up:#C63628;--hs-market-up-fill:rgba(198,54,40,.08);--hs-market-down:#1A7A50;--hs-market-down-fill:rgba(26,122,80,.06);--hs-status-warn:#9E6309;--hs-status-danger:#B83226;--hs-status-ok:#1F7A52;--hs-chart-ref:rgba(27,25,22,.24);--hs-chart-grid:rgba(27,25,22,.06);
+ --hs-on-accent:#FFFFFF;--hs-danger-soft:#FBE9E7;--hs-ok-soft:#E9F5EE;--hs-warn-soft:#FDF3E2;--hs-overlay:rgba(0,0,0,.35);--hs-radius-panel:10px;--hs-radius-inset:7px;color-scheme:light;
+}
+[data-theme="dark"]{
+ --hs-bg-canvas:#101214;--hs-bg-sidebar:#14171A;--hs-bg-topbar:#121518;--hs-bg-surface:#16191D;--hs-bg-surface-hover:#1C2026;--hs-bg-inset:#111417;--hs-bg-popover:#1B1F24;
+ --hs-border-subtle:rgba(255,255,255,.08);--hs-border-strong:rgba(255,255,255,.18);--hs-text-primary:#F2F5F8;--hs-text-secondary:#A6B0BC;--hs-accent:#E59A4B;--hs-accent-soft:rgba(229,154,75,.14);--hs-accent-border:rgba(229,154,75,.38);--hs-accent-text:#F4C488;
+ --hs-market-up:#F0685A;--hs-market-up-fill:rgba(240,104,90,.14);--hs-market-down:#39B980;--hs-market-down-fill:rgba(57,185,128,.14);--hs-status-warn:#E5A93B;--hs-status-danger:#F0685A;--hs-status-ok:#3FB97C;--hs-chart-ref:rgba(255,255,255,.24);--hs-chart-grid:rgba(255,255,255,.05);
+ --hs-on-accent:#101214;--hs-danger-soft:rgba(240,104,90,.14);--hs-ok-soft:rgba(63,185,124,.14);--hs-warn-soft:rgba(229,169,59,.14);color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--hs-bg-canvas);color:var(--hs-text-primary);font:13px/1.62 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums;font-feature-settings:"tnum";transition:background-color 160ms ease,color 160ms ease}
+:focus-visible{outline:2px solid var(--hs-accent);outline-offset:2px}
+[hidden]{display:none!important}
+button,input,textarea,select{font:inherit;color:inherit}
+button,select,summary{cursor:pointer}
+button,select,input:not([type=checkbox]),textarea{min-height:36px;border:1px solid var(--hs-border-strong);border-radius:var(--hs-radius-inset);background:var(--hs-bg-inset);padding:6px 10px;max-width:100%}
+button:hover:not(:disabled){background:var(--hs-bg-surface-hover);border-color:var(--hs-accent-border)}
+button.primary{background:var(--hs-accent);color:var(--hs-on-accent);border-color:var(--hs-accent);font-weight:650}
+button.primary:hover:not(:disabled){background:var(--hs-accent);filter:brightness(1.06)}
+button:disabled{opacity:.6;cursor:not-allowed}
+button[aria-pressed=true],button[aria-current=page]{border-color:var(--hs-accent);background:var(--hs-accent-soft);color:var(--hs-accent-text)}
+button.link{border-color:transparent;background:transparent;color:var(--hs-accent-text);padding-inline:8px;text-align:left}
+input[type=checkbox]{accent-color:var(--hs-accent)}
+textarea{width:100%;resize:vertical}
+h1,h2,h3,p,ul,dl{margin:0} h1{font-size:22px;line-height:1.25} h2{font-size:16px;line-height:1.38} h3{font-size:14px;line-height:1.4} p+p{margin-top:8px} ul{padding-left:20px}
+small,.meta{font-size:12px;color:var(--hs-text-secondary)} code,.mono{font:12px/1.3 ui-monospace,Menlo,monospace}
+.shell{display:grid;grid-template-columns:206px minmax(0,1fr);min-height:100vh}.shell>div{min-width:0}
+aside.rail{position:sticky;top:0;height:100vh;background:var(--hs-bg-sidebar);border-right:1px solid var(--hs-border-subtle);display:flex;flex-direction:column;padding:16px 10px;overflow:auto}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 20px;font-size:16px;font-weight:700}.brand::before{content:'';width:7px;height:20px;border-radius:2px;background:var(--hs-accent)}.brand small{margin-left:auto}
+.nav-label{padding:8px 8px 5px;color:var(--hs-text-secondary);font-size:11px;letter-spacing:.06em}.nav button,.nav .disabled-route{width:100%;display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:36px;text-align:left;border:1px solid transparent;background:transparent;padding:5px 8px;color:var(--hs-text-secondary)}
+.nav button[aria-current=page]{border-color:transparent;border-left-color:var(--hs-accent);border-left-width:2px;background:var(--hs-accent-soft);color:var(--hs-accent-text)}
+.nav .disabled-route{opacity:.68}.rail-foot{margin-top:auto;border-top:1px solid var(--hs-border-subtle);padding:12px 6px 0}.theme-pair{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:6px 0 10px}
+.statusbar{height:52px;position:sticky;top:0;z-index:2;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 18px;background:var(--hs-bg-topbar);border-bottom:1px solid var(--hs-border-subtle)}
+.status-dot{width:7px;height:7px;border-radius:50%;background:var(--hs-accent);flex:none}.menu{display:none}.statusbar .row{gap:8px}
+main{max-width:1440px;margin:auto;padding:18px 24px 32px}.stack{display:grid;gap:12px;min-width:0}.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.spread{justify-content:space-between}.pagehead{margin-bottom:14px;align-items:flex-end}.pagehead h1{margin:4px 0 6px}.eyebrow{font-size:11px;color:var(--hs-accent-text);letter-spacing:.1em;font-weight:650}
+.inspect{margin:0 0 16px;padding:8px 12px;border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-inset);background:var(--hs-bg-inset)}.inspect label{display:inline-flex;align-items:center;gap:8px}.inspect select{background:var(--hs-bg-surface)}
+.panel,.index{border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-panel);background:var(--hs-bg-surface);min-width:0}.panel{padding:14px 16px}.panel>h2,.panel>h3,.panel>.row:first-child{margin-bottom:10px}.reportrail{padding-block:10px}.reportrail .row{margin:0}.reportrail label{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.reportrail select{width:min(100%,23em)}
+.split{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:14px;align-items:stretch}.matrix{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.index{text-align:left;padding:10px 12px;border-color:var(--hs-border-subtle);background:var(--hs-bg-surface);min-height:0;min-width:0}.index strong{font-size:15px}.index .row{gap:5px;margin-top:4px}.index small{display:block}.price{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.1}.up{color:var(--hs-market-up)}.down{color:var(--hs-market-down)}
+.chart{width:100%;height:136px;display:block}.mini{height:44px}.chart .grid{stroke:var(--hs-chart-grid)}.chart .ref{stroke:var(--hs-chart-ref);stroke-dasharray:3 3}.chart polyline{fill:none;stroke:currentColor;stroke-width:2}.chart .end{fill:currentColor}.chart .fill{fill:var(--hs-market-up-fill)}.chart.down .fill{fill:var(--hs-market-down-fill)}.ticks{display:flex;justify-content:space-between;margin-bottom:10px}.ticks small{font-size:11px}
+.cells{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.cell{background:var(--hs-bg-inset);padding:8px 10px;border-radius:var(--hs-radius-inset)}.cell small,.cell strong{display:block}.lead{font-size:14px;font-weight:650;margin-bottom:6px}.gap{border-color:var(--hs-accent-border)}.gap summary,.warntext{color:var(--hs-status-warn)}.badtext{color:var(--hs-status-danger)}
+.badge{display:inline-flex;white-space:nowrap;align-items:center;padding:2px 8px;border-radius:999px;background:var(--hs-bg-inset);color:var(--hs-text-secondary);font-size:12px}.badge.ok{background:var(--hs-ok-soft);color:var(--hs-status-ok)}.badge.warn{background:var(--hs-warn-soft);color:var(--hs-status-warn)}.badge.bad{background:var(--hs-danger-soft);color:var(--hs-status-danger)}
+.state{padding:16px 18px;display:grid;gap:8px;justify-items:start}.state h2{margin:0}.skeleton{height:11px;background:var(--hs-bg-inset);border-radius:4px;width:95%;border:1px solid var(--hs-border-subtle)}.skeleton.short{width:67%}.prog{width:100%;height:6px;accent-color:var(--hs-accent);display:block;margin:9px 0 12px}.branches{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}.branches button{display:grid;text-align:left;min-width:0;justify-items:start;gap:4px;padding:8px}.branches .badge{padding:1px 6px}
+.line{padding:8px 0;border-top:1px solid var(--hs-border-subtle)}.line:first-child{border-top:0}.facts{display:grid;gap:6px}.facts div{padding:8px 10px;border-radius:var(--hs-radius-inset);background:var(--hs-bg-inset)}.facts dt{color:var(--hs-text-secondary);font-size:12px}.facts dd{margin:2px 0 0;overflow-wrap:anywhere}
+.table{width:100%;border-collapse:collapse;table-layout:auto}.table th,.table td{padding:8px;text-align:left;vertical-align:middle;border-bottom:1px solid var(--hs-border-subtle)}.table tbody tr:last-child td{border-bottom:0}.table th{font-weight:500;background:var(--hs-bg-inset);color:var(--hs-text-secondary);font-size:12px}.table td strong,.table td small{display:block}.table td:first-child{min-width:116px}.table td:last-child{text-align:right}.table tbody tr:hover{background:var(--hs-bg-surface-hover)}
+label.field{display:grid;gap:5px}.field>span{font-size:12px;color:var(--hs-text-secondary)}.grow{flex:1 1 190px}.filters{align-items:end}.button-pair{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:6px}.checks{border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-inset);padding:8px 12px;margin:0;min-width:0}.checks label{display:flex;align-items:center;gap:8px;min-height:32px}.nonew{margin-top:10px}.pathlink{justify-self:start}.nowrap{white-space:nowrap}.footnote{margin-top:12px}
+dialog{color:var(--hs-text-primary);border:1px solid var(--hs-border-strong);background:var(--hs-bg-popover);border-radius:var(--hs-radius-panel);width:min(540px,calc(100vw - 28px));max-height:calc(100dvh - 28px);padding:16px;overflow:auto}dialog::backdrop{background:var(--hs-overlay)}
+#sheet.drawer{inset:0 0 0 auto;margin:0;width:min(480px,100vw);height:100dvh;max-height:100dvh;border-radius:0;border-width:0 0 0 1px}.sheethead{margin-bottom:12px;gap:8px}.sheethead h2{flex:1}.navsheet{margin:0 auto 0 0;inset:0 auto 0 0;height:100dvh;max-height:100dvh;width:min(276px,90vw);padding:0;border-radius:0;background:var(--hs-bg-sidebar)}.navsheet .rail{height:100%;border:0}.visually-hidden{position:absolute;height:1px;width:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+@media(max-width:1279px){.shell{grid-template-columns:184px minmax(0,1fr)}.split{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr)}}
+@media(max-width:1023px){.shell{display:block}.shell>aside{display:none}.menu{display:inline-block;min-width:44px}.split{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:767px){
+ main{padding:12px 14px 24px}.statusbar{padding:0 10px}.statusbar .row{gap:6px}.statusbar .wide,.wide{display:none}.panel{padding:12px}.branches{grid-template-columns:repeat(2,minmax(0,1fr))}.row{gap:8px}.pagehead{align-items:flex-start}.pagehead .actions{width:100%}.matrix{gap:8px}.index{padding:8px}.index strong{font-size:13px}.index .row{gap:3px}.price{font-size:26px}.cells{gap:5px}.cell{padding:6px}.cell small{font-size:11px}.table,.table tbody,.table tr,.table td{display:block}.table thead{position:absolute;height:1px;width:1px;overflow:hidden;clip-path:inset(50%)}.table tbody tr{padding:8px 0;border-bottom:1px solid var(--hs-border-subtle)}.table tbody tr:last-child{border-bottom:0}.table td{border:0;padding:3px 0}.table td:last-child{text-align:left}.table td[data-label]::before{content:attr(data-label) '：';color:var(--hs-text-secondary)}.button-pair{justify-content:flex-start}button,select,input:not([type=checkbox]),.nav button,.checks label,summary{min-height:44px}.checks label,summary{align-content:center}.reportrail label,.reportrail select{width:100%}.inspect{align-items:start}.inspect small{max-width:100%}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail" id="desktop-nav" aria-label="工作台导航"></aside>
+  <div>
+    <header class="statusbar">
+      <div class="row"><button type="button" class="menu" data-act="menu" aria-label="打开导航">☰</button><span aria-hidden="true" class="status-dot"></span><span class="meta">12-04 周五 · 午后</span><span class="meta wide">演示行情截至 14:05（北京时间）</span></div>
+      <div class="row"><span class="badge warn">模拟数据</span><button type="button" id="theme-short" data-act="theme">浅色</button></div>
+    </header>
+    <main id="main">
+      <div id="head"></div>
+      <div class="inspect row spread"><label for="scenario"><span>评审场景</span><select id="scenario"><option value="normal">默认示例</option><option value="loading">加载中</option><option value="empty">空态</option><option value="partial">部分成功</option><option value="error">读取失败</option><option value="readonly">只读实例</option></select></label><small>仅供走查状态，不连接正式工作台。</small></div>
+      <div id="body"></div>
+    </main>
+  </div>
+</div>
+<dialog id="nav-sheet" class="navsheet" aria-label="工作台导航"><aside id="mobile-nav" class="rail"></aside></dialog>
+<dialog id="sheet" aria-labelledby="sheet-title"><div class="row sheethead"><h2 tabindex="-1" id="sheet-title"></h2><button type="button" data-act="close">关闭</button></div><div id="sheet-body"></div></dialog>
+<div role="status" class="visually-hidden" id="announce"></div>
+<noscript>此原型不需联网，但需启用 JavaScript 才可进行交互走查。</noscript>
+<script>
+'use strict';
+// 所有报告、时点、代码组合与行情均为模拟；无请求、服务或真实业务写入。
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const pages={market:['大盘结论','看清盘面怎么走、接下来如何判断，以及哪些缺项会改变判断。'],sector:['板块分析','在同一批次内切换流派。已完成结果可读，失败分支单独重试。'],pool:['系统关注池','按原产出流派查看关注与历史计划，按来源复核。'],watch:['自选研究','搜索并添加标的，自定问题和流派，阅读每支独立结论。']};
+const names=['趋势交易派','筹码短线派','企业质量派','A 股情绪接力派','行业景气派','估值修复派'];
+const stocks={a:['中际旭创','300308.SZ','股票'],b:['新易盛','300502.SZ','股票'],c:['贵州茅台','600519.SH','股票'],d:['宁德时代','300750.SZ','股票'],e:['工业富联','601138.SH','股票']};
+const idx=[
+ ['上证指数','000001.SH','3,668.42','+0.38%','3,650–3,660','3,642','58','权重托底，反弹未扩散到多数行业。'],
+ ['沪深300','000300.SH','4,236.18','+0.22%','4,215–4,225','4,198','54','大市值相对占优，持续性仍需成交确认。'],
+ ['创业板指','399006.SZ','2,874.26','−0.45%','2,845–2,860','2,832','51','成长方向分化，回踩不收复不抢先。'],
+ ['科创50','000688.SH','1,327.59','+0.62%','1,310–1,319','1,302','56','硬件相对强，但午后追价风险偏高。']
+];
+const closeIdx=[
+ ['上证指数','000001.SH','3,654.12','+0.16%','3,640–3,650','3,628','55','尾段企稳，次日需看前收附近承接。'],
+ ['沪深300','000300.SH','4,219.23','+0.14%','4,190–4,208','4,180','53','金融护盘未扩散到其他权重。'],
+ ['创业板指','399006.SZ','2,887.45','−0.30%','2,850–2,872','2,835','48','前一交易日收低，不能按反弹已确立处理。'],
+ ['科创50','000688.SH','1,313.07','+0.31%','1,298–1,309','1,281','52','次日需看强势行业内部扩散。']
+];
+const marketRuns={
+ now:{label:'#M204 · 12-04 14:05 · 盘中手动',date:'2026-12-04',time:'14:05',use:'2026-12-04 14:05–15:00',tone:'warn',status:'有缺项',lead:'指数回升，广度未跟上。剩余时段先看承接，不把指数修复当作普涨。',detail:'早盘回落后权重先企稳，午后硬件跑赢。若指数再次回落、成长方向同步破位，原判断不再适用。'},
+ close:{label:'#M203 · 12-03 15:00 · 盘后',date:'2026-12-03',time:'15:00',use:'2026-12-04',tone:'ok',status:'历史 · 已完成',lead:'尾盘企稳，暂按弱修复对待。下一交易日等前收附近确认。',detail:'上一交易日防御方向领先，尾盘指数收回部分跌幅。仅回读当时的判断，不混入今天行情。'},
+ failed:{label:'#M202 · 12-04 10:15 · 失败',date:'2026-12-04',time:'10:15',use:'2026-12-04',tone:'bad',status:'未产出报告'},
+ fresh:{label:'#M205 · 12-04 14:05 · 盘中手动',date:'2026-12-04',time:'14:05',use:'2026-12-04 14:05–15:00',tone:'ok',status:'已完成',lead:'新模拟批次：权重收回早盘跌幅，等待宽基扩散确认。',detail:'仍区分指数方向与个股普遍性，先检查收复是否伴随同向放量。'}
+};
+const sectorRuns={now:{label:'#S204 · 12-04 14:05 · 盘中手动',date:'2026-12-04',time:'14:05',use:'2026-12-04 14:05–15:00'},close:{label:'#S203 · 12-03 15:00 · 历史盘后',date:'2026-12-03',time:'15:00',use:'2026-12-04'},fresh:{label:'#S205 · 12-04 14:05 · 盘中手动',date:'2026-12-04',time:'14:05',use:'2026-12-04 14:05–15:00'}};
+const sectorContent=[
+ ['光通信','相对强度领先，但上冲后承接分化；只保留结构清晰的候选。',['a','b','e']],
+ ['通信设备','关注主动放量后是否有持续承接，追高不作为触发条件。',['a']],
+ ['白酒','关注经营兑现与盈利韧性；不把单日上涨视为基本面改善。',['c']],
+ ['算力硬件','活跃度回升，只有板块扩散后才考虑观察位。',['a']],
+ ['电池','只看景气条件和量价共振，热度本身不是结论。',['d']],
+ ['消费修复','观察景气与估值能否同时改善，暂时没有满足条件的候选。',[]]
+];
+const src=(id,key,school,version,run,date,status,reason)=>({id,key,school,version,run,date,status,reason,owner:status==='pending'?'全局主 Agent':'原产出 Agent'});
+const sources=[
+ src('p1','a',0,'v7','#S204','2026-12-04','active','回踩不破观察区并出现承接，才继续观察。'),
+ src('p2','a',1,'v4','#S197','2026-12-03','pending','上次承接信号未得到持续成交确认，待补核。'),
+ src('p3','a',3,'v3','#S196','2026-12-03','active','板块扩散需与个股强弱一致。'),
+ src('p4','c',2,'v6','#S203','2026-12-04','active','盈利韧性尚可，估值仍需对照最新数据。'),
+ src('p5','c',2,'v5','#S191','2026-12-02','inactive','旧计划已失效；保留原始判断。'),
+ src('p6','d',4,'v2','#S203','2026-12-04','active','等待放量回踩后的主动承接。')
+];
+const s={page:'market',mode:'normal',mrun:'now',index:0,srun:'now',branch:0,poolSchool:'0',poolState:'active',poolTerm:'',watchTerm:'',watchKey:null,watchAgent:0,watchRun:0};
+const owned={c:[{id:'#W197',date:'2026-12-03',question:'盈利韧性会改变观察节奏吗？',agents:[2,5],partial:false}]};
+const retried=new Set(), retriedMarkets=new Set(), added=new Map(), poolReviewed=new Set();
+let pendingSector=null, pendingLabel='', pendingPage='', pendingRun='', sheetContext=null, sheetReturn=null, navReturn=null, serial=0, pageTimer=0;
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const badge=(text,tone='')=>`<span class="badge ${tone}">${esc(text)}</span>`;
+const btn=(text,action,value='',opts={})=>`<button type="button" data-act="${action}" data-val="${esc(value)}"${opts.class?` class="${opts.class}"`:''}${opts.disabled?' disabled':''}${opts.pressed===undefined?'':` aria-pressed="${opts.pressed}"`}${opts.label?` aria-label="${esc(opts.label)}"`:''}>${esc(text)}</button>`;
+const option=(value,label,current)=>`<option value="${esc(value)}"${String(value)===String(current)?' selected':''}>${esc(label)}</option>`;
+const select=(key,items,current,label)=>`<select id="${key}" data-field="${key}" aria-label="${label}">${items.map(([v,t])=>option(v,t,current)).join('')}</select>`;
+const state=(title,text,action='',label='',value='')=>`<div class="panel state"><h2>${title}</h2><p class="meta">${text}</p>${action?btn(label,action,value):''}</div>`;
+const facts=rows=>`<dl class="facts">${rows.map(([t,v])=>`<div><dt>${t}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
+const speak=text=>{$('#announce').textContent=text;};
+const readOnly=()=>s.mode==='readonly';
+const match=(key,q)=>stocks[key].some(v=>v.toLowerCase().includes(q.toLowerCase().trim()));
+const name=k=>esc(stocks[k][0]);
+const symbolLine=k=>`<strong>${name(k)}</strong><small class="mono">${stocks[k][1]}</small>`;
+const note=`<small class="meta">此处为模拟业务状态，刷新后不保留操作。</small>`;
+
+function navMarkup(mobile){
+ return `<div class="brand">hi-stock <small>2.0</small></div><nav class="nav" aria-label="页面"><p class="nav-label">工作区</p><span class="disabled-route">首页驾驶舱 <small>本批未做</small></span>${Object.entries(pages).map(([k,[label]])=>`<button type="button" data-act="nav" data-val="${k}"${k===s.page?' aria-current="page"':''}>${label}${k==='market'?'<small>#M204</small>':k==='sector'?'<small>6 流派</small>':''}</button>`).join('')}<span class="disabled-route">市场消息 <small>未做</small></span><p class="nav-label">市场与远期</p><span class="disabled-route">期货行情 <small>未做</small></span><span class="disabled-route">商品研究 <small>远期</small></span><p class="nav-label">控制面</p><span class="disabled-route">任务管理 <small>未做</small></span><span class="disabled-route">设置 · Agent <small>未做</small></span></nav><div class="rail-foot"><small>显示主题</small><div class="theme-pair" aria-label="显示主题">${btn('暗色','theme','dark',{pressed:document.documentElement.dataset.theme==='dark'})}${btn('浅色','theme','light',{pressed:document.documentElement.dataset.theme==='light'})}</div><small>方向 C · 四页评审 v1</small>${mobile?`<div style="margin-top:8px">${btn('关闭导航','close-nav')}</div>`:''}</div>`;
+}
+function syncTheme(){const theme=document.documentElement.dataset.theme; $('#theme-short').textContent=theme==='dark'?'浅色':'暗色'; $$('.theme-pair button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.val===theme)));}
+function setTheme(theme){document.documentElement.dataset.theme=theme;try{localStorage.setItem('hs_theme',theme);}catch{}syncTheme();}
+function activate(page,focus=true){
+ if(!Object.hasOwn(pages,page))return;
+ s.page=page;s.mode='normal';$('#scenario').value='normal';
+ if(location.hash!==`#${page}`) history.replaceState(null,'',`#${page}`);
+ $$('.nav button').forEach(b=>{if(b.dataset.val===page)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
+ if($('#nav-sheet').open){navReturn=null;$('#nav-sheet').close();}
+ render(); window.scrollTo(0,0);if(focus)$('#page-title').focus({preventScroll:true});
+}
+function render(focusSelector=''){
+ const [title,desc]=pages[s.page];
+ const launching=(s.page==='market'||s.page==='sector');
+ $('#head').innerHTML=`<header class="pagehead row spread"><div><div class="eyebrow">投研驾驶舱 / ${String(Object.keys(pages).indexOf(s.page)+1).padStart(2,'0')}</div><h1 id="page-title" tabindex="-1">${title}</h1><p class="meta">${desc}</p></div>${launching?`<div class="row actions">${btn('盘中实时分析','launch','intraday',{class:'primary',disabled:readOnly()||pendingPage===s.page})}${btn('盘后补跑','launch','close',{disabled:readOnly()||pendingPage===s.page})}</div>`:''}</header>`;
+ const readonly=readOnly()?`<p class="panel gap nonew">${badge('只读实例','warn')} 可以浏览报告；发起、采纳、复核等写操作不可用。</p>`:'';
+ let html;
+ if(s.mode==='loading') html='<section class="panel state" aria-busy="true"><h2>正在加载</h2><p class="meta">导航仍可用。评审时可切回默认示例。</p><div class="skeleton"></div><div class="skeleton short"></div><div class="skeleton"></div></section>';
+ else if(s.mode==='error'&&s.page!=='market') html=state('读取失败',({sector:'未能读取所选批次，已保留流派选择。',pool:'未能读取名单，已保留流派、状态和搜索。',watch:'暂时无法读取目录或报告，已保留当前选择。'})[s.page],'recover','重新读取');
+ else html=({market:market,sector:sector,pool:pool,watch:watch})[s.page]();
+ $('#body').innerHTML=`<div class="stack">${readonly}${html}</div>`;
+ if(focusSelector)$(focusSelector)?.focus({preventScroll:true});
+}
+function rail(run,id,items,current,extra=''){
+ return `<div class="panel reportrail"><div class="row spread"><label for="${id}"><span class="meta">分析批次</span>${select(id,items,current,'分析批次')}</label><div class="row"><span class="meta">分析日 ${run.date} · 行情截至 ${run.time}</span>${extra}</div></div>${pendingPage===s.page?`<small role="status">${pendingLabel}</small>`:''}</div>`;
+}
+const patterns=[[65,61,70,67,80,73,62,49,55,43,48,31],[73,62,76,59,65,54,59,44,53,40,48,40],[36,40,35,53,57,47,69,66,77,69,76,72],[74,67,57,61,51,55,47,35,42,25,40,23]];
+function chart(i,hist,mini=false){
+ const values=patterns[i].map((v,j)=>hist?Math.max(17,Math.min(89,v+(j%3===0?10:-6))):v);
+ const pts=values.map((v,j)=>`${j*40},${v}`).join(' ');const down=i===2;
+ return `<svg class="chart ${down?'down':'up'} ${mini?'mini':''}" viewBox="0 0 440 100" preserveAspectRatio="none" aria-hidden="true"><path class="grid" d="M0 20H440 M0 40H440 M0 60H440 M0 80H440" fill="none"/><path class="ref" d="M0 58H440"/><polygon class="fill" points="0,100 ${pts} 440,100"/><polyline points="${pts}" vector-effect="non-scaling-stroke"/><circle class="end" cx="437" cy="${values.at(-1)}" r="2.5"/></svg>`;
+}
+const change=x=>`<span class="${x[3].startsWith('+')?'up':'down'}">${x[3].startsWith('+')?'▲':'▼'} ${x[3]}</span>`;
+function market(){
+ const id=s.mrun,r=marketRuns[id],historyView=id==='close',result=!['empty','error'].includes(s.mode)&&(id!=='failed'||retriedMarkets.has(id));
+ const items=Object.entries(marketRuns).filter(([k])=>k!=='fresh'||retriedMarkets.has('fresh')).map(([k,v])=>[k,k==='failed'&&retriedMarkets.has(k)?v.label.replace('失败','重试完成'):v.label]);
+ const bars=historyView?closeIdx:idx;
+ const i=s.index,x=bars[i];
+ const ok=result&&id!=='failed';const scope=historyView?'下一交易日预期':'当日剩余时段推演（截至 15:00）';
+ const missing=s.mode==='partial'||id==='now';
+ const matrix=`<div class="matrix" aria-label="四指数矩阵">${bars.map((v,j)=>`<button type="button" class="index" data-act="index" data-val="${j}" aria-pressed="${i===j}" aria-label="${v[0]}"><strong>${v[0]}</strong><small class="mono">${v[1]}</small><span class="row"><strong>${v[2]}</strong>${change(v)}</span>${chart(j,historyView,true)}<small>${ok?`主情景 ${v[6]}%`:'结论暂不可读'}</small></button>`).join('')}</div>`;
+ const stage=`<section class="panel"><div class="row spread"><div><h2>${x[0]} <code>${x[1]}</code></h2><small>${historyView?'历史批次行情':'模拟分时'} · ${historyView?r.date:'2026-12-04'} ${historyView?r.time:'14:05'}</small></div>${badge('模拟行情')}</div><div class="row"><span class="price">${x[2]}</span>${change(x)}</div>${chart(i,historyView)}<div class="ticks"><small>09:30</small><small>11:30 / 13:00</small><small>${historyView?'15:00':'14:05'}</small></div>${ok?`<div class="cells"><div class="cell"><small>回踩观察区</small><strong>${x[4]}</strong></div><div class="cell"><small>主情景</small><strong>${x[6]}% · 震荡</strong></div><div class="cell"><small>判断失效位</small><strong class="badtext">${x[5]}</strong></div></div>`:''}</section>`;
+ const timeline=rail(r,'mrun',items,id,s.mode==='empty'?badge('无可读报告'):s.mode==='error'?badge('读取失败','bad'):badge(id==='failed'&&retriedMarkets.has(id)?'重试完成':s.mode==='partial'?'部分成功':r.status,s.mode==='partial'?'warn':id==='failed'?(retriedMarkets.has(id)?'ok':'bad'):r.tone));
+ let report;
+ if(s.mode==='empty')report=state('暂无可读报告','没有历史成功分析，独立的行情区仍可浏览。','launch','发起盘中分析','intraday');
+ else if(s.mode==='error')report=state('大盘报告读取失败','行情区仍可用，重试只重新读取报告。','recover','重新读取');
+ else if(!result)report=state('本批次失败，未产出报告','行情区是独立的模拟行情，不代表此批次已完成。可重试原批次，也可另选历史成功批次。','retry-market','重试此批次');
+ else if(id==='failed')report=`<section class="panel" aria-label="重试结果"><h2>盘面解读 · 重试完成</h2><p>10:15 原时点：开盘分化，早盘先看权重是否稳住。此历史结果不使用上方 14:05 独立行情。</p><p class="meta">适用 2026-12-04 10:15–15:00 · 早盘样本不能代表全天。</p></section>`;
+ else report=`<div class="split"><section class="panel"><div class="row spread"><h2>盘面解读</h2><small class="mono">${r.label.split(' · ')[0]}</small></div><p class="lead">${r.lead}</p><p class="meta">${r.detail}</p><details class="footnote"><summary>关键论点与反证</summary><ul><li>${x[7]}</li><li>若回落未能收回观察区，降低对反弹延续的判断。</li></ul></details></section><section class="panel gap"><h2>影响判断的缺项 ${missing?'（2）':'（0）'}</h2>${missing?'<p>广度与部分行业覆盖不足，不能推出全市场同步走强。</p><details><summary>展开缺项</summary><ul><li>个股广度仅覆盖部分样本。</li><li>部分行业缺当时的可比成交额。</li></ul></details>':'<p class="meta">示例未记录会改变主判断的缺项。</p>'}<p class="meta footnote">对应本批次行情截至 ${r.date} ${r.time}</p></section></div><section class="panel"><div class="row spread"><h2>${scope}</h2><small>适用 ${r.use}</small></div><p class="lead">${x[0]} · ${x[7]}</p><div class="cells">${[['主情景：震荡',x[6]],['偏强：放量扩散',24],['偏弱：失守回踩区',76-Number(x[6])]].map(([k,v])=>`<div class="cell"><small>${k}</small><strong>${v}%</strong></div>`).join('')}</div>${historyView?'<details class="footnote"><summary>复盘：实际走势与既有预期</summary><p>前一版预期低开后修复；上午走势贴近预期，但尾盘修复力度低于主情景。此处仅回读 12-03 复盘，不把 12-04 结果计入。</p></details>':''}</section>`;
+ return timeline+`<div class="split">${stage}${matrix}</div>`+report;
+}
+function sector(){
+ const id=s.srun,r=sectorRuns[id],hist=id==='close',fail=(id==='now'||s.mode==='partial')&&!retried.has(id),b=s.branch;
+ const busy=pendingSector?.run===id, count=fail||busy?5:6;
+ const items=Object.entries(sectorRuns).filter(([k])=>k!=='fresh'||retried.has('fresh')).map(([k,v])=>[k,v.label]);
+ const confirmed=added.get(id)||[];
+ if(s.mode==='empty')return state('暂无板块分析','尚无可读批次，不等同于筛选后无候选。','launch','发起盘中板块分析','intraday');
+ const timeline=rail(r,'srun',items,id,badge(hist?'历史盘后版':'盘中不自动入池')+badge(`${count}/6 完成`,count===6?'ok':'warn'));
+ const branchTabs=`<section class="panel"><div class="row spread"><h2>流派进度</h2><small>${count===6?'已完成':'已完成分支不受影响'} · 适用 ${r.use}</small></div><progress class="prog" aria-label="流派完成数" max="6" value="${count}"></progress><div class="branches">${names.map((n,j)=>`<button type="button" data-act="branch" data-val="${j}" aria-label="${n}" aria-pressed="${b===j}"><strong>${n}</strong>${badge(j===2&&busy?'重试中':j===2&&fail?'失败':'已完成',j===2&&busy?'warn':j===2&&fail?'bad':'ok')}</button>`).join('')}</div></section>`;
+ let content;
+ if(b===2&&busy)content='<section class="panel state" aria-busy="true"><h2>企业质量派 · 正在重试</h2><p class="meta">原批次与其它五个流派结论保留。</p><div class="skeleton"></div><div class="skeleton short"></div></section>';
+ else if(b===2&&fail)content=`<section class="panel state"><h2>企业质量派 · ${badge('失败','bad')}</h2><p>本分支未提交可读结论。可继续查看其他五支。</p>${btn('只重试企业质量派','retry-sector','',{class:'primary',disabled:readOnly()})}</section>`;
+ else {
+  const [board,reason,defaultKeys]=sectorContent[b];const keys=hist?({0:['a'],1:['a'],2:['c'],3:[],4:['d'],5:[]})[b]:defaultKeys;
+  const rows=keys.map(k=>{
+   const existing=hist?sources.find(v=>v.key===k&&v.school===b&&v.run==='#S203'):sources.find(v=>v.key===k&&v.school===b&&v.run===r.label.split(' · ')[0]);
+   const picked=!!existing?.adopted, inPool=!!existing;
+   const action=inPool?btn('看关注池','to-pool',`${k}:${b}`,{class:'link',label:`看关注池：${stocks[k][0]}`}):hist?'<small>原批次未记入池</small>':confirmed.includes(k)?'<small>本批其他流派已采纳</small>':btn('加入关注池','adopt',k,{disabled:readOnly()||confirmed.length>=2,label:`加入关注池：${stocks[k][0]}`});
+   const thesis=k==='b'?'回踩后需要量能确认，不追拉升。':k==='e'?'同板块承接未扩散，先观察。':k==='c'?'等待估值与盈利预期交叉验证。':'回踩不破且出现主动承接时再看。';
+   return `<tr><td>${symbolLine(k)}</td><td data-label="观察条件">${thesis}</td><td>${inPool?badge(picked?'已手动入池':'已有该流派来源','ok'):badge('未入池','warn')}</td><td>${action}</td></tr>`;
+  });
+  content=`<section class="panel"><div class="row spread"><h2>${names[b]} · ${board}</h2><small>${hist?'历史结论 · 仅浏览':`本批已手动采纳 ${confirmed.length}/2 · 跨流派共享`}</small></div><p class="lead">${reason}</p><p class="meta">反证：相对强度回到板块均值以下，或回踩后无法收复，不延续原判断。</p></section><section class="panel"><div class="row spread"><h2>候选标的</h2><small>行情截至 ${r.date} ${r.time}</small></div>${rows.length?`<table class="table"><thead><tr><th scope="col">标的</th><th scope="col">观察条件</th><th scope="col">入池状态</th><th scope="col">操作</th></tr></thead><tbody>${rows.join('')}</tbody></table>`:'<p>有效空名单：本流派没有找到同时满足结构和承接条件的候选。</p>'}</section>`;
+ }
+ return timeline+branchTabs+content;
+}
+const statuses={active:['关注中','ok'],pending:['待复核','warn'],inactive:['已失效','bad']};
+function poolRows(){
+ const term=s.poolTerm.trim();
+ return sources.filter(x=>(term?match(x.key,term):(s.poolSchool==='all'||x.school===Number(s.poolSchool)))&&(s.poolState==='all'||s.poolState===x.status));
+}
+function listPool(){
+ if(s.mode==='empty')return '<p class="meta">关注池暂无标的。已采纳并确认的板块候选才会进入关注池。</p>';
+ const found=poolRows();if(!found.length)return `<p class="meta">${s.poolTerm?'未找到匹配标的，可换名称或代码。':'当前流派与状态筛选无记录，可查看全部状态。'}</p>${s.poolTerm?'':btn('查看全部状态','all-pool')}`;
+ const keys=[...new Set(found.map(v=>v.key))].sort((a,b)=>found.find(v=>v.key===b).date.localeCompare(found.find(v=>v.key===a).date));
+ return `<table class="table"><thead><tr><th scope="col">标的</th><th scope="col">匹配来源 / 适用日</th><th scope="col">关注状态及观察条件</th><th scope="col">操作</th></tr></thead><tbody>${keys.map(k=>{const matches=found.filter(v=>v.key===k),x=matches[0];return `<tr><td>${symbolLine(k)}</td><td><strong>${names[x.school]}${matches.length>1?` 等 ${matches.length} 个版本/来源`:''}</strong><small>${x.date}${x.date<'2026-12-04'?' · 历史计划':''} · ${x.run}</small></td><td>${badge(...statuses[x.status])}<small>${x.reason}</small></td><td>${btn('看依据','pool-detail',x.id,{class:'link',label:`看依据：${stocks[k][0]}`})}</td></tr>`;}).join('')}</tbody></table>`;
+}
+function pool(){
+ const universe=s.mode==='empty'?[]:sources;
+ const count=new Set(universe.map(x=>x.key)).size;
+ return `<section class="panel"><div class="row spread"><h2>关注清单</h2><small>全池 ${count} 只（按标的去重）</small></div><div class="row filters"><label class="field"><span>原产出流派</span>${select('poolSchool',[['all','全部流派'],...names.map((n,j)=>[j,`${n} · ${new Set(universe.filter(v=>v.school===j).map(v=>v.key)).size}`])],s.poolSchool,'原产出流派')}</label><label class="field"><span>关注状态</span>${select('poolState',[['active','关注中'],['pending','待复核'],['inactive','已失效'],['all','全部状态']],s.poolState,'关注状态')}</label><label class="field grow"><span>跨流派搜索</span><input id="pool-term" type="search" value="${esc(s.poolTerm)}" placeholder="输入股票名称、代码"></label></div></section>${s.mode==='partial'?'<p class="panel gap">'+badge('部分复核完成','warn')+' 一条来源待复核，其它来源的关注状态不变。</p>':''}<section class="panel" aria-label="关注池列表" id="pool-list">${listPool()}</section>`;
+}
+function watchSearch(){
+ const q=s.watchTerm.trim();if(!q)return '<p class="meta">支持中文名、代码前缀和完整代码。试试「新易盛」或「3005」。</p>';
+ const results=Object.keys(stocks).filter(k=>match(k,q));
+ return results.length?results.map(k=>`<div class="row spread line"><div>${symbolLine(k)} <small>${stocks[k][2]}</small></div>${btn(owned[k]?'查看已有研究':'添加并打开','select-watch',k,{disabled:readOnly()&&!owned[k],label:`${owned[k]?'查看已有研究':'添加并打开'}：${stocks[k][0]}`})}</div>`).join(''):'<p class="meta">目录无匹配，可用完整代码再试。</p>';
+}
+function watch(){
+ if(s.mode!=='empty'&&s.watchKey&&owned[s.watchKey])return watchReport(s.watchKey);
+ const keys=s.mode==='empty'?[]:Object.keys(owned);
+ return `<section class="panel stack"><h2>搜索标的</h2><label class="field"><span>名称或代码</span><input id="watch-term" type="search" value="${esc(s.watchTerm)}" placeholder="例如 新易盛 / 3005"></label><div id="watch-matches">${watchSearch()}</div></section><section class="panel"><div class="row spread"><h2>我的自选</h2><small>${keys.length} 只</small></div>${keys.length?keys.map(k=>`<div class="row spread line"><div>${symbolLine(k)} <small>${owned[k].length} 份报告</small></div>${btn('打开研究','select-watch',k,{label:`打开研究：${stocks[k][0]}`})}</div>`).join(''):'<p class="meta">暂无自选，通过上方目录添加标的。自选不会自动进入系统关注池。</p>'}</section>`;
+}
+function watchReport(k){
+ const runs=owned[k],r=runs[s.watchRun]||runs[0];
+ const header=`<section class="panel"><div class="row spread">${btn('← 返回自选列表','watch-list')}<div class="row">${btn('发起研究','research',k,{class:'primary',disabled:readOnly()||pendingRun===k})}</div></div><h2 id="watch-title" tabindex="-1">${name(k)} <code>${stocks[k][1]}</code></h2><p class="meta">原有自选研究入口 · 不自动加入系统关注池</p></section>`;
+ if(pendingRun===k)return header+'<section class="panel state" aria-busy="true"><h2>研究已受理 · 正在运行</h2><p class="meta">已提交不等于已产生报告。</p><div class="skeleton"></div><div class="skeleton short"></div></section>';
+ if(!r)return header+state('暂无研究报告','可配置日期、研究派别及问题后发起研究。');
+ const a=r.agents.includes(s.watchAgent)?s.watchAgent:r.agents[0];
+ const failed=(r.partial||s.mode==='partial')&&a===r.agents.at(-1)&&!r.fixed;
+ return header+`<section class="panel stack"><div class="row spread"><div><h2>研究报告 ${r.id}</h2><small>手动 · 行情截至 ${r.date} 15:00</small></div>${select('watchRun',runs.map((v,j)=>[j,`${v.date} · ${v.id}`]),s.watchRun,'研究历史批次')}</div><div class="row" aria-label="研究派别">${r.agents.map(i=>btn(names[i],'watch-agent',i,{pressed:i===a})).join('')}</div><div class="cell"><small>研究问题</small><strong>${esc(r.question||'按流派默认研究问题')}</strong></div>${failed?`<div class="state"><h2>本派报告未产出 ${badge('部分成功','warn')}</h2><p>其它派别的已产出报告保留。</p>${btn('只重试此派别','watch-retry','',{disabled:readOnly()})}</div>`:`<div class="row spread"><h3>${names[a]} · 结论</h3>${badge('可读','ok')}</div><p class="lead">${a===2||a===5?'盈利与估值仍需交叉验证，样本不足前保留观察。':'当前结构有改善迹象，但确认信号未齐，先观察回踩后的承接。'}</p>${facts([['判断要点','关注条件是否继续成立，不把单一技术或基本面线索当成结论。'],['关键反证','若相对强弱转弱，或新一期披露与当前假设背离，重估判断。'],['影响判断的缺项','缺少最近一期可比数据，当前判断不能外推。']])}`}</section>`;
+}
+function showSheet(kind,value,trigger){
+ const sheet=$('#sheet');sheetContext={kind,value};sheetReturn=trigger||sheetReturn;
+ sheet.classList.toggle('drawer',kind==='pool');renderSheet();if(!sheet.open)sheet.showModal();$('#sheet-title').focus({preventScroll:true});
+}
+function renderSheet(){
+ const {kind,value}=sheetContext;let title,body;
+ if(kind==='pool'){
+  const x=sources.find(z=>z.id===value);const same=sources.filter(z=>z.key===x.key);
+  title=`${stocks[x.key][0]} · 关注依据`;
+  body=`<div class="stack"><p class="meta">${stocks[x.key][1]} · 按来源阅读，操作只影响当前来源。</p><label class="field"><span>来源流派及版本</span>${select('source',same.map(z=>[z.id,`${names[z.school]} ${z.version} · ${z.run}`]),x.id,'来源流派及版本')}</label><div class="row">${badge(...statuses[x.status])}${x.date<'2026-12-04'?badge('历史计划'):''}<small>计划适用 ${x.date}</small></div>${facts([['原关注理由',x.reason],['触发条件','标的守住观察区，且板块出现主动承接。'],['失效条件','有效跌破观察区间后未收复。'],['复核归属',`${x.owner} · ${poolReviewed.has(x.id)?'模拟复核已回执，原计划未改写。':x.status==='pending'?'待复核，当前不替换原判断。':'按来源保留既有复核状态。'}`]])}<div class="row">${btn('发起复核','review-pool',x.id,{disabled:readOnly()||x.status==='inactive'})}${btn('标记本来源失效','invalidate',x.id,{disabled:readOnly()||x.status==='inactive'})}${x.owner==='全局主 Agent'?btn('交回原 Agent','handoff-source',x.id,{disabled:readOnly()}):''}</div>${note}</div>`;
+ } else if(kind==='research'){
+  title='发起自选研究';
+  body=`<form id="research-form" class="stack"><p>${symbolLine(value)}</p><label class="field"><span>研究所用交易日</span><input name="date" type="date" value="2026-12-03" max="2026-12-04" required></label><p class="meta">默认使用最近满足条件的交易日；选 12-04 会演示等待日线。</p><fieldset class="checks"><legend>选择研究派别（至少一项）</legend>${names.map((n,i)=>`<label><input type="checkbox" name="agent" value="${i}" ${i===0?'checked':''}>${n}</label>`).join('')}</fieldset><label class="field"><span>你的问题或观察范围（可选）</span><textarea name="question" rows="3" maxlength="160" placeholder="例如：回踩后需看到什么信号，才算承接？"></textarea></label><p class="badtext" id="form-error" role="alert"></p><div class="row"><button type="submit" class="primary">模拟提交研究</button>${btn('取消','close')}</div></form>`;
+ } else if(kind==='adopt'){
+  title='确认加入关注池';body=`<div class="stack"><p>将 <strong>${name(value)}</strong> 加入「${names[s.branch]}」的关注来源。仅模拟本次确认，不会自动交易。</p><p class="meta">原批次 ${sectorRuns[s.srun].label.split(' · ')[0]} · 本批已确认 ${(added.get(s.srun)||[]).length}/2；流派共享额度。</p><div class="row">${btn('确认采纳','confirm-adopt',value,{class:'primary'})}${btn('取消','close')}</div></div>`;
+ } else if(kind==='invalidate'||kind==='handoff'){
+  const x=sources.find(z=>z.id===value);title=kind==='invalidate'?'确认仅标记本来源失效':'确认交回原 Agent';
+  body=`<div class="stack"><p>${name(x.key)} · ${names[x.school]} ${x.version}。不会改动其它来源，也不改写原产出。</p><div class="row">${btn('确认操作',kind==='invalidate'?'confirm-invalidate':'confirm-handoff',x.id,{class:'primary'})}${btn('返回依据','pool-back',x.id)}</div></div>`;
+ } else {
+  title=value==='close'?'盘后补跑':'发起盘中实时分析';
+  body=value==='close'?`<div class="stack"><p>当日模拟时点为 14:05，尚未收盘。盘后补跑不替代盘中分析。</p><p class="meta">可回读 12-03 盘后报告，不为当日提前生成盘后结论。</p>${btn('查看 12-03 盘后批次','open-history')}</div>`:`<div class="stack"><p>模拟提交一条 ${pages[s.page][0]}运行。仅供研究查阅，不触发入池、通知或真实模型。</p><p class="meta">分析日 2026-12-04 · 时点 14:05 · 适用当日剩余时段</p><div class="row">${btn('确认模拟发起','confirm-launch','',{class:'primary'})}${btn('取消','close')}</div></div>`;
+ }
+ $('#sheet-title').textContent=title;$('#sheet-body').innerHTML=body;
+}
+function restore(selector){if(!$('#sheet').open&&$(selector))$(selector).focus({preventScroll:true});}
+function reread(){
+ const page=s.page;s.mode='loading';$('#scenario').value='loading';render();speak('正在重新读取');
+ clearTimeout(pageTimer);pageTimer=setTimeout(()=>{if(s.page===page&&s.mode==='loading'){s.mode='normal';$('#scenario').value='normal';render('#page-title');speak('读取恢复');}},450);
+}
+function searchUpdate(input){
+ if(input.id==='pool-term'){s.poolTerm=input.value;$('#pool-list').innerHTML=listPool();}
+ if(input.id==='watch-term'){s.watchTerm=input.value;$('#watch-matches').innerHTML=watchSearch();}
+}
+document.addEventListener('input',e=>searchUpdate(e.target));
+document.addEventListener('change',e=>{
+ const field=e.target.dataset.field,v=e.target.value;
+ if(e.target.id==='scenario'){clearTimeout(pageTimer);s.mode=v;if(v==='partial'&&s.page==='watch'){const r=owned[s.watchKey]?.[s.watchRun];if(r?.agents.length>1&&!r.fixed)s.watchAgent=r.agents.at(-1);else{s.watchKey='c';s.watchRun=0;s.watchAgent=5;}}render();return;}
+ if(field==='source'){sheetContext.value=v;renderSheet();$('#source').focus({preventScroll:true});return;}
+ if(!field)return;s[field]=field==='watchRun'?Number(v):v;render(`#${field}`);
+});
+$('#nav-sheet').addEventListener('close',()=>{if(navReturn?.isConnected)navReturn.focus();navReturn=null;});
+$('#sheet').addEventListener('close',()=>{const target=sheetReturn;sheetContext=null;sheetReturn=null;if(target?.isConnected)target.focus({preventScroll:true});});
+for(const id of ['#sheet','#nav-sheet'])$(id).addEventListener('click',e=>{const d=e.currentTarget;if(e.target!==d)return;const r=d.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)d.close();});
+const writeActions=new Set(['launch','confirm-launch','retry-market','retry-sector','adopt','confirm-adopt','review-pool','invalidate','handoff-source','confirm-invalidate','confirm-handoff','research','watch-retry']);
+document.addEventListener('click',e=>{
+ const el=e.target.closest('button[data-act]');if(!el)return;const {act:a,val:v}=el.dataset;
+ if(readOnly()&&writeActions.has(a))return;
+ switch(a){
+  case 'nav': activate(v);break;
+  case 'menu': navReturn=el;$('#nav-sheet').showModal();$('#mobile-nav [aria-current]').focus();break;
+  case 'close-nav':$('#nav-sheet').close();break;
+  case 'theme':setTheme(v||(document.documentElement.dataset.theme==='dark'?'light':'dark'));break;
+  case 'close':$('#sheet').close();break;
+  case 'index':case 'branch':case 'watch-agent':s[a==='watch-agent'?'watchAgent':a]=Number(v);render(`[data-act="${a}"][data-val="${v}"]`);break;
+  case 'recover':reread();break;
+  case 'all-pool':s.poolState='all';render('#poolState');break;
+  case 'launch':showSheet('launch',v,el);break;
+  case 'open-history':$('#sheet').close();s[s.page==='market'?'mrun':'srun']='close';s.mode='normal';$('#scenario').value='normal';render('#page-title');break;
+  case 'confirm-launch':{
+   const p=s.page;$('#sheet').close();pendingPage=p;pendingLabel='已受理 · 正在运行模拟批次，不代表已有结论。';s.mode='normal';$('#scenario').value='normal';render();speak(pendingLabel);
+   setTimeout(()=>{const m=p==='market';(m?retriedMarkets:retried).add('fresh');s[m?'mrun':'srun']='fresh';pendingPage='';if(s.page===p){render('#page-title');speak('新模拟批次已完成');}},550);break;
+  }
+  case 'retry-market':{
+   const m=s.mrun;pendingPage='market';pendingLabel='正在重试本批次';s.mode='loading';$('#scenario').value='loading';render();
+   setTimeout(()=>{retriedMarkets.add(m);pendingPage='';if(s.page==='market'&&s.mode==='loading'){s.mode='normal';$('#scenario').value='normal';render('#page-title');speak('原批次重试完成');}},450);break;
+  }
+  case 'retry-sector':{
+   if(pendingSector)return;const run=s.srun;pendingSector={run};render('[data-act=branch][data-val="2"]');speak('正在重试企业质量派');
+   setTimeout(()=>{retried.add(run);pendingSector=null;if(s.page==='sector'&&s.srun===run){render('[data-act=branch][data-val="2"]');speak('企业质量派完成，其它分支保持不变');}},550);break;
+  }
+  case 'adopt':showSheet('adopt',v,el);break;
+  case 'confirm-adopt':{
+   const run=s.srun,prev=added.get(run)||[];if(run==='close'||prev.length>=2||prev.includes(v))break;
+   const id=`p${sources.length+1}`;added.set(run,[...prev,v]);sources.push({...src(id,v,s.branch,'v7',sectorRuns[run].label.split(' · ')[0],'2026-12-04','active','盘中手动确认。回踩后观察承接，不先行假定已触发。'),adopted:true});$('#sheet').close();render(`[data-act=to-pool][data-val="${v}:${s.branch}"]`);speak(`${stocks[v][0]}已模拟入池`);break;
+  }
+  case 'to-pool':{
+   const [key,school]=v.split(':');s.poolSchool=school;s.poolTerm='';s.poolState='all';activate('pool');const x=poolRows().find(p=>p.key===key&&p.school===Number(school));if(x)showSheet('pool',x.id,$(`[data-act=pool-detail][data-val="${x.id}"]`)||$('#page-title'));break;
+  }
+  case 'pool-detail':showSheet('pool',v,el);break;
+  case 'pool-back':showSheet('pool',v);break;
+  case 'review-pool':poolReviewed.add(v);renderSheet();$('#sheet-title').focus();speak('模拟复核完成');break;
+  case 'invalidate':showSheet('invalidate',v);break;
+  case 'handoff-source':showSheet('handoff',v);break;
+  case 'confirm-invalidate':{
+   sources.find(x=>x.id===v).status='inactive';$('#pool-list').innerHTML=listPool();sheetReturn=$('#poolSchool');showSheet('pool',v);speak('仅本来源失效');break;
+  }
+  case 'confirm-handoff':sources.find(x=>x.id===v).owner='原产出 Agent';showSheet('pool',v);speak('本来源已交回原 Agent');break;
+  case 'select-watch':
+   if(!owned[v]){if(readOnly())break;owned[v]=[];speak('已添加到自选');}
+   s.watchKey=v;s.watchRun=0;s.watchAgent=owned[v][0]?.agents[0]??0;if(s.mode==='empty'){s.mode='normal';$('#scenario').value='normal';}render('#watch-title');break;
+  case 'watch-list':s.watchKey=null;render('#watch-term');break;
+  case 'research':showSheet('research',v,el);break;
+  case 'watch-retry':{
+   const k=s.watchKey,r=owned[k][s.watchRun]||owned[k][0];r.fixed=true;render('#watch-title');speak('仅失败派别的报告已恢复');break;
+  }
+ }
+});
+let waiting=null;
+document.addEventListener('submit',e=>{
+ if(e.target.id!=='research-form')return;e.preventDefault();if(readOnly())return;
+ const data=new FormData(e.target),agents=data.getAll('agent').map(Number),date=data.get('date'),question=String(data.get('question')).trim(),key=sheetContext.value;
+ if(!agents.length){$('#form-error').textContent='请至少选择一个研究派别。';e.target.querySelector('input[name=agent]').focus();return;}
+ if(date==='2026-12-04'){$('#form-error').textContent='当前模拟交易日尚未收盘，所需日线未就绪。可改选 12-03，选择和问题仍保留。';return;}
+ if(waiting)return;
+ const same=owned[key].findIndex(r=>r.date===date&&r.question===question&&String(r.agents)===String(agents));
+ $('#sheet').close();if(same>=0){s.watchRun=same;s.watchAgent=agents[0];render('#watch-title');speak('同一研究已存在，打开已有报告');return;}
+ pendingRun=key;render('#watch-title');speak('研究已受理');
+ waiting=setTimeout(()=>{owned[key].unshift({id:`#W${205+(++serial)}`,date,question,agents,partial:agents.length>1});pendingRun='';waiting=null;if(s.page==='watch'&&s.watchKey===key){s.watchRun=0;s.watchAgent=agents[0];render('#watch-title');speak('模拟研究报告可读');}},650);
+});
+$('#desktop-nav').innerHTML=navMarkup(false);$('#mobile-nav').innerHTML=navMarkup(true);syncTheme();
+activate(Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):'market',false);
+</script>
+</body>
+</html>

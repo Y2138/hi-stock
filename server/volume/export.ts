@@ -1,10 +1,6 @@
 // 数据卷导出：pg_dump -Fc → datavolume/stock_YYYY-MM-DD_HHmmss.dump + 同名 .manifest.json，
 // 写 volume_snapshot 行，滚动保留最近 14 份（删最旧 dump+manifest+DB 行）。
-// 设计契约：docs/product/Stock_策略演进系统_产品方案_v2.0.md §九
-//
-// pg_dump 工具探测（README「稳定命令」亦有说明）：
-// 优先本机 pg_dump（主版本须与目标库一致，PostgreSQL 16）；本机缺失或主版本不符时
-// 降级到 docker compose 的 postgres 容器内工具（docker compose exec -T postgres pg_dump，stdout 落盘）。
+// 使用主版本一致的本机 PostgreSQL 工具，或显式指定的数据库容器。
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -15,12 +11,27 @@ import { buildManifest, type VolumeManifest } from "./manifest.js";
 
 /** 默认数据卷目录（datavolume/，已 gitignore） */
 export const DEFAULT_VOLUME_DIR = path.join(PROJECT_ROOT, "datavolume");
-/** 滚动保留份数（设计 §九） */
+/** 滚动保留份数 */
 export const KEEP_SNAPSHOTS = 14;
 
-export interface PgTool {
-  mode: "local" | "docker";
-  version: string;
+export type PgTool =
+  | { mode: "local"; version: string }
+  | { mode: "docker"; version: string; container: string };
+
+/**
+ * 显式工具目标（可选）：WORKBENCH_PG_TOOL=local 或 docker:<容器名>。
+ * 设置后只认这个目标；不可用/版本不符直接失败，绝不回落到其它容器或生产实例。
+ */
+export function parseToolTarget(raw: string | undefined): { mode: "local" } | { mode: "docker"; container: string } | { invalid: string } | null {
+  const text = (raw ?? "").trim();
+  if (text === "") return null;
+  if (text === "local") return { mode: "local" };
+  if (text.startsWith("docker:")) {
+    const container = text.slice("docker:".length).trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(container)) return { invalid: `容器名非法：${container}` };
+    return { mode: "docker", container };
+  }
+  return { invalid: `无法识别的工具目标：${text}（只支持 local 或 docker:<容器名>）` };
 }
 
 function parseMajor(versionText: string): number | null {
@@ -28,26 +39,47 @@ function parseMajor(versionText: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
-/**
- * 探测 pg_dump/pg_restore：
- * 1. 本机二进制可用且主版本与目标库一致 → local；
- * 2. 否则尝试 docker compose postgres 容器内工具 → docker；
- * 3. 都不可用 → null（调用方报错/测试 skip）。
- */
+type ExecVersion = (cmd: string, args: string[], opts: { encoding: "utf8"; cwd?: string }) => { error?: Error; status: number | null; stdout?: string | Buffer };
+
+/** 解析显式目标；不可用就返回原因，不做任何回落。 */
+export function resolveConfiguredTool(
+  target: { mode: "local" } | { mode: "docker"; container: string } | { invalid: string },
+  tool: "pg_dump" | "pg_restore",
+  serverMajor: number,
+  exec: ExecVersion = spawnSync as unknown as ExecVersion,
+): { tool: PgTool } | { reason: string } {
+  if ("invalid" in target) return { reason: target.invalid };
+  if (target.mode === "local") {
+    const local = exec(tool, ["--version"], { encoding: "utf8" });
+    if (local.error || local.status !== 0) return { reason: `本机 ${tool} 不可用，且显式指定 local 不回落容器` };
+    const version = String(local.stdout ?? "").trim();
+    if (parseMajor(version) !== serverMajor) {
+      return { reason: `本机 ${tool} 主版本 ${parseMajor(version) ?? "未知"} 与目标库 ${serverMajor} 不一致，拒绝使用` };
+    }
+    return { tool: { mode: "local", version } };
+  }
+  const probe = exec("docker", ["exec", target.container, tool, "--version"], { encoding: "utf8" });
+  if (probe.error || probe.status !== 0) {
+    return { reason: `显式工具容器 ${target.container} 不可用，拒绝回落其它容器` };
+  }
+  const version = String(probe.stdout ?? "").trim();
+  if (parseMajor(version) !== serverMajor) {
+    return { reason: `工具容器 ${target.container} 的 ${tool} 主版本 ${parseMajor(version) ?? "未知"} 与目标库 ${serverMajor} 不一致，拒绝使用` };
+  }
+  return { tool: { mode: "docker", version, container: target.container } };
+}
+
 export function findPgTool(tool: "pg_dump" | "pg_restore", serverMajor: number): PgTool | null {
+  const configured = parseToolTarget(process.env.WORKBENCH_PG_TOOL);
+  if (configured) {
+    const resolved = resolveConfiguredTool(configured, tool, serverMajor);
+    if ("tool" in resolved) return resolved.tool;
+    throw new Error(`工具不可用：${resolved.reason}`);
+  }
   const local = spawnSync(tool, ["--version"], { encoding: "utf8" });
   if (!local.error && local.status === 0) {
     const version = String(local.stdout).trim();
     if (parseMajor(version) === serverMajor) return { mode: "local", version };
-  }
-  const docker = spawnSync(
-    "docker",
-    ["compose", "exec", "-T", "postgres", tool, "--version"],
-    { encoding: "utf8", cwd: PROJECT_ROOT },
-  );
-  if (!docker.error && docker.status === 0) {
-    const version = String(docker.stdout).trim();
-    if (parseMajor(version) === serverMajor) return { mode: "docker", version };
   }
   return null;
 }
@@ -90,10 +122,17 @@ function run(cmd: string, args: string[], opts: { stdoutToFile?: string; stdinFr
     });
     if (opts.stdoutToFile) {
       const out = fs.createWriteStream(opts.stdoutToFile);
+      out.on("error", reject);
+      child.stdout!.on("error", () => {
+        // EPIPE：子进程提前退出，真实错误由 close 分支报告。
+      });
       child.stdout!.pipe(out);
     }
     if (opts.stdinFromFile) {
       const input = fs.createReadStream(opts.stdinFromFile);
+      input.on("error", reject);
+      // 子进程提前关闭 stdin 时 node 会抛 EPIPE；吞掉它，由 close 退出码给出真实原因。
+      child.stdin!.on("error", () => {});
       input.pipe(child.stdin!);
     }
     child.on("error", reject);
@@ -114,7 +153,10 @@ export async function runPgDump(
     await run("pg_dump", ["-Fc", "-f", dumpPath, `--dbname=${databaseUrl}`]);
   } else {
     const { user, database } = dbCoords(databaseUrl);
-    await run("docker", ["compose", "exec", "-T", "postgres", "pg_dump", "-U", user, "-d", database, "-Fc"], {
+    await run("docker", [
+      "exec", tool.container,
+      "pg_dump", "-U", user, "-d", database, "-Fc",
+    ], {
       stdoutToFile: dumpPath,
     });
   }
@@ -134,7 +176,8 @@ export async function runPgRestore(
     const { user, database } = dbCoords(targetUrl);
     await run(
       "docker",
-      ["compose", "exec", "-T", "postgres", "pg_restore", "-U", user, "-d", database, ...flags],
+      // docker exec 必须带 -i 才能把 dump 从 stdin 送进容器。
+      ["exec", "-i", tool.container, "pg_restore", "-U", user, "-d", database, ...flags],
       { stdinFromFile: dumpPath },
     );
   }
@@ -173,7 +216,7 @@ export async function exportVolume(
   const tool = findPgTool("pg_dump", major);
   if (!tool) {
     throw new Error(
-      `pg_dump 不可用：本机无主版本 ${major} 的 pg_dump，docker compose postgres 容器也不可用`,
+      `pg_dump 不可用：请安装 PostgreSQL ${major} 的本机工具或显式设置 WORKBENCH_PG_TOOL=docker:<容器名>`,
     );
   }
 

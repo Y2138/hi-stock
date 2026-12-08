@@ -21,6 +21,25 @@ export async function writeWorkerHeartbeat(db: Db, code: string, heartbeat: Work
   );
 }
 
+/**
+ * 双调度独立心跳：每侧一行，各自重启只覆盖自己那行。
+ * 落在 scheduler_heartbeat（无外键），不往 job_worker_status 里塞假任务。
+ */
+export async function writeSchedulerHeartbeat(
+  db: Db,
+  scope: "data" | "agent" | "both",
+  heartbeat: WorkerHeartbeat,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO scheduler_heartbeat (scope, status, last_tick_at, last_summary, error, updated_at)
+     VALUES ($1,$2,now(),$3,$4,now())
+     ON CONFLICT (scope) DO UPDATE SET
+       status=EXCLUDED.status, last_tick_at=now(),
+       last_summary=EXCLUDED.last_summary, error=EXCLUDED.error, updated_at=now()`,
+    [scope, heartbeat.status, heartbeat.summary ?? null, heartbeat.error ?? null],
+  );
+}
+
 /** 任务中心暂停后，worker 下一轮停止工作；不需要重启进程。 */
 export async function isWorkerEnabled(db: Db, code: string): Promise<boolean> {
   const row = (await db.query<{ enabled: boolean }>(

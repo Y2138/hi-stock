@@ -17,5 +17,6 @@
     "noUncheckedIndexedAccess": true,
     "types": ["vite/client", "node"]
   },
-  "include": ["tests/server", "server", "scripts/**/*.ts"]
+  "include": ["server"],
+  "exclude": ["server/**/*.test.ts"]
 }

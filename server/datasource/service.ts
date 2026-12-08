@@ -20,7 +20,6 @@ import {
 } from "./hithink.js";
 import { SinaChannel, type AkshareDeps } from "./akshare.js";
 import type { Bar, Channel, FetchRequest, FetchResult, MarketFreq } from "./types.js";
-import { queryTwoYearReversalRawTargetCodes } from "../modules/plans/two-year-reversal-signal.js";
 
 /** 可查询对象：连接池或事务内客户端（与一期 repo 约定一致） */
 export type Db = Pick<pg.Pool, "query">;
@@ -28,6 +27,8 @@ export type Db = Pick<pg.Pool, "query">;
 export interface ServiceDeps {
   /** 通道列表（按优先级排序）；缺省 [hithink, sina]，测试可注入假通道 */
   channels?: Channel[];
+  /** 快照供应商；缺省走扶摇，单测只在这一层替换，编排与落库仍是生产代码。 */
+  snapshot?: typeof fetchSnapshot;
   hithinkDeps?: HithinkDeps;
   akshareDeps?: AkshareDeps;
   /** 调度作业关联；M3 Runner 传入后，所有 market_fetch_run 都归到同一 job_run。 */
@@ -79,6 +80,7 @@ export async function ensureInstrument(
 /**
  * 幂等落库 market_bar：主键 (instrument_id, freq, bar_date, bar_time) 冲突时更新。
  * 单条多行 INSERT，原子完成；返回写入行数。
+ * insertOnly：历史补缺专用，冲突行不改行情值/来源/fetched_at，只统计真正新增的行。
  */
 export async function storeBars(
   db: Db,
@@ -86,7 +88,7 @@ export async function storeBars(
   freq: MarketFreq,
   bars: Bar[],
   channel: string,
-  options: { markIndicator?: boolean } = {},
+  options: { markIndicator?: boolean; insertOnly?: boolean } = {},
 ): Promise<number> {
   if (bars.length === 0) return 0;
   if (freq === "day") {
@@ -142,6 +144,16 @@ export async function storeBars(
     // A 股股票/指数/ETF/板块日线与 30 分钟成交量按“股”落库；期货日线保留未知单位。
     volumeUnits.push(bar.volumeUnit ?? (freq === "futures_day" ? null : "股"));
   }
+  // 历史补缺只插缺行：冲突即视为“已有合格行”，不更新值/来源/fetched_at。
+  const conflictClause = options.insertOnly
+    ? `ON CONFLICT (instrument_id, freq, bar_date, bar_time) DO NOTHING`
+    : `ON CONFLICT (instrument_id, freq, bar_date, bar_time) DO UPDATE SET
+         open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
+         volume = EXCLUDED.volume,
+         turnover = EXCLUDED.turnover,
+         adjustment = COALESCE(EXCLUDED.adjustment, market_bar.adjustment),
+         volume_unit = COALESCE(EXCLUDED.volume_unit, market_bar.volume_unit),
+         channel = EXCLUDED.channel, fetched_at = now()`;
   const r = await db.query<{ rows_written: number }>(
     `WITH written AS (
        INSERT INTO market_bar
@@ -151,13 +163,7 @@ export async function storeBars(
          $4::date[], $5::timestamptz[], $6::numeric[], $7::numeric[],
          $8::numeric[], $9::numeric[], $10::numeric[], $11::numeric[], $12::text[], $13::text[]
        ) AS u(d, t, o, h, l, c, v, amount, adj, unit)
-       ON CONFLICT (instrument_id, freq, bar_date, bar_time) DO UPDATE SET
-         open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close,
-         volume = EXCLUDED.volume,
-         turnover = EXCLUDED.turnover,
-         adjustment = COALESCE(EXCLUDED.adjustment, market_bar.adjustment),
-         volume_unit = COALESCE(EXCLUDED.volume_unit, market_bar.volume_unit),
-         channel = EXCLUDED.channel, fetched_at = now()
+       ${conflictClause}
        RETURNING bar_date
      ), dirty AS (
        INSERT INTO market_indicator_dirty
@@ -255,15 +261,66 @@ export async function insertFetchRun(
   return String(r.rows[0]!.id);
 }
 
+/** 批量文件补齐缺失成交额。原始 OHLC、成交量及交易日均匹配才允许补入。 */
+export async function repairDumpTurnover(db: Db, input: {
+  date: string;
+  rows: Array<{ code: string; open: number; high: number; low: number; close: number; volume: number; amount: number }>;
+  dryRun?: boolean;
+}): Promise<{ matched: number; written: number }> {
+  const rows = input.rows.filter((row) => /^\d{6}\.(SH|SZ|BJ)$/u.test(row.code)
+    && [row.open, row.high, row.low, row.close, row.volume, row.amount].every(Number.isFinite)
+    && row.open > 0 && row.close > 0 && row.high >= Math.max(row.open, row.close)
+    && row.low > 0 && row.low <= Math.min(row.open, row.close) && row.volume > 0 && row.amount > 0);
+  if (new Set(rows.map((row) => row.code)).size !== rows.length) throw new Error("批量文件同日标的重复");
+  if (!rows.length) return { matched: 0, written: 0 };
+  const sql = `WITH candidates AS (
+    SELECT b.instrument_id, b.bar_date, b.bar_time, r.amount
+      FROM jsonb_to_recordset($2::jsonb) r(code text, open numeric, high numeric, low numeric, close numeric, volume numeric, amount numeric)
+      JOIN market_instrument i ON i.code = r.code AND i.kind = 'stock'
+      JOIN market_bar b ON b.instrument_id = i.id AND b.freq = 'day' AND b.bar_date = $1::date
+      JOIN market_trading_day d ON d.trade_date = b.bar_date AND d.is_open
+     WHERE b.channel = 'hithink_dump' AND b.volume_unit = '股'
+       AND (b.turnover IS NULL OR b.turnover = 0) AND b.volume = r.volume
+       AND b.open_raw = round(r.open, 4) AND b.high_raw = round(r.high, 4)
+       AND b.low_raw = round(r.low, 4) AND b.close_raw = round(r.close, 4)
+  )`;
+  if (input.dryRun) {
+    const result = await db.query<{ n: number }>(`${sql} SELECT count(*)::int AS n FROM candidates`, [input.date, JSON.stringify(rows)]);
+    return { matched: result.rows[0]?.n ?? 0, written: 0 };
+  }
+  const result = await db.query(`${sql}
+     UPDATE market_bar b SET turnover = c.amount, fetched_at = now()
+       FROM candidates c WHERE b.instrument_id = c.instrument_id AND b.freq = 'day'
+       AND b.bar_date = c.bar_date AND b.bar_time = c.bar_time
+       AND (b.turnover IS NULL OR b.turnover = 0)`, [input.date, JSON.stringify(rows)]);
+  const written = result.rowCount ?? 0;
+  return { matched: written, written };
+}
+
 export interface FetchStoreOutcome {
   code: string;
   freq: MarketFreq;
   channel: string;
   degradedFrom?: string;
+  /** 真正新增（insertOnly 时）/真正写入（正常增量）的行数。 */
   rowsWritten: number;
   fetchRunId: string;
-  firstDate: string;
-  lastDate: string;
+  firstDate: string | null;
+  lastDate: string | null;
+  /** 供应商返回的总行数（含宽窗）。 */
+  vendorRows: number;
+  /** 裁剪到允许目标日期后、可入库的合格行数。 */
+  qualifiedRows: number;
+  /** insertOnly 下真正新增的行数；正常增量等于 rowsWritten。 */
+  insertedRows: number;
+  /** insertOnly 下因已存在而跳过的行数；正常增量为 0。 */
+  skippedExisting: number;
+}
+
+/** 供应商常按宽窗口返回：入库前裁剪到明确的目标日期，避免补缺改到别的交易日。 */
+export function trimBarsToDates(bars: Bar[], dates: string[]): Bar[] {
+  const allowed = new Set(dates);
+  return bars.filter((bar) => allowed.has(bar.date));
 }
 
 export async function storeCorporateActions(
@@ -316,12 +373,16 @@ export async function fetchFinancialAndStore(
   db: Db,
   request: FinancialFetchRequest,
   deps: Pick<ServiceDeps, "hithinkDeps" | "jobRunId"> = {},
+  modules: { valuation?: boolean; fundamental?: boolean } = {},
 ): Promise<FinancialStoreOutcome> {
+  // 按需补采只补缺项：不传 modules 时保持原行为（估值 + 最新财报）
+  const wantValuation = modules.valuation !== false;
+  const wantFundamental = modules.fundamental !== false;
   const instrumentId = await ensureInstrument(db, request.code, undefined, "day");
   const gaps: unknown[] = [];
   let valuationRows = 0;
   let fundamentalRows = 0;
-  try {
+  if (wantValuation) try {
     const quote = (await fetchValuationSnapshots([request.code], hithinkDeps(db, deps)))[0];
     if (!quote) {
       gaps.push({ code: request.code, domain: "valuation", reason: "扶摇未返回该标的估值快照" });
@@ -340,7 +401,7 @@ export async function fetchFinancialAndStore(
   } catch (error) {
     gaps.push({ code: request.code, domain: "valuation", reason: (error as Error).message });
   }
-  try {
+  if (wantFundamental) try {
     const quote = await fetchLatestFundamental(request.code, hithinkDeps(db, deps));
     const result = await db.query(
       `INSERT INTO fundamental_snapshot
@@ -365,7 +426,7 @@ export async function fetchFinancialAndStore(
   const rowsWritten = valuationRows + fundamentalRows;
   const fetchRunId = await insertFetchRun(db, {
     channel: "hithink",
-    scope: { instruments: [request.code], op: "financial_snapshots" },
+    scope: { instruments: [request.code], op: "financial_snapshots", valuation: wantValuation, fundamental: wantFundamental },
     rowsWritten,
     gaps,
     jobRunId: deps.jobRunId,
@@ -440,7 +501,15 @@ export async function fetchAndStore(
   db: Db,
   req: FetchRequest,
   deps: ServiceDeps & { instrumentName?: string } = {},
-  options: { markIndicator?: boolean } = {},
+  options: {
+    markIndicator?: boolean;
+    /** 历史补缺：只插缺行，不更新已有行。 */
+    insertOnly?: boolean;
+    /** 允许入库的目标日期；供应商返回宽窗口时先裁剪。 */
+    allowedDates?: string[];
+    /** 审计口径标记，例如 missing_only。 */
+    op?: string;
+  } = {},
 ): Promise<FetchStoreOutcome> {
   const candidates = (deps.channels ?? defaultChannels(db, deps)).filter((c) => c.supports(req));
   if (candidates.length === 0) {
@@ -471,15 +540,52 @@ export async function fetchAndStore(
     throw new Error(`全部通道失败（market_fetch_run #${runId} 已留痕）：${failures.join("；")}`);
   }
   result.degradedFrom = degradedFrom;
-  const rowsWritten = await storeBars(db, instrumentId, req.freq, result.bars, result.channel, {
+  const vendorRows = result.bars.length;
+  // 供应商可能忽略窗口返回整段历史：只保留明确请求的目标日期，其余不进入写库与计数。
+  const bars = options.allowedDates ? trimBarsToDates(result.bars, options.allowedDates) : result.bars;
+  const qualifiedRows = bars.length;
+  const auditExtra = options.insertOnly
+    ? {
+      ...(options.op ? { op: options.op } : {}),
+      allowed_dates: options.allowedDates ?? null,
+      vendor_rows: vendorRows,
+      qualified_rows: qualifiedRows,
+    }
+    : {};
+  if (bars.length === 0) {
+    const fetchRunId = await insertFetchRun(db, {
+      channel: result.channel,
+      scope: { ...scopeOf(req), ...auditExtra, inserted_rows: 0, skipped_existing: 0 },
+      rowsWritten: 0,
+      degradedFrom,
+      gaps: [{ code: req.code, freq: req.freq, reason: "供应商返回的行都不在允许的目标日期内" }],
+      jobRunId: deps.jobRunId,
+    });
+    return {
+      code: req.code, freq: req.freq, channel: result.channel, degradedFrom,
+      rowsWritten: 0, fetchRunId, firstDate: null, lastDate: null,
+      vendorRows, qualifiedRows, insertedRows: 0, skippedExisting: 0,
+    };
+  }
+  const rowsWritten = await storeBars(db, instrumentId, req.freq, bars, result.channel, {
     markIndicator: options.markIndicator,
+    insertOnly: options.insertOnly,
   });
-  if (req.freq !== "30m" && options.markIndicator !== false) {
+  const skippedExisting = options.insertOnly ? Math.max(qualifiedRows - rowsWritten, 0) : 0;
+  // 补缺不重算历史指标：避免顺带改写既有行的派生列；指标由原刷新链路单独处理。
+  if (!options.insertOnly && req.freq !== "30m" && options.markIndicator !== false) {
     await recomputeMa(db, instrumentId, req.freq);
   }
   const fetchRunId = await insertFetchRun(db, {
     channel: result.channel,
-    scope: scopeOf(req),
+    scope: {
+      ...scopeOf(req),
+      ...auditExtra,
+      vendor_rows: vendorRows,
+      qualified_rows: qualifiedRows,
+      inserted_rows: rowsWritten,
+      skipped_existing: skippedExisting,
+    },
     rowsWritten,
     degradedFrom,
     gaps: [],
@@ -492,9 +598,32 @@ export async function fetchAndStore(
     degradedFrom,
     rowsWritten,
     fetchRunId,
-    firstDate: result.bars[0]!.date,
-    lastDate: result.bars[result.bars.length - 1]!.date,
+    firstDate: bars[0]!.date,
+    lastDate: bars[bars.length - 1]!.date,
+    vendorRows,
+    qualifiedRows,
+    insertedRows: rowsWritten,
+    skippedExisting,
   };
+}
+
+/**
+ * 历史补缺：只对给定目标日期与频率补缺行。
+ * 复用同一采集通道与写入服务，写入端 insert-only；已有合格行（含并发先写）不改值/来源/fetched_at。
+ */
+export async function fetchMissingBars(
+  db: Db,
+  input: { code: string; freq: MarketFreq; dates: string[] },
+  deps: ServiceDeps & { instrumentName?: string } = {},
+): Promise<FetchStoreOutcome> {
+  const dates = [...new Set(input.dates.filter((date) => /^\d{4}-\d{2}-\d{2}$/u.test(date)))].sort();
+  if (dates.length === 0) throw new Error("历史补缺需要至少一个 YYYY-MM-DD 目标日期");
+  return fetchAndStore(
+    db,
+    { code: input.code, freq: input.freq, start: dates[0]!, end: dates[dates.length - 1]! },
+    deps,
+    { insertOnly: true, allowedDates: dates, op: "missing_only", markIndicator: false },
+  );
 }
 
 /** 补写已有股票日线的未复权成交价；不改前复权价、成交量或已有原始价。 */
@@ -520,40 +649,6 @@ export async function fillRawStockDaily(db: Db, code: string, date: string, deps
     [row.id, date, raw.open, raw.high, raw.low, raw.close],
   );
   return written.rowCount ?? 0;
-}
-
-/** 用扫描器相同的合格行业口径，只补取原始价尚缺失的成员。 */
-export async function missingTwoYearRawCodes(db: Db, date: string): Promise<string[]> {
-  const codes = await queryTwoYearReversalRawTargetCodes(db, date);
-  if (!codes.length) return [];
-  const result = await db.query<{ code: string }>(
-    `SELECT requested.code FROM unnest($1::text[]) WITH ORDINALITY AS requested(code, sort)
-      WHERE NOT EXISTS (
-        SELECT 1 FROM market_instrument instrument JOIN market_bar bar ON bar.instrument_id=instrument.id
-         WHERE instrument.code=requested.code AND bar.freq='day' AND bar.bar_date=$2::date
-           AND bar.open_raw>0 AND bar.high_raw>0 AND bar.low_raw>0 AND bar.close_raw>0
-      ) ORDER BY requested.sort`, [codes, date],
-  );
-  return result.rows.map((row) => row.code);
-}
-
-function rawPriceGapReason(error: unknown): string {
-  if (error instanceof HithinkHttpError) return `扶摇 HTTP ${error.status}`;
-  if (error instanceof HithinkEnvelopeError) return `扶摇业务码 ${error.code}`;
-  if (error instanceof Error && /^(扶摇未返回|扶摇 .*未复权 OHLC 无效|.*无已落库股票日线|.*已有未复权价非正)/.test(error.message)) return error.message;
-  return "扶摇未复权日线请求失败";
-}
-
-/** 每次仅触及策略所需的缺失标的，供应商故障留下任务缺口而不是伪造原始价。 */
-export async function repairTwoYearRawDaily(db: Db, date: string, deps: ServiceDeps = {}) {
-  const missing = await missingTwoYearRawCodes(db, date);
-  const gaps: Array<{ code: string; freq: "day"; reason: string }> = [];
-  let rows = 0;
-  for (const code of missing) {
-    try { rows += await fillRawStockDaily(db, code, date, deps); }
-    catch (error) { gaps.push({ code, freq: "day", reason: `未复权日线不可用: ${rawPriceGapReason(error)}` }); }
-  }
-  return { codes: missing, targets: missing.length, rows, gaps };
 }
 
 export interface DailyUpdateScope {
@@ -639,11 +734,7 @@ async function backfillDailyCodes(
   const failed = new Set<string>();
   for (const code of missing) {
     try {
-      const outcome = await fetchAndStore(
-        db,
-        { code, freq: "day", start: addDays(targetDate, -65), end: targetDate },
-        deps,
-      );
+      const outcome = await fetchMissingBars(db, { code, freq: "day", dates: [targetDate] }, deps);
       rows += outcome.rowsWritten;
       refetched.push(code);
       fetchRunIds.push(outcome.fetchRunId);
@@ -656,6 +747,21 @@ async function backfillDailyCodes(
     if (!failed.has(code)) gaps.push({ code, freq: "day", reason: `历史日线未返回目标日 ${targetDate} 的有效数据` });
   }
   return { rows, refetched, fetchRunIds, gaps };
+}
+
+const CLOSE_30M = ["10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00"];
+
+async function incompleteHalfHourCodes(db: Db, codes: string[], date: string): Promise<string[]> {
+  if (codes.length === 0) return [];
+  const { rows } = await db.query<{ code: string }>(
+    `SELECT wanted.code FROM unnest($1::text[]) AS wanted(code)
+      LEFT JOIN market_instrument i ON i.code = wanted.code
+      LEFT JOIN market_bar b ON b.instrument_id = i.id AND b.freq = '30m' AND b.bar_date = $2::date
+       AND b.close > 0 AND to_char(b.bar_time AT TIME ZONE 'Asia/Shanghai', 'HH24:MI') = ANY($3::text[])
+      GROUP BY wanted.code HAVING count(DISTINCT to_char(b.bar_time AT TIME ZONE 'Asia/Shanghai', 'HH24:MI')) < $4`,
+    [codes, date, CLOSE_30M, CLOSE_30M.length],
+  );
+  return rows.map((row) => row.code);
 }
 
 async function groupSnapshotCodes(db: Db, codes: string[]): Promise<Array<{ kind: SnapshotKind; codes: string[] }>> {
@@ -685,9 +791,10 @@ async function fetchSnapshotWithIsolation(
 ): Promise<{ quotes: SnapshotQuote[]; gaps: DailySnapshotGap[] }> {
   const quotes: SnapshotQuote[] = [];
   const gaps: DailySnapshotGap[] = [];
+  const snapshotOf = deps.snapshot ?? fetchSnapshot;
   const fetchBatch = async (batch: string[]): Promise<void> => {
     try {
-      quotes.push(...(await fetchSnapshot(batch, hithinkDeps(db, deps), kind)));
+      quotes.push(...(await snapshotOf(batch, hithinkDeps(db, deps), kind)));
     } catch (err) {
       if (/429|4001|request limit exceeded|throttl/i.test((err as Error).message)) {
         gaps.push({ code: "*", freq: "day", reason: `${kind} 批量快照触发供应商限流` });
@@ -761,7 +868,7 @@ export async function dailyMarketUpdate(
       quotes = [];
       for (const code of group.codes) {
         try {
-          quotes.push(...(await fetchSnapshot([code], hithinkDeps(db, deps), "etf")));
+          quotes.push(...(await (deps.snapshot ?? fetchSnapshot)([code], hithinkDeps(db, deps), "etf")));
         } catch (err) {
           failedCodes.add(code);
           groupGaps.push({ code, freq: "day", reason: `ETF 快照不可用: ${(err as Error).message}` });
@@ -856,20 +963,6 @@ export async function dailyMarketUpdate(
     summary.snapshotRows += groupRows;
   }
 
-  // 合格行业成员须有目标日未复权最低价；只补缺失成员，不请求全市场第二份日线。
-  try {
-    const raw = await repairTwoYearRawDaily(db, scope.date, deps);
-    if (raw.targets) {
-      summary.gaps.push(...raw.gaps);
-      summary.fetchRunIds.push(await insertFetchRun(db, {
-        channel: "hithink", scope: { instruments: raw.codes, kind: "stock", freq: "day", date: scope.date, op: "two_year_raw" },
-        rowsWritten: raw.rows, gaps: raw.gaps, jobRunId: deps.jobRunId,
-      }));
-    }
-  } catch (error) {
-    summary.gaps.push({ freq: "day", date: scope.date, reason: `两年结构反转原始价目标发现失败: ${(error as Error).message}` });
-  }
-
   // 第 2 步：补算 MA（fetchAndStore 内部已对重拉标的算过，这里补快照追加路径）
   for (const [instrumentId, code] of maDirty) {
     try {
@@ -894,10 +987,15 @@ export async function dailyMarketUpdate(
     }
   }
 
-  // 第 4 步：关键位所需 30 分钟线（近 15 个自然日窗口）
-  for (const code of scope.minute30 ?? []) {
+  // 日更保留近 15 日窗口。历史补跑只请求和补写目标日缺段。
+  const historical = scope.dayMode === "historical";
+  const minuteCodes = historical
+    ? await incompleteHalfHourCodes(db, scope.minute30 ?? [], scope.date)
+    : scope.minute30 ?? [];
+  const failedMinutes = new Set<string>();
+  for (const code of minuteCodes) {
     try {
-      const outcome = await fetchAndStore(
+      const outcome = historical ? await fetchMissingBars(db, { code, freq: "30m", dates: [scope.date] }, deps) : await fetchAndStore(
         db,
         { code, freq: "30m", start: addDays(scope.date, -15), end: scope.date },
         deps,
@@ -905,7 +1003,13 @@ export async function dailyMarketUpdate(
       summary.minute30Rows += outcome.rowsWritten;
       summary.fetchRunIds.push(outcome.fetchRunId);
     } catch (err) {
+      failedMinutes.add(code);
       summary.gaps.push({ code, freq: "30m", reason: (err as Error).message });
+    }
+  }
+  if (historical) {
+    for (const code of await incompleteHalfHourCodes(db, minuteCodes, scope.date)) {
+      if (!failedMinutes.has(code)) summary.gaps.push({ code, freq: "30m", reason: `${scope.date} 的分时仍有缺段` });
     }
   }
 

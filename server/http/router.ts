@@ -1,5 +1,6 @@
 // node:http 路由：JSON 解析、静态页面托管、统一错误 {code,message}
-// 设计契约：docs/product/Stock_策略演进系统_产品方案_v2.0.md §五、§七
+// 工作台只保留只读行情/研究读取、任务状态、模型设置、备份恢复与就绪检查。
+// 旧策略、持仓、池、聊天、通知和回测路由已退出。
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -7,32 +8,19 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { marketRoutes } from "../modules/market/routes.js";
 import { futuresRoutes } from "../modules/market/futures-routes.js";
-import { researchObservationRoutes } from "../modules/market/research-observation.js";
-import { positionRoutes } from "../modules/positions/routes.js";
-import { plansRoutes } from "../modules/plans/routes.js";
-import { clearPoolAttention, listPoolResearch, listPoolView, setPoolSpecialAttention } from "../modules/pools/repo.js";
-import { fetchPoolQuotes, PoolQuoteUnavailableError } from "../modules/pools/quotes.js";
-import { volumeRoutes } from "../volume/routes.js";
-import { chatRoutes } from "../agent/routes.js";
-import { llmConfigRoutes } from "../agent/ai/routes.js";
-import { agentSettingsRoutes } from "../agent/settings-routes.js";
-import { agentMetricRoutes } from "../agent/metrics-routes.js";
-import { jobRoutes } from "../scheduler/routes.js";
-import { jobPromptRoutes } from "../modules/job-prompts/routes.js";
-import { analysisRoutes } from "../analysis/routes.js";
-import { strategyRoutes } from "../modules/strategy/routes.js";
-import { strategyRuntimeRoutes } from "../modules/strategy-runtime/routes.js";
 import { boardRoutes } from "../modules/boards/routes.js";
-import { memoryRoutes } from "../modules/memory/routes.js";
 import { macroRoutes } from "../modules/macro/routes.js";
-import { notificationRoutes } from "../modules/notifications/routes.js";
-import { emailNotificationRoutes } from "../modules/notifications/email-routes.js";
-import { getLatestMarketNews } from "../modules/market-news/repo.js";
+import { volumeRoutes } from "../volume/routes.js";
+import { llmConfigRoutes } from "../agent/ai/routes.js";
+import { jobRoutes } from "../scheduler/routes.js";
+import { getLatestMarketNews, listNewsSnapshotDates } from "../modules/market-news/repo.js";
 import { systemSettingsRoutes } from "../system-settings-routes.js";
-import { intradayRiskRoutes } from "../modules/intraday-risk/routes.js";
-import { getAccountOverview } from "../modules/accounts/overview.js";
-import { listWatchlist } from "../modules/ultra-short/repo.js";
-import { accountRoutes } from "../modules/accounts/routes.js";
+import { messageSettingsRoutes } from "../message-settings-routes.js";
+import { workbenchRoutes } from "../modules/workbench/routes.js";
+import { agentRoutes, agentTaskPromptRoutes } from "../modules/agents/routes.js";
+import { agentTaskRoutes } from "../modules/agents/task-routes.js";
+import { memoryRoutes } from "../modules/memory/routes.js";
+import { listModelCapabilities, recommendModelCapability } from "../modules/workbench/model-capabilities.js";
 
 /** 统一 API 错误：携带 HTTP 状态码与稳定错误码 */
 export class ApiError extends Error {
@@ -55,6 +43,8 @@ export const apiErrors = {
     new ApiError(409, "CONFLICT", message, extra),
   forbidden: (message: string) => new ApiError(403, "FORBIDDEN", message),
   dbUnavailable: (message: string) => new ApiError(503, "DB_UNAVAILABLE", message),
+  contractGap: (message: string, extra?: Record<string, unknown>) =>
+    new ApiError(409, "SCHEMA_CONTRACT_GAP", message, extra),
 };
 
 interface RouteContext {
@@ -66,7 +56,6 @@ interface RouteContext {
   res: http.ServerResponse;
 }
 
-/** 返回 void/undefined 表示 handler 已自行接管响应（SSE 流式端点） */
 type Handler = (ctx: RouteContext) => Promise<{ status?: number; data: unknown } | void>;
 
 interface Route {
@@ -74,13 +63,19 @@ interface Route {
   pattern: RegExp;
   keys: string[];
   handler: Handler;
-  /** true 时跳过 JSON 请求体解析（multipart 上传等自行消费 req） */
   rawBody?: boolean;
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-/** 二期前端构建产物目录（web/ 构建输出，gitignored） */
-const APP_DIR = path.join(here, "..", "public", "app");
+/**
+ * 前端产物目录：默认是正式静态目录。
+ * 另一实例可用 WEB_STATIC_DIR 指到单独构建输出，避免构建覆盖在线页面。
+ */
+const APP_DIR = (() => {
+  const override = process.env.WEB_STATIC_DIR?.trim();
+  if (override) return path.isAbsolute(override) ? override : path.resolve(process.cwd(), override);
+  return path.join(here, "..", "public", "app");
+})();
 
 const STATIC_CONTENT_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -141,7 +136,6 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 function normalizeError(err: unknown): ApiError {
   if (err instanceof ApiError) return err;
   const e = err as NodeJS.ErrnoException & { code?: string };
-  // 连接级失败（ECONNREFUSED 等）与 PG 08xxx 连接异常 → 503
   if (
     e.code === "ECONNREFUSED" ||
     e.code === "ENOTFOUND" ||
@@ -150,9 +144,7 @@ function normalizeError(err: unknown): ApiError {
   ) {
     return apiErrors.dbUnavailable("数据库不可用，请检查本地 PostgreSQL 是否已启动");
   }
-  // PG CHECK 约束违反 → 400
   if (e.code === "23514") return apiErrors.badRequest(`字段取值违反约束：${e.message}`);
-  // PG 唯一约束违反 → 409
   if (e.code === "23505") return apiErrors.conflict("唯一约束冲突：记录已存在");
   return new ApiError(500, "INTERNAL", "服务内部错误");
 }
@@ -169,8 +161,18 @@ function sendError(res: http.ServerResponse, err: ApiError): void {
   });
 }
 
-/** 读取目录内静态文件（防路径穿越），文件不存在或类型未知返回 null */
-async function readStaticFile(root: string, rel: string): Promise<{ content: Buffer; type: string } | null> {
+/**
+ * 静态资源的缓存口径：带内容哈希的构建产物长缓存，HTML 每次回源校验。
+ * 否则重建换了哈希后，浏览器里缓存的旧 HTML 会去取已删除的旧资源，页面直接没有样式。
+ */
+export function staticCacheHeaders(filePath: string): Record<string, string> {
+  const hashedAsset = /\/assets\/.+-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$/u.test(filePath);
+  return hashedAsset
+    ? { "cache-control": "public, max-age=31536000, immutable" }
+    : { "cache-control": "no-cache" };
+}
+
+async function readStaticFile(root: string, rel: string): Promise<{ content: Buffer; type: string; path: string } | null> {
   const abs = path.resolve(root, rel.replace(/^\/+/, ""));
   if (abs !== root && !abs.startsWith(root + path.sep)) return null;
   const contentType = STATIC_CONTENT_TYPES[path.extname(abs)];
@@ -178,25 +180,24 @@ async function readStaticFile(root: string, rel: string): Promise<{ content: Buf
   try {
     const stat = await fs.stat(abs);
     if (!stat.isFile()) return null;
-    return { content: await fs.readFile(abs), type: contentType };
+    return { content: await fs.readFile(abs), type: contentType, path: abs };
   } catch {
     return null;
   }
 }
 
-function sendFile(res: http.ServerResponse, file: { content: Buffer; type: string }): void {
-  res.writeHead(200, { "content-type": file.type });
+function sendFile(res: http.ServerResponse, file: { content: Buffer; type: string; path: string }): void {
+  res.writeHead(200, { "content-type": file.type, ...staticCacheHeaders(file.path) });
   res.end(file.content);
 }
 
-/** web 产物缺失时的引导页（设计 §三：缺失则 / 返回引导提示而不是 404） */
 function sendBuildGuide(res: http.ServerResponse): void {
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Stock 策略演进系统 · 前端未构建</title>
+  <title>资产配置与投资研究工作台 · 前端未构建</title>
   <style>
     body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
            background: #faf6ef; color: #3d362e; display: flex; justify-content: center;
@@ -210,8 +211,8 @@ function sendBuildGuide(res: http.ServerResponse): void {
 <body>
   <div class="card">
     <h1>前端产物尚未构建</h1>
-    <p>二期前端（Vue 3）需要先构建才能访问。请在仓库根目录运行：</p>
-    <p><code>npm run web:build</code></p>
+    <p>工作台前端（Vue 3）需要先构建才能访问。请在仓库根目录运行：</p>
+    <p><code>npm run web:build:prod</code></p>
     <p>构建完成后刷新本页即可；API 在 <code>/api/*</code> 下正常工作。</p>
   </div>
 </body>
@@ -220,11 +221,6 @@ function sendBuildGuide(res: http.ServerResponse): void {
   res.end(html);
 }
 
-/**
- * 静态托管分发：
- * web 产物位于 server/public/app/，SPA fallback 到 app/index.html；
- *   产物缺失时 / 返回构建引导页
- */
 async function serveStatic(reqPath: string, res: http.ServerResponse): Promise<void> {
   const appIndex = await fs.stat(path.join(APP_DIR, "index.html")).catch(() => null);
   if (!appIndex || !appIndex.isFile()) {
@@ -238,7 +234,6 @@ async function serveStatic(reqPath: string, res: http.ServerResponse): Promise<v
       sendFile(res, file);
       return;
     }
-    // 带扩展名的资源未命中 → 真 404；其余路径走 SPA fallback
     if (path.extname(reqPath) !== "") {
       sendError(res, apiErrors.notFound("资源不存在"));
       return;
@@ -262,39 +257,111 @@ export function createApiServer(deps: { pool: pg.Pool }): http.Server {
       await pool.query("SELECT 1");
       return { data: { status: "ok" } };
     }),
-    route("GET", "/api/accounts", accountRoutes.list),
-    route("POST", "/api/accounts", accountRoutes.create),
-    route("GET", "/api/accounts/overview", async ({ pool }) => ({ data: await getAccountOverview(pool) })),
-    route("GET", "/api/accounts/:id", accountRoutes.get),
-    route("PATCH", "/api/accounts/:id", accountRoutes.update),
-    route("POST", "/api/accounts/:id/archive", accountRoutes.archive),
-    // 系统调度作业；一期 task_* 表仅作迁移历史，不再暴露写入口。
+    // 工作台就绪与数据覆盖（只读）
+    route("GET", "/api/agents/options", agentRoutes.options),
+    route("GET", "/api/agents/main", agentRoutes.main),
+    route("POST", "/api/agents/main/preset", agentRoutes.ensureMain),
+    route("GET", "/api/agents/presets", agentRoutes.presets),
+    route("POST", "/api/agents/presets/subagents", agentRoutes.ensurePresets),
+    route("POST", "/api/agents/:id/main", agentRoutes.designateMain),
+    route("GET", "/api/agent-tasks", agentTaskRoutes.list),
+    route("POST", "/api/agent-tasks", agentTaskRoutes.create),
+    route("POST", "/api/agent-tasks/:id/run", agentTaskRoutes.run),
+    route("GET", "/api/agent-tasks/runs/:runId", agentTaskRoutes.runDetail),
+    route("POST", "/api/agent-tasks/runs/:runId/retry-failed", agentTaskRoutes.retry),
+    route("GET", "/api/agents/tools", agentRoutes.tools),
+    route("GET", "/api/agents", agentRoutes.list),
+    route("POST", "/api/agents", agentRoutes.create),
+    route("GET", "/api/agents/:id", agentRoutes.detail),
+    route("POST", "/api/agents/:id/versions", agentRoutes.addVersion),
+    route("GET", "/api/agents/:id/task-prompts/:taskCode", agentTaskPromptRoutes.get),
+    route("PATCH", "/api/agents/:id/task-prompts/:taskCode", agentTaskPromptRoutes.patch),
+    route("POST", "/api/agents/:id/status", agentRoutes.changeStatus),
+    route("POST", "/api/workbench/expectations/postclose", workbenchRoutes.expectationPostclose),
+    route("POST", "/api/workbench/expectations/preopen", workbenchRoutes.expectationPreopen),
+    route("POST", "/api/workbench/expectations/recap", workbenchRoutes.expectationRecap),
+    route("GET", "/api/workbench/expectations", workbenchRoutes.expectationList),
+    route("GET", "/api/workbench/expectations/next-open", workbenchRoutes.expectationNextOpen),
+    route("GET", "/api/memory", memoryRoutes.list),
+    route("GET", "/api/memory/applicable", memoryRoutes.applicable),
+    route("GET", "/api/memory/policy", memoryRoutes.policy),
+    route("POST", "/api/memory/policy", memoryRoutes.savePolicy),
+    route("GET", "/api/memory/archive-candidates", memoryRoutes.archiveCandidates),
+    route("GET", "/api/memory/:id", memoryRoutes.detail),
+    route("POST", "/api/memory/archive", memoryRoutes.archive),
+    route("GET", "/api/workbench/instance", workbenchRoutes.instance),
+    // 首页驾驶舱：只读一次取齐，独立时点，不读快照/证据
+    route("GET", "/api/workbench/home/briefing", workbenchRoutes.homeBriefing),
+    route("GET", "/api/workbench/home/indices", workbenchRoutes.homeIndices),
+    // 统一分析入口：按域触发、按天查时点、按 run 回读、按 part 看冻结数据
+    route("POST", "/api/workbench/analysis/:domain/trigger", workbenchRoutes.analysisTrigger),
+    route("POST", "/api/workbench/analysis/:domain/runs/:runId/retry", workbenchRoutes.analysisRetryFailedBranches),
+    route("GET", "/api/workbench/analysis/:domain/timeline", workbenchRoutes.analysisTimeline),
+    route("GET", "/api/workbench/analysis/:domain/runs/:runId", workbenchRoutes.analysisRun),
+    route("POST", "/api/workbench/analysis/runs/:runId/adopt", workbenchRoutes.analysisAdopt),
+    route("GET", "/api/workbench/analysis/runs/:runId/adopt", workbenchRoutes.analysisAdoptQuota),
+    route("GET", "/api/workbench/analysis/snapshots/:snapshotId", workbenchRoutes.analysisSnapshot),
+    route("GET", "/api/workbench/readiness", workbenchRoutes.readiness),
+    route("GET", "/api/workbench/index-board", workbenchRoutes.indexBoard),
+    route("GET", "/api/workbench/coverage", workbenchRoutes.coverage),
+    route("GET", "/api/workbench/watch", workbenchRoutes.watchList),
+    route("POST", "/api/workbench/watch/items", workbenchRoutes.watchAdd),
+    route("POST", "/api/workbench/watch/items/:id/remove", workbenchRoutes.watchRemove),
+    route("POST", "/api/workbench/watch/items/:id/daily", workbenchRoutes.watchDaily),
+    route("POST", "/api/workbench/watch/items/:id/run", workbenchRoutes.watchRun),
+    route("GET", "/api/workbench/watch/items/:id/history", workbenchRoutes.watchHistoryRoute),
+    route("POST", "/api/workbench/watch/runs/:runId/retry", workbenchRoutes.watchRetry),
+    route("POST", "/api/workbench/watch/due", workbenchRoutes.watchDue),
+    route("GET", "/api/workbench/pool", workbenchRoutes.pool),
+    route("POST", "/api/workbench/pool/entries", workbenchRoutes.poolAdd),
+    route("POST", "/api/workbench/pool/entries/:id/invalidate", workbenchRoutes.poolInvalidate),
+    route("POST", "/api/workbench/pool/instruments/:code/remove", workbenchRoutes.poolInstrumentRemove),
+    route("POST", "/api/workbench/pool/entries/:id/handover", workbenchRoutes.poolHandover),
+    route("POST", "/api/workbench/pool/entries/:id/review", workbenchRoutes.poolEntryReview),
+    route("GET", "/api/workbench/pool/entries/:id/reviews", workbenchRoutes.poolEntryReviewRead),
+    route("POST", "/api/workbench/pool/entries/:id/reviews/:runId/confirm-invalidation", workbenchRoutes.poolEntryConfirmInvalidation),
+    route("POST", "/api/workbench/pool/review", workbenchRoutes.poolReview),
+    route("POST", "/api/workbench/pool/review/retry", workbenchRoutes.poolRetry),
+    route("GET", "/api/workbench/sectors", workbenchRoutes.sectors),
+    route("POST", "/api/workbench/sectors/analyze", workbenchRoutes.sectorsAnalyze),
+    route("GET", "/api/workbench/sectors/runs", workbenchRoutes.sectorsRuns),
+    route("POST", "/api/workbench/sectors/runs/:runId/resume-pool", workbenchRoutes.sectorsResumePool),
+    route("GET", "/api/workbench/sector-radar", workbenchRoutes.sectorRadar),
+    route("GET", "/api/workbench/sector-members", workbenchRoutes.sectorMembers),
+    route("GET", "/api/workbench/research", workbenchRoutes.researchList),
+    route("POST", "/api/workbench/research/save", workbenchRoutes.researchSave),
+    route("GET", "/api/workbench/research/:runId/:versionId", workbenchRoutes.researchVersion),
+    route("GET", "/api/workbench/research/:runId/:versionId/verify", workbenchRoutes.researchVerify),
+    route("GET", "/api/workbench/research/:objectType/:code/history", workbenchRoutes.researchHistoryRoutes),
+    route("GET", "/api/workbench/attention", workbenchRoutes.attentionList),
+    route("POST", "/api/workbench/attention/change", workbenchRoutes.attentionChange),
+    route("GET", "/api/workbench/attention/:objectType/:code", workbenchRoutes.attentionDetail),
+    route("GET", "/api/workbench/attention/:objectType/:code/history", workbenchRoutes.attentionHistoryRoutes),
+    // 任务与运行状态（只读；写入口仅限白名单数据任务）
     route("GET", "/api/jobs", jobRoutes.list),
+    route("GET", "/api/jobs/legacy", jobRoutes.legacy),
+    route("POST", "/api/tasks/register", jobRoutes.register),
+    route("POST", "/api/tasks/retire", jobRoutes.retire),
     route("PATCH", "/api/jobs/:code/control", jobRoutes.control),
+    route("PATCH", "/api/jobs/:code/schedule", jobRoutes.schedule),
+    route("GET", "/api/jobs/:code/agents", jobRoutes.agents),
+    route("PATCH", "/api/jobs/:code/agents", jobRoutes.setAgents),
     route("POST", "/api/jobs/:code/trigger", jobRoutes.trigger),
+    route("GET", "/api/jobs/:code/prompt", jobRoutes.prompt),
     route("GET", "/api/jobs/:code/runs", jobRoutes.runs),
     route("GET", "/api/jobs/:code/outputs", jobRoutes.outputs),
+    route("GET", "/api/job-runs", jobRoutes.allRuns),
     route("GET", "/api/job-runs/:id", jobRoutes.runDetail),
+    route("GET", "/api/job-runs/:id/timeline", jobRoutes.runTimeline),
     route("GET", "/api/job-outputs/:id", jobRoutes.outputDetail),
-    route("GET", "/api/strategy/current", strategyRoutes.current),
-    route("GET", "/api/strategies/runtime", strategyRuntimeRoutes.list),
-    route("GET", "/api/strategies/runtime/:code", strategyRuntimeRoutes.get),
-    route("GET", "/api/strategies/runtime/:code/evaluations", strategyRuntimeRoutes.evaluations),
-    route("GET", "/api/job-prompts", jobPromptRoutes.list),
-    route("GET", "/api/job-prompts/:id", jobPromptRoutes.get),
-    route("GET", "/api/job-prompts/:id/revisions", jobPromptRoutes.revisions),
-    route("GET", "/api/job-prompts/:id/revisions/:revision", jobPromptRoutes.revision),
-    route("GET", "/api/analysis/runs", analysisRoutes.list),
-    route("POST", "/api/analysis/run", analysisRoutes.run),
-    route("GET", "/api/analysis/runs/:id", analysisRoutes.get),
-    route("GET", "/api/memories", memoryRoutes.list),
-    route("GET", "/api/memories/:id", memoryRoutes.get),
-    // 二期 M1 任务六：行情/标的检索（技术设计 v2.0 §十，只追加不改既有端点）
+    // 标的、板块与行情读取
     route("GET", "/api/instruments", marketRoutes.search),
     route("GET", "/api/instruments/search", marketRoutes.searchV2),
+    route("GET", "/api/concepts", marketRoutes.concepts),
+    route("GET", "/api/concepts/:code", marketRoutes.conceptDetail),
+    route("GET", "/api/concepts/:code/members", marketRoutes.conceptMembers),
     route("GET", "/api/boards", boardRoutes.list),
     route("GET", "/api/boards/:code/constituents", boardRoutes.constituents),
-    route("GET", "/api/research/observations", researchObservationRoutes.list),
     route("GET", "/api/futures", futuresRoutes.list),
     route("GET", "/api/futures/:code", futuresRoutes.detail),
     route("GET", "/api/market/bars", marketRoutes.bars),
@@ -302,85 +369,28 @@ export function createApiServer(deps: { pool: pg.Pool }): http.Server {
     route("GET", "/api/market/research", marketRoutes.research),
     route("GET", "/api/market/structure", marketRoutes.structure),
     route("GET", "/api/market/coverage", marketRoutes.coverage),
+    route("GET", "/api/market/fetch-runs", marketRoutes.fetchRuns),
     route("GET", "/api/macro/factors", macroRoutes.factors),
-    // 持仓与关注池。
-    route("GET", "/api/positions", positionRoutes.list),
-    route("GET", "/api/positions/changes", positionRoutes.changes),
-    route("GET", "/api/positions/realized-pnl", positionRoutes.realizedPnl),
-    route("GET", "/api/intraday-risk", intradayRiskRoutes.latest),
-    // 超短关注池只读：页面只读取 03/01/04/05 写好的行，不在这里触发扫描或提醒。
-    route("GET", "/api/ultra-short/watchlist", async ({ pool, query }) => {
-      const requested = query.get("date")?.trim();
-      if (requested && !/^\d{4}-\d{2}-\d{2}$/u.test(requested)) throw apiErrors.badRequest("date 必须是 YYYY-MM-DD");
-      const targetDate = requested ?? (await pool.query<{ target_date: string | null }>(
-        "SELECT max(target_date)::text AS target_date FROM ultra_short_watchlist",
-      )).rows[0]?.target_date ?? null;
-      if (!targetDate) return { data: { target_date: null, items: [] } };
-      const items = await listWatchlist(pool, targetDate);
-      return { data: {
-        target_date: targetDate,
-        counts: {
-          total: items.length,
-          p1: items.filter((row) => row.priority === "P1").length,
-          p2: items.filter((row) => row.priority === "P2").length,
-          p3: items.filter((row) => row.priority === "P3").length,
-          triggered: items.filter((row) => row.intraday_status === "triggered").length,
-          oneWord: items.filter((row) => row.auction_branch === "one_word" || row.tags.includes("一字延续")).length,
-        },
-        items,
-      } };
-    }),
-    route("GET", "/api/plans/latest", plansRoutes.latest),
-    route("GET", "/api/plans/limit-up/latest", plansRoutes.latestLimitUp),
-    route("GET", "/api/auction/latest", plansRoutes.latestAuction),
-    route("GET", "/api/pools", async ({ query }) => {
-      const asOf = query.get("date") ?? undefined;
-      if (asOf && !/^\d{4}-\d{2}-\d{2}$/u.test(asOf)) throw apiErrors.badRequest("date 必须是 YYYY-MM-DD");
-      return { data: await listPoolView(pool, asOf) };
-    }),
-    route("POST", "/api/pools/quotes", async () => {
-      try {
-        return { data: await fetchPoolQuotes(pool) };
-      } catch (error) {
-        if (!(error instanceof PoolQuoteUnavailableError)) throw error;
-        throw new ApiError(502, "QUOTE_UNAVAILABLE", `实时行情获取失败：${error.message}`);
-      }
+    route("GET", "/api/market-news/dates", async () => {
+      return { data: await listNewsSnapshotDates(pool) };
     }),
     route("GET", "/api/market-news", async ({ query }) => {
       const date = query.get("date") ?? undefined;
       if (date && !/^\d{4}-\d{2}-\d{2}$/u.test(date)) throw apiErrors.badRequest("date 必须是 YYYY-MM-DD");
       return { data: await getLatestMarketNews(pool, date) };
     }),
-    route("GET", "/api/pools/:code/research", async ({ params }) => {
-      const code = params.code?.trim().toUpperCase() ?? "";
-      if (!/^[A-Z0-9._-]{1,32}$/u.test(code)) throw apiErrors.badRequest("标的代码无效");
-      return { data: await listPoolResearch(pool, code) };
-    }),
-    route("DELETE", "/api/pools/:code/attention", async ({ params, query }) => {
-      const code = params.code?.trim().toUpperCase() ?? "";
-      if (!/^[A-Z0-9._-]{1,32}$/u.test(code)) throw apiErrors.badRequest("标的代码无效");
-      const strategyCode = query.get("strategy") ?? undefined;
-      const result = await clearPoolAttention(pool, { code, strategy_code: strategyCode });
-      if (!result) throw apiErrors.notFound(`标的 ${code} 在关注池中没有可移除的关注`);
-      // 返回被移除的条目快照；移除后该来源已不存在。
-      return { data: { code, removed: result.before } };
-    }),
-    route("POST", "/api/pools/:code/special", async ({ params, body }) => {
-      const code = params.code?.trim().toUpperCase() ?? "";
-      if (!/^[A-Z0-9._-]{1,32}$/u.test(code)) throw apiErrors.badRequest("标的代码无效");
-      const special = (body as { special?: unknown } | null)?.special;
-      if (typeof special !== "boolean") throw apiErrors.badRequest("special 必须是布尔值");
-      return { data: await setPoolSpecialAttention(pool, { code, special }) };
-    }),
-    // 二期 M1 收尾：数据卷 HTTP 路由（技术设计 v2.0 §九，只追加；恢复的前端二次确认在 web 侧）
+    // 备份与恢复（恢复不做 DDL，要求目标库已有结构）
     route("GET", "/api/volume/snapshots", volumeRoutes.listSnapshots),
-    route("GET", "/api/volume/portable", volumeRoutes.listPortable),
-    route("POST", "/api/volume/portable/export", volumeRoutes.exportPortable),
-    route("POST", "/api/volume/portable/restore", volumeRoutes.restorePortable),
     route("POST", "/api/volume/export", volumeRoutes.exportNow),
     route("POST", "/api/volume/restore", volumeRoutes.restore),
-    // 二期 M2：AI 对话（技术设计 v2.0 §6.3/§6.4/§十，只追加）
-    route("GET", "/api/llm/status", chatRoutes.llmStatus),
+    // 模型配置与系统设置
+    // 模型能力推荐：只读，设置页与 CLI 共用同一口径。
+    route("GET", "/api/llm/model-capabilities", async ({ query }) => {
+      const providerKey = query.get("provider_key") ?? "";
+      const modelKey = query.get("model_key") ?? "";
+      if (!modelKey) return { data: { items: listModelCapabilities() } };
+      return { data: recommendModelCapability(providerKey, modelKey) };
+    }),
     route("GET", "/api/llm/providers", llmConfigRoutes.list),
     route("POST", "/api/llm/providers", llmConfigRoutes.createProvider),
     route("PATCH", "/api/llm/providers/:id", llmConfigRoutes.updateProvider),
@@ -389,40 +399,18 @@ export function createApiServer(deps: { pool: pg.Pool }): http.Server {
     route("PATCH", "/api/llm/models/:id", llmConfigRoutes.updateModel),
     route("DELETE", "/api/llm/models/:id", llmConfigRoutes.deleteModel),
     route("POST", "/api/llm/models/:id/activate", llmConfigRoutes.activateModel),
-    route("GET", "/api/notifications/email/settings", emailNotificationRoutes.settings),
-    route("PATCH", "/api/notifications/email/settings", emailNotificationRoutes.update),
-    route("POST", "/api/notifications/email/test", emailNotificationRoutes.test),
-    route("GET", "/api/notifications/email/deliveries", emailNotificationRoutes.deliveries),
-    route("GET", "/api/notifications/email/deliveries/:id", emailNotificationRoutes.delivery),
-    route("POST", "/api/notifications/email/deliveries/:id/retry", emailNotificationRoutes.retry),
-    route("GET", "/api/notifications/settings", notificationRoutes.settings),
-    route("PATCH", "/api/notifications/settings", notificationRoutes.update),
-    route("GET", "/api/notifications/preview", notificationRoutes.preview),
-    route("POST", "/api/notifications/test", notificationRoutes.test),
-    route("GET", "/api/notifications", notificationRoutes.list),
-    route("GET", "/api/notifications/:id", notificationRoutes.detail),
-    route("POST", "/api/notifications/:id/retry", notificationRoutes.retry),
+    route("POST", "/api/llm/models/:id/probe", llmConfigRoutes.probeModel),
     route("GET", "/api/system/settings", systemSettingsRoutes.get),
     route("PATCH", "/api/system/settings", systemSettingsRoutes.update),
-    route("GET", "/api/agent/settings", agentSettingsRoutes.get),
-    route("PATCH", "/api/agent/settings", agentSettingsRoutes.update),
-    route("GET", "/api/agent/metrics/summary", agentMetricRoutes.summary),
-    route("GET", "/api/chat/sessions", chatRoutes.listSessions),
-    route("POST", "/api/chat/sessions", chatRoutes.createSession),
-    route("PATCH", "/api/chat/sessions/:id", chatRoutes.updateSession),
-    route("POST", "/api/chat/sessions/:id/account", chatRoutes.bindAccount),
-    route("GET", "/api/chat/sessions/:id/messages", chatRoutes.listMessages),
-    route("GET", "/api/chat/sessions/:id/attachments", chatRoutes.listAttachments),
-    route("POST", "/api/chat/:sessionId/messages", chatRoutes.postMessage),
-    route("POST", "/api/chat/:sessionId/control", chatRoutes.control),
-    route("GET", "/api/chat/:sessionId/events", chatRoutes.events),
-    route("POST", "/api/chat/:sessionId/attachments", chatRoutes.uploadAttachment, {
-      rawBody: true,
-    }),
-    route("GET", "/api/confirmations", chatRoutes.listConfirmations),
-    route("POST", "/api/confirmations/:id/approve", chatRoutes.approve),
-    route("POST", "/api/confirmations/:id/reject", chatRoutes.reject),
-    route("GET", "/api/audit/tools", chatRoutes.listToolAudits),
+    route("GET", "/api/settings/messages/feishu", messageSettingsRoutes.getFeishu),
+    route("PATCH", "/api/settings/messages/feishu", messageSettingsRoutes.updateFeishu),
+    route("GET", "/api/settings/messages/email", messageSettingsRoutes.getEmail),
+    route("PATCH", "/api/settings/messages/email", messageSettingsRoutes.updateEmail),
+    route("PATCH", "/api/settings/messages/subscriptions", messageSettingsRoutes.updateSubscriptions),
+    route("GET", "/api/settings/messages/history", messageSettingsRoutes.history),
+    route("GET", "/api/settings/messages/email/deliveries", messageSettingsRoutes.emailDeliveries),
+    route("POST", "/api/settings/messages/email/test", messageSettingsRoutes.queueTestEmail),
+    route("POST", "/api/settings/messages/email/deliveries/:id/retry", messageSettingsRoutes.retryEmailDelivery),
   ];
 
   return http.createServer(async (req, res) => {
@@ -445,7 +433,6 @@ export function createApiServer(deps: { pool: pg.Pool }): http.Server {
             ? await readJsonBody(req)
             : {};
         const result = await matched.handler({ pool, params, query: url.searchParams, body, req, res });
-        // handler 返回 undefined 表示已自行接管响应（SSE 流式端点）
         if (result === undefined) return;
         sendJson(res, result.status ?? 200, result.data);
         return;

@@ -93,18 +93,24 @@ function inRange(date: string, start: string, end: string): boolean {
 
 /** 新浪 30 分钟线（period=30、不复权、sh/sz 前缀；datalen=1023 后按窗口过滤） */
 export async function fetchSina30m(req: FetchRequest, deps: AkshareDeps = {}): Promise<Bar[]> {
+  return fetchSinaMinuteBars(req, 30, deps, 1023);
+}
+
+/** 新浪分时区间以收线时间标注。调用方按行情截至时刻过滤尚未收线的区间。 */
+export async function fetchSinaMinuteBars(req: Pick<FetchRequest, "code" | "start" | "end">, minutes: 5 | 30,
+  deps: AkshareDeps = {}, count = 60): Promise<Bar[]> {
   const url = new URL(SINA_KLINE_URL);
   url.searchParams.set("symbol", toSinaSymbol(req.code));
-  url.searchParams.set("scale", "30");
+  url.searchParams.set("scale", String(minutes));
   url.searchParams.set("ma", "no");
-  url.searchParams.set("datalen", "1023");
+  url.searchParams.set("datalen", String(count));
   const rows = parseSinaJsonp(await getWithRetry(url, deps)) as Record<string, unknown>[];
   const bars: Bar[] = [];
   for (const row of rows) {
     const dayTime = String(row.day ?? "");
     const date = dayTime.slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(dayTime)) {
-      throw new UpstreamError(`30分钟线 day 字段格式异常: ${dayTime}`);
+      throw new UpstreamError(`${minutes}分钟线 day 字段格式异常: ${dayTime}`);
     }
     if (!inRange(date, req.start, req.end)) continue;
     bars.push({
@@ -120,7 +126,7 @@ export async function fetchSina30m(req: FetchRequest, deps: AkshareDeps = {}): P
     });
   }
   if (bars.length === 0) {
-    throw new UpstreamError(`${req.code} 在 ${req.start} 至 ${req.end} 没有30分钟数据`);
+    throw new UpstreamError(`${req.code} 在 ${req.start} 至 ${req.end} 没有${minutes}分钟数据`);
   }
   return bars;
 }

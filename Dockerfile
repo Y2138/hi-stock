@@ -6,12 +6,12 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY . .
-RUN npm run web:build \
-  && mkdir -p datavolume server/uploads \
-  && chown node:node datavolume server/uploads
+COPY --chown=node:node server ./server
+COPY --chown=node:node scripts ./scripts
+COPY --chown=node:node web ./web
+RUN npm run web:build:prod
 
 USER node
-EXPOSE 8787
+EXPOSE 8899
 
-CMD ["npm", "run", "server"]
+CMD ["node", "--import", "tsx", "scripts/workbench-start.ts"]

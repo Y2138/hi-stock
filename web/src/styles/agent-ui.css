@@ -1,0 +1,26 @@
+/* 只在 Agent 管理页引入：只取 theme 与 utilities，不引入 preflight，避免影响旧页面。 */
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@source not "../**/*.test.ts";
+
+/*
+ * 组合框浮层走 portal 挂到 body，scoped 样式作用不到，必须放在这里：
+ * 1) z-index 写在内容元素上，Reka 会读它并同样设给 [data-reka-popper-content-wrapper]，
+ *    否则 wrapper 层级为 auto，会被抽屉（z-index 41）盖住，鼠标点不到选项；
+ * 2) 面板底色、圆角、阴影只有在这里才生效。
+ */
+.agent-combo { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.agent-combo .control { flex: 1 1 auto; min-width: 0; }
+.agent-combo-pop {
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  min-width: var(--reka-combobox-trigger-width, 260px);
+}
+.agent-combo-view { max-height: 260px; overflow: auto; padding: 4px; }
+.agent-combo-item { padding: 7px 10px; border-radius: 8px; font-size: 13px; cursor: pointer; }
+.agent-combo-item[data-highlighted] { background: #fbf4e8; }

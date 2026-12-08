@@ -105,7 +105,7 @@ export async function resolveActiveChatModel(
         : "尚未选择当前模型，请在设置页配置模型厂商并启用模型",
     );
   }
-  return buildResolvedRuntime(pool, config);
+  return buildChatRuntime(pool, config);
 }
 
 /** 模型降级目标：只按固定模型键解析，不跟随用户当前对话模型；不可用时返回 null，由调用方判失败。 */
@@ -119,7 +119,7 @@ export async function resolveFallbackChatModel(
     if (key === primaryModelKey) continue;
     try {
       const config = await getLlmConfigByModelKey(pool, key);
-      if (config) return await buildResolvedRuntime(pool, config);
+      if (config) return await buildChatRuntime(pool, config);
     } catch {
       // 该候选不可用（停用或缺凭据）时尝试下一个，不向上抛。
     }
@@ -127,7 +127,11 @@ export async function resolveFallbackChatModel(
   return null;
 }
 
-async function buildResolvedRuntime(
+/**
+ * 按给定配置构建运行时：正常路径由 resolveActiveChatModel 内部调用。
+ * 单独导出给「读 A 库凭据、写 B 库产物」的受控场景（例如真实模型验收脚本）。
+ */
+export async function buildChatRuntime(
   pool: pg.Pool,
   config: ActiveLlmConfig,
 ): Promise<ResolvedChatModel> {

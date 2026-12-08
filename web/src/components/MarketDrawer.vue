@@ -1,292 +1,476 @@
 <script setup lang="ts">
-// 全局行情抽屉：默认单标的；可叠加最多 3 个板块/指数/个股做归一化对比。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { apiClient, type ApiFail } from "../api/client";
-import type { BarsResponse, Instrument } from "../api/types";
-import { closeMarket, useMarketDrawer } from "../composables/useMarketDrawer";
-import { useUiRefresh } from "../composables/useUiRefresh";
-import type { KlineBar } from "../types/market";
-import { fmtNum } from "../utils/format";
-import DailyComparisonChart from "./DailyComparisonChart.vue";
-import InstrumentPicker from "./InstrumentPicker.vue";
-import KlineChart from "./KlineChart.vue";
-import StateBlock from "./StateBlock.vue";
+// 中央行情抽屉：点列表行打开，图表是首屏主内容，明细放到页签里。
+// 只读：股票固定 stored_only=1，与列表同价基；期货按合约/主连取原始价格与结算持仓。
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { RouterLink } from "vue-router";
+import { apiClient } from "../api/client";
+import MarketChart, { type ChartBar } from "./MarketChart.vue";
+import { beijingTime, num, price, yi } from "../utils/format";
+import { quoteUnitSuffix } from "../api/futures";
 
-const RANGE_OPTIONS = [
-  { key: "3m", label: "3 月", months: 3 },
-  { key: "6m", label: "6 月", months: 6 },
-  { key: "1y", label: "1 年", months: 12 },
-  { key: "all", label: "全部", months: 0 },
+export interface DrawerTarget {
+  code: string;
+  name: string;
+  kind: string;
+}
+
+interface BarsPayload {
+  instrument: { code: string; name: string; kind: string };
+  bars: Array<{
+    bar_date: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number | null;
+    volume_unit: string | null;
+    turnover: number | null;
+    ma5: number | null;
+    ma10: number | null;
+    ma20: number | null;
+    ma60: number | null;
+    dif: number | null;
+    dea: number | null;
+    macd_hist: number | null;
+    adjustment: string | null;
+    channel: string;
+    fetched_at?: string | null;
+  }>;
+  data_source: string;
+  indicators?: { requested: string[]; source: string; available: boolean; status: string };
+}
+
+interface FuturesBar {
+  bar_date: string;
+  open: string;
+  high: string;
+  low: string;
+  close: string;
+  volume: string | null;
+  turnover: string | null;
+  settlement: string | null;
+  open_interest: string | null;
+  channel: string;
+  fetched_at: string;
+}
+
+/** `view=tab` 的日线投影（与独立期货页同一份）；旧响应没有这一项。 */
+interface FuturesTabBar { bar_date: string; settlement: number | null; open_interest: number | null }
+
+interface FuturesDetail {
+  /** 旧响应按合约；`view=tab` 按所选合约，都带代码与名称。 */
+  contract?: {
+    commodity_code: string; contract_kind: string; price_unit: string | null; trade_unit: string | null;
+    multiplier: string | number | null; exchange: string | null;
+  } | null;
+  /** 旧响应原样返回的日线（`view=tab` 时为可读空数组）。 */
+  bars: FuturesBar[] | { items: FuturesTabBar[] };
+  mapping: Array<{ underlying_code: string; roll_reason: string; trade_date: string; continuous_code: string; method_code: string; source: string | null }>;
+  /** `view=tab` 的分区日线，与图同一区间。 */
+  tab_bars?: FuturesTabBar[];
+}
+
+const props = defineProps<{ open: boolean; target: DrawerTarget | null }>();
+const emit = defineEmits<{ close: [] }>();
+
+const RANGES = [
+  { key: "1M", label: "1月", days: 30 },
+  { key: "3M", label: "3月", days: 92 },
+  { key: "6M", label: "6月", days: 183 },
+  { key: "1Y", label: "1年", days: 366 },
 ] as const;
-type RangeKey = (typeof RANGE_OPTIONS)[number]["key"];
+type RangeKey = (typeof RANGES)[number]["key"];
 
-const drawer = useMarketDrawer();
-const rangeKey = ref<RangeKey>("6m");
-const instrument = ref<Instrument | null>(null);
-const resolving = ref(false);
-const mainBars = ref<BarsResponse | null>(null);
+const range = ref<RangeKey>("3M");
+const showMacd = ref(true);
+let requestId = 0;
+const maVisible = ref<Record<string, boolean>>({ ma5: true, ma10: false, ma20: true, ma60: false });
+const tab = ref<"chart" | "table">("chart");
+const bars = ref<ChartBar[]>([]);
+const turnoverByDate = ref(new Map<string, number | null>());
 const loading = ref(false);
-const error = ref<ApiFail | null>(null);
-const compareInstruments = ref<Instrument[]>([]);
-const compareCandidate = ref<Instrument | null>(null);
-const compareBars = ref<BarsResponse[]>([]);
-const compareLoading = ref(false);
-const compareError = ref<ApiFail | null>(null);
-const maVisible = ref({ ma5: true, ma10: false, ma20: true, ma60: false });
-const macdVisible = ref(false);
+const error = ref<string | null>(null);
+const adjustment = ref<string | null>(null);
+const futuresDetail = ref<FuturesDetail | null>(null);
+const dialogEl = ref<HTMLDivElement | null>(null);
+const closeButton = ref<HTMLButtonElement | null>(null);
+let previousFocus: HTMLElement | null = null;
 
-const title = computed(() => instrument.value?.name ?? drawer.target?.name ?? "行情");
-const subtitle = computed(() => instrument.value ? `${instrument.value.code} · ${instrument.value.kind === "index" ? "指数" : instrument.value.kind === "board" ? "板块" : "个股"}` : "");
-const bars = computed<KlineBar[]>(() => (mainBars.value?.bars ?? []).map((bar) => ({
-  date: bar.bar_date, open: bar.open, close: bar.close, low: bar.low, high: bar.high,
-  volume: bar.volume ?? undefined, ma5: bar.ma5, ma10: bar.ma10, ma20: bar.ma20, ma60: bar.ma60,
-  dif: bar.dif, dea: bar.dea, macdHist: bar.macd_hist,
-})));
-const latest = computed(() => mainBars.value?.bars.at(-1) ?? null);
-const first = computed(() => mainBars.value?.bars[0] ?? null);
-const periodChange = computed(() => {
-  if (!first.value || !latest.value || first.value.close <= 0) return null;
-  return (latest.value.close / first.value.close - 1) * 100;
-});
-const rangeHigh = computed(() => mainBars.value?.bars.length ? Math.max(...mainBars.value.bars.map((bar) => bar.high)) : null);
-const rangeLow = computed(() => mainBars.value?.bars.length ? Math.min(...mainBars.value.bars.map((bar) => bar.low)) : null);
-const officialUrl = computed(() => {
-  if (!instrument.value) return null;
-  const ticker = instrument.value.ticker ?? instrument.value.code.split(".")[0] ?? "";
-  if (!/^\d{6}$/.test(ticker)) return null;
-  if (instrument.value.kind === "index") return `https://q.10jqka.com.cn/zs/detail/code/${ticker}/`;
-  if (instrument.value.kind === "board") return `https://q.10jqka.com.cn/`;
-  return `https://stockpage.10jqka.com.cn/${ticker}/`;
-});
+const isFutures = computed(() => props.target?.kind === "futures");
+const macdAvailable = computed(() =>
+  !isFutures.value && bars.value.some((bar) => bar.dif !== null || bar.dea !== null || bar.macd_hist !== null),
+);
+const meta = ref<{ channel: string; fetched_at: string | null }>({ channel: "", fetched_at: null });
+/** 服务端是否真的读了本地指标表：旧进程会忽略 include，只是把指标列留空。 */
+const indicatorSource = ref<string | null>(null);
+const maAvailable = computed(() => bars.value.some((bar) => bar.ma5 !== null));
+const volumeUnit = computed(() => (isFutures.value ? "手" : "股"));
+const priceUnit = computed(() => "元");
+/** 抽屉里的报价单位只显示元数据里已知的值，缺了就说未记录，不写死「元」。 */
+const futuresQuoteUnit = computed(() => futuresDetail.value?.contract?.price_unit ?? "报价单位未记录");
+/** 图表上的报价单位后缀同样取自所选合约的元数据（如 /吨、/克）；没有元数据就空着，不写死「元」。 */
+const futuresPriceUnit = computed(() => (isFutures.value ? quoteUnitSuffix(futuresDetail.value?.contract?.price_unit) : priceUnit.value));
+/** 期货明细按报告日索引所选合约的结算与持仓（与图同一区间的 `view=tab` 投影）。 */
+const futuresByDate = computed(() => new Map((futuresDetail.value?.tab_bars ?? []).map((item) => [item.bar_date, item])));
 
-function rangeStart(): string | undefined {
-  const months = RANGE_OPTIONS.find((item) => item.key === rangeKey.value)!.months;
-  if (!months) return undefined;
-  const date = new Date();
-  date.setMonth(date.getMonth() - months);
-  return date.toISOString().slice(0, 10);
+function todayBeijing(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
 }
 
-async function resolveInstrument(code: string): Promise<Instrument | null> {
-  const local = await apiClient.get<Instrument[]>(`/api/instruments?q=${encodeURIComponent(code)}&limit=10`);
-  const hit = local.ok ? local.data.find((item) => item.code === code) : null;
-  if (hit) return hit;
-  const remote = await apiClient.get<{ local: Instrument[]; remote: Instrument[] }>(
-    `/api/instruments/search?q=${encodeURIComponent(code)}&remote=1`,
-  );
-  return remote.ok ? [...remote.data.local, ...remote.data.remote].find((item) => item.code === code) ?? null : null;
+function shiftDays(date: string, days: number): string {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() - days);
+  return value.toISOString().slice(0, 10);
 }
 
-async function loadMain(): Promise<void> {
-  if (!instrument.value) return;
+const ADJUST_LABEL: Record<string, string> = { forward: "前复权", back: "后复权", none: "不复权" };
+/** 抽屉一次取满区间：1 年约 250 根交易日，不能被默认根数静默截断。 */
+const DRAWER_DETAIL_LIMIT = 1000;
+
+async function load(): Promise<void> {
+  const target = props.target;
+  if (!target) return;
+  const token = ++requestId;
   loading.value = true;
   error.value = null;
-  const query = new URLSearchParams({ code: instrument.value.code, freq: "day", include: "ma,macd" });
-  const start = rangeStart();
-  if (start) query.set("start", start);
-  const response = await apiClient.get<BarsResponse>(`/api/market/bars?${query}`);
-  loading.value = false;
-  if (response.ok) mainBars.value = response.data;
-  else error.value = response;
-}
-
-async function loadCompare(): Promise<void> {
-  const targets = [instrument.value, ...compareInstruments.value].filter((item): item is Instrument => item !== null);
-  if (targets.length <= 1) { compareBars.value = []; return; }
-  compareLoading.value = true;
-  compareError.value = null;
-  const start = rangeStart();
-  const results = await Promise.all(targets.map(async (item) => {
-    const query = new URLSearchParams({ code: item.code, freq: "day" });
-    if (start) query.set("start", start);
-    return { item, response: await apiClient.get<BarsResponse>(`/api/market/bars?${query}`) };
-  }));
-  compareBars.value = results.flatMap(({ response }) => response.ok ? [response.data] : []);
-  const failure = results.find(({ response }) => !response.ok)?.response;
-  compareError.value = compareBars.value.length <= 1 && failure && !failure.ok ? failure : null;
-  compareLoading.value = false;
-}
-
-async function openForTarget(): Promise<void> {
-  if (!drawer.open) return;
-  compareInstruments.value = [];
-  compareCandidate.value = null;
-  compareBars.value = [];
-  mainBars.value = null;
-  instrument.value = null;
-  error.value = null;
-  if (!drawer.target?.code) return;
-  resolving.value = true;
-  instrument.value = await resolveInstrument(drawer.target.code);
-  resolving.value = false;
-  if (!instrument.value) {
-    error.value = { ok: false, code: "INSTRUMENT_NOT_FOUND", message: `未找到标的 ${drawer.target.code}` } as ApiFail;
+  const end = todayBeijing();
+  const start = shiftDays(end, RANGES.find((item) => item.key === range.value)!.days);
+  if (target.kind === "futures") {
+    // 明细与图取同一区间：结算、持仓和图上的每一根对得上，不再固定取最近 120 条。
+    const [barsResult, detailResult] = await Promise.all([
+      apiClient.get<BarsPayload>(
+        `/api/market/bars?code=${encodeURIComponent(target.code)}&freq=futures_day&start=${start}&end=${end}&stored_only=1`,
+      ),
+      apiClient.get<FuturesDetail>(
+        `/api/futures/${encodeURIComponent(target.code)}?view=tab&start=${start}&end=${end}&limit=${DRAWER_DETAIL_LIMIT}`,
+      ),
+    ]);
+    if (token !== requestId) return;
+    loading.value = false;
+    if (!barsResult.ok) {
+      error.value = `${barsResult.message}（${barsResult.code}）`;
+      bars.value = [];
+      return;
+    }
+    // 抽屉只按 `view=tab` 取期货详情：分区日线就是图上的同一区间
+    futuresDetail.value = detailResult.ok
+      ? { ...detailResult.data, tab_bars: (detailResult.data.bars as { items: FuturesTabBar[] }).items }
+      : null;
+    bars.value = barsResult.data.bars.map((bar) => ({
+      date: bar.bar_date,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      ma5: null,
+      ma10: null,
+      ma20: null,
+      ma60: null,
+      dif: null,
+      dea: null,
+      macd_hist: null,
+    }));
+    turnoverByDate.value = new Map(barsResult.data.bars.map((bar) => [bar.bar_date, bar.turnover]));
+    adjustment.value = null;
+    meta.value = { channel: barsResult.data.bars.at(-1)?.channel ?? "", fetched_at: barsResult.data.bars.at(-1)?.fetched_at ?? null };
     return;
   }
-  await loadMain();
+  const result = await apiClient.get<BarsPayload>(
+    `/api/market/bars?code=${encodeURIComponent(target.code)}&freq=day&start=${start}&end=${end}&stored_only=1&include=ma,macd`,
+  );
+  if (token !== requestId) return;
+  loading.value = false;
+  if (!result.ok) {
+    error.value = `${result.message}（${result.code}）`;
+    bars.value = [];
+    return;
+  }
+  bars.value = result.data.bars.map((bar) => ({
+    date: bar.bar_date,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+    volume: bar.volume,
+    ma5: bar.ma5,
+    ma10: bar.ma10,
+    ma20: bar.ma20,
+    ma60: bar.ma60,
+    dif: bar.dif,
+    dea: bar.dea,
+    macd_hist: bar.macd_hist,
+  }));
+  turnoverByDate.value = new Map(result.data.bars.map((bar) => [bar.bar_date, bar.turnover]));
+  adjustment.value = result.data.bars.at(-1)?.adjustment ?? null;
+  meta.value = {
+    channel: result.data.bars.at(-1)?.channel ?? "",
+    fetched_at: result.data.bars.at(-1)?.fetched_at ?? null,
+  };
+  indicatorSource.value = result.data.indicators?.source ?? null;
 }
 
-function selectMain(value: Instrument): void {
-  drawer.target = { code: value.code, name: value.name };
-  instrument.value = value;
-  compareInstruments.value = [];
-  compareBars.value = [];
-  mainBars.value = null;
-  void loadMain();
-}
+const displayBars = computed(() => [...bars.value].reverse().slice(0, 40));
 
-function addCompare(value: Instrument): void {
-  compareCandidate.value = null;
-  if (!instrument.value || value.code === instrument.value.code) return;
-  if (compareInstruments.value.some((item) => item.code === value.code)) return;
-  if (compareInstruments.value.length >= 3) return;
-  compareInstruments.value = [...compareInstruments.value, value];
-  void loadCompare();
-}
+const latest = computed(() => bars.value.at(-1) ?? null);
+const change = computed(() => {
+  if (bars.value.length < 2) return null;
+  const prev = bars.value.at(-2)!.close;
+  return prev > 0 ? latest.value!.close / prev - 1 : null;
+});
 
-function removeCompare(code: string): void {
-  compareInstruments.value = compareInstruments.value.filter((item) => item.code !== code);
-  void loadCompare();
-}
-
-function clearCompare(): void {
-  compareInstruments.value = [];
-  compareBars.value = [];
-}
-
-function setRange(key: RangeKey): void {
-  rangeKey.value = key;
-  mainBars.value = null;
-  compareBars.value = [];
-  void loadMain();
-  if (compareInstruments.value.length) void loadCompare();
-}
-
-function pct(value: number | null): string {
-  if (value === null) return "—";
-  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+function toggleMa(key: string): void {
+  maVisible.value = { ...maVisible.value, [key]: !maVisible.value[key] };
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && drawer.open) closeMarket();
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    emit("close");
+    return;
+  }
+  if (event.key !== "Tab" || !dialogEl.value) return;
+  const focusable = [...dialogEl.value.querySelectorAll<HTMLElement>(
+    'button, [href], input, select, [tabindex]:not([tabindex="-1"])',
+  )].filter(el => !el.matches(":disabled") && el.getClientRects().length);
+  if (focusable.length === 0) return;
+  const first = focusable[0]!;
+  const last = focusable[focusable.length - 1]!;
+  if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  } else if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  }
 }
 
-watch(() => [drawer.open, drawer.seq] as const, () => { void openForTarget(); }, { immediate: true, flush: "post" });
-useUiRefresh("market", async () => { await loadMain(); if (compareInstruments.value.length) await loadCompare(); });
-onMounted(() => { window.addEventListener("keydown", onKeydown); if (drawer.open) void openForTarget(); });
-onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
+async function open(): Promise<void> {
+  previousFocus = document.activeElement as HTMLElement | null;
+  document.body.style.overflow = "hidden";
+  document.addEventListener("keydown", onKeydown, true);
+  await nextTick();
+  closeButton.value?.focus();
+  await load();
+}
+
+function close(): void {
+  document.body.style.overflow = "";
+  document.removeEventListener("keydown", onKeydown, true);
+  previousFocus?.focus?.();
+}
+
+onMounted(() => {
+  // 父组件在打开时才挂载本组件，因此挂载即视为打开。
+  if (props.open) void open();
+});
+
+watch(
+  () => props.open,
+  (value) => {
+    if (value) void open();
+    else close();
+  },
+);
+watch(() => props.target?.code, () => {
+  if (props.open) void load();
+});
+watch(range, () => {
+  tab.value = "chart";
+  if (props.open) void load();
+});
+
+onBeforeUnmount(() => close());
 </script>
 
 <template>
   <Teleport to="body">
-    <Transition name="market-drawer-fade">
-      <div v-if="drawer.open" class="market-drawer-mask" @click.self="closeMarket">
-        <aside class="market-drawer" role="dialog" aria-modal="true" :aria-label="`${title} 行情`">
-          <header class="market-drawer-head">
-            <div class="market-drawer-title">
-              <span class="eyebrow">行情速览</span>
-              <div class="market-drawer-name">{{ title }} <span v-if="subtitle">{{ subtitle }}</span></div>
-            </div>
-            <div class="market-drawer-actions">
-              <a v-if="officialUrl" class="btn compact" :href="officialUrl" target="_blank" rel="noopener noreferrer">同花顺实时 ↗</a>
-              <button class="market-drawer-close" type="button" aria-label="关闭行情抽屉" @click="closeMarket">×</button>
-            </div>
-          </header>
-
-          <div class="market-drawer-body">
-            <div class="drawer-selector-row">
-              <div class="drawer-field">
-                <span class="field-label">主标的</span>
-                <InstrumentPicker :model-value="instrument" placeholder="搜索股票、板块、指数…" @select="selectMain" />
-              </div>
-              <div class="drawer-range" aria-label="行情区间">
-                <button v-for="option in RANGE_OPTIONS" :key="option.key" :class="{ active: rangeKey === option.key }" type="button" @click="setRange(option.key)">{{ option.label }}</button>
-              </div>
-            </div>
-
-            <div v-if="latest" class="drawer-quote-strip">
-              <div class="drawer-quote-main">
-                <span class="drawer-last num">{{ fmtNum(latest.close) }}</span>
-                <span class="drawer-change num" :class="{ up: (periodChange ?? 0) > 0, down: (periodChange ?? 0) < 0 }">{{ pct(periodChange) }}</span>
-              </div>
-              <div class="drawer-quote-meta"><span>区间高 {{ fmtNum(rangeHigh) }}</span><span>区间低 {{ fmtNum(rangeLow) }}</span><span>{{ latest.bar_date }}</span></div>
-              <div class="drawer-quote-badges"><span class="badge" :class="mainBars?.data_source === 'remote_on_demand' ? 'warn' : 'ok'">{{ mainBars?.data_source === "remote_on_demand" ? "临时数据" : "已入库" }}</span><span class="badge">指标 {{ mainBars?.indicators.status ?? "—" }}</span></div>
-            </div>
-
-            <StateBlock :loading="resolving || loading" loading-text="正在读取行情；未缓存标的会临时请求第三方…" :error="error" :empty="!resolving && !loading && (mainBars?.bars.length ?? 0) === 0" empty-text="先选择一个标的，或换一个区间" :skeleton-rows="7" @retry="loadMain">
-              <KlineChart :bars="bars" :height="360" :title="title" :ma-visible="maVisible" :macd-visible="macdVisible" />
-              <div class="drawer-toolbar">
-                <div class="drawer-toolbar-group">
-                  <span class="field-label">均线</span>
-                  <label v-for="definition in [{ key: 'ma5', label: 'MA5' }, { key: 'ma10', label: 'MA10' }, { key: 'ma20', label: 'MA20' }, { key: 'ma60', label: 'MA60' }] as const" :key="definition.key" class="drawer-toggle"><input v-model="maVisible[definition.key]" type="checkbox" />{{ definition.label }}</label>
-                </div>
-                <div class="drawer-toolbar-group">
-                  <label class="drawer-toggle"><input v-model="macdVisible" type="checkbox" /> MACD</label>
-                  <span class="muted">{{ mainBars?.bars.length ?? 0 }} 根日线</span>
-                </div>
-              </div>
-            </StateBlock>
-
-            <section class="drawer-compare">
-              <div class="drawer-section-head">
-                <div><span class="eyebrow">叠加对比</span><p>默认只看单标的；需要时叠加板块或指数，归一化到同一区间。</p></div>
-              </div>
-              <div class="drawer-compare-controls">
-                <InstrumentPicker v-model="compareCandidate" placeholder="叠加上证指数、板块或个股…" @select="addCompare" />
-                <div v-if="compareInstruments.length" class="drawer-compare-chips">
-                  <button v-for="item in compareInstruments" :key="item.code" class="drawer-chip" type="button" @click="removeCompare(item.code)">{{ item.name }} <span class="num">{{ item.code }}</span><span aria-hidden="true">×</span></button>
-                  <button class="drawer-chip clear" type="button" @click="clearCompare">取消叠加</button>
-                </div>
-              </div>
-              <StateBlock :loading="compareLoading" :error="compareError" :empty="compareBars.length <= 1" empty-text="叠加一个板块或指数后显示对比曲线" :skeleton-rows="4" @retry="loadCompare">
-                <DailyComparisonChart :data="compareBars" :height="210" />
-              </StateBlock>
-            </section>
+    <div class="drawer-backdrop" @click.self="emit('close')">
+      <div
+        ref="dialogEl"
+        class="drawer"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`${target?.name ?? ''} 行情`"
+      >
+        <header class="drawer-head">
+          <div class="drawer-title">
+            <h2>{{ target?.name }}</h2>
+            <code class="chip">{{ target?.code }}</code>
+            <span v-if="latest" class="pill ok">最新 {{ latest.date }}</span>
+            <span v-if="adjustment" class="pill">复权 {{ ADJUST_LABEL[adjustment] ?? adjustment }}</span>
           </div>
-        </aside>
+          <div class="drawer-actions">
+            <RouterLink v-if="isFutures" class="btn ghost" data-testid="drawer-open-futures"
+                        :to="{ path: '/futures', query: { code: target?.code ?? '' } }" @click="emit('close')">
+              在期货页打开 →
+            </RouterLink>
+            <button ref="closeButton" class="btn ghost drawer-close" aria-label="关闭行情" @click="emit('close')">
+              关闭
+            </button>
+          </div>
+        </header>
+
+        <div v-if="latest" class="drawer-quote">
+          <span class="quote-price">{{ price(latest.close) }}</span>
+          <span class="quote-change" :class="{down:change !== null && change < 0,up:change !== null && change > 0}">
+            {{ change === null ? "缺前收" : `${change > 0 ? "+" : ""}${(change * 100).toFixed(2)}%` }}
+          </span>
+          <span class="quote-ohlc">开 {{ price(latest.open) }} · 高 {{ price(latest.high) }} · 低 {{ price(latest.low) }}</span>
+          <span class="quote-meta">
+            {{ meta.channel || "来源未知" }} · {{ adjustment ? (ADJUST_LABEL[adjustment] ?? adjustment) : (isFutures ? "原始价" : "价基未知") }}
+            <template v-if="meta.fetched_at"> · 抓取 {{ beijingTime(meta.fetched_at) }}</template>
+            <template v-if="isFutures"> · 报价单位 {{ futuresQuoteUnit }}</template>
+          </span>
+        </div>
+
+        <div class="drawer-toolbar">
+          <div class="segmented" role="group" aria-label="区间">
+            <button
+              v-for="item in RANGES"
+              :key="item.key"
+              class="seg"
+              :class="{ active: range === item.key }"
+              :aria-pressed="range === item.key"
+              @click="range = item.key"
+            >{{ item.label }}</button>
+          </div>
+          <div v-if="!isFutures" class="ma-toggles" role="group" aria-label="均线">
+            <button
+              v-for="def in [{ k: 'ma5', l: 'MA5' }, { k: 'ma10', l: 'MA10' }, { k: 'ma20', l: 'MA20' }, { k: 'ma60', l: 'MA60' }]"
+              :key="def.k"
+              class="chip-toggle"
+              :class="{ active: maVisible[def.k] }"
+              :aria-pressed="maVisible[def.k]"
+              @click="toggleMa(def.k)"
+            >{{ def.l }}</button>
+          </div>
+          <button
+            v-if="macdAvailable"
+            class="chip-toggle"
+            :class="{ active: showMacd }"
+            :aria-pressed="showMacd"
+            @click="showMacd = !showMacd"
+          >MACD</button>
+          <div class="tabs-inline" role="tablist" aria-label="视图">
+            <button class="seg" :class="{ active: tab === 'chart' }" role="tab" :aria-selected="tab === 'chart'" @click="tab = 'chart'">图表</button>
+            <button class="seg" :class="{ active: tab === 'table' }" role="tab" :aria-selected="tab === 'table'" @click="tab = 'table'">明细</button>
+          </div>
+        </div>
+
+        <div class="drawer-body">
+          <div v-if="loading" class="empty-box">正在读取库内行情…</div>
+          <div v-else-if="error" class="empty-box">
+            {{ error }}
+            <button class="btn ghost" style="margin-left: 8px" @click="load">重新读取</button>
+          </div>
+          <div v-else-if="bars.length === 0" class="empty-box">
+            该区间没有本地已存日线；本弹窗只读已入库数据，不触发外部采集。
+          </div>
+          <template v-else>
+            <div v-show="tab === 'chart'">
+              <MarketChart
+                :bars="bars"
+                :ma-visible="maVisible"
+                :show-macd="macdAvailable && showMacd"
+                :price-unit="futuresPriceUnit"
+                :volume-unit="volumeUnit"
+                :height="420"
+              />
+              <p class="chart-note">
+                <template v-if="isFutures">
+                  期货日线 {{ bars.length }} 条；结算与持仓见「明细」（与图同一区间）。本地不提供期货均线与 MACD，缺失不补算。
+                </template>
+                <template v-else>
+                  {{ bars.length }} 个交易日；均线{{ maAvailable ? (indicatorSource === "indicator_v2" ? "来自本地已存指标" : "取自行情表旧字段") : "本地无记录" }}，
+                  MACD{{ macdAvailable ? "来自本地已存指标" : indicatorSource === "legacy_ma" ? "当前服务端未加载指标表（需重启服务）" : "本地无记录，未补算" }}。
+                </template>
+              </p>
+            </div>
+
+            <div v-show="tab === 'table'" class="drawer-table">
+              <table class="table">
+                <thead>
+                  <tr v-if="!isFutures"><th>日期</th><th>开盘</th><th>最高</th><th>最低</th><th>收盘</th><th>成交额</th></tr>
+                  <tr v-else><th>日期</th><th>开盘</th><th>最高</th><th>最低</th><th>收盘</th><th>结算</th><th>持仓量</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-if="!isFutures" v-for="bar in displayBars" :key="bar.date">
+                    <td>{{ bar.date }}</td>
+                    <td>{{ price(bar.open) }}</td>
+                    <td>{{ price(bar.high) }}</td>
+                    <td>{{ price(bar.low) }}</td>
+                    <td>{{ price(bar.close) }}</td>
+                    <td>{{ yi(turnoverByDate.get(bar.date) ?? null) }}</td>
+                  </tr>
+                  <tr v-else v-for="bar in displayBars" :key="bar.date">
+                    <td>{{ bar.date }}</td>
+                    <td>{{ price(bar.open) }}</td>
+                    <td>{{ price(bar.high) }}</td>
+                    <td>{{ price(bar.low) }}</td>
+                    <td>{{ price(bar.close) }}</td>
+                    <td>
+                      {{ futuresByDate.get(bar.date)?.settlement ?? "—" }}
+                    </td>
+                    <td>
+                      {{ num(futuresByDate.get(bar.date)?.open_interest ?? null) }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <p v-if="isFutures && futuresDetail?.mapping.length" class="chart-note">
+                {{ futuresDetail.contract?.contract_kind === 'listed' ? '引用这份合约的连续合约' : '主力映射' }}
+                {{ futuresDetail.mapping[0]?.underlying_code }}
+                <template v-if="futuresDetail.contract?.contract_kind !== 'listed'">：{{ futuresDetail.mapping[0]?.roll_reason }}</template>
+                <template v-else>（记录日 {{ futuresDetail.mapping[0]?.trade_date }}）</template>
+              </p>
+              <p class="chart-note">
+                最近 {{ displayBars.length }} 条；数据来自本地已存行情，抓取时点见行情页。
+              </p>
+            </div>
+          </template>
+        </div>
       </div>
-    </Transition>
+    </div>
   </Teleport>
 </template>
 
 <style scoped>
-.market-drawer-mask { position:fixed; inset:0; z-index:1200; display:flex; align-items:center; justify-content:center; padding:4vh 4vw; background:color-mix(in srgb, var(--ink) 30%, transparent); backdrop-filter:blur(4px); }
-.market-drawer { width:70vw; height:80vh; max-height:920px; min-height:520px; display:flex; flex-direction:column; overflow:hidden; background:var(--paper); border:1px solid var(--line); border-radius:16px; box-shadow:0 24px 80px rgba(61,54,46,.24); padding:0; }
-.market-drawer-head { flex:none; position:relative; z-index:2; display:flex; align-items:flex-start; justify-content:space-between; gap:14px; padding:18px 22px 14px; background:color-mix(in srgb, var(--paper) 94%, transparent); border-bottom:1px solid var(--line); }
-.market-drawer-title { min-width:0; }
-.eyebrow { display:block; color:var(--ink-faint); font-size:10px; letter-spacing:.16em; text-transform:uppercase; }
-.market-drawer-name { margin-top:5px; font-size:22px; line-height:1.2; font-weight:650; letter-spacing:-.02em; }
-.market-drawer-name span { margin-left:8px; color:var(--ink-faint); font-size:12px; font-weight:400; letter-spacing:0; }
-.market-drawer-actions { display:flex; align-items:center; gap:8px; }
-.market-drawer-close { width:32px; height:32px; border:1px solid var(--line); border-radius:50%; background:var(--card); color:var(--ink-soft); font-size:20px; line-height:1; cursor:pointer; }
-.market-drawer-close:hover { border-color:var(--accent); color:var(--accent-ink); }
-.market-drawer-body { flex:1; min-height:0; overflow-y:auto; padding:16px 22px 28px; display:grid; gap:12px; align-content:start; }
-.drawer-selector-row { display:flex; align-items:flex-end; gap:16px; flex-wrap:wrap; }
-.drawer-field { flex:1 1 320px; display:grid; gap:5px; min-width:0; }
-.drawer-range { display:flex; gap:2px; padding:3px; border:1px solid var(--line); border-radius:9px; background:var(--paper-deep); }
-.drawer-range button { border:0; border-radius:6px; background:transparent; color:var(--ink-soft); padding:5px 11px; font:inherit; font-size:12px; cursor:pointer; }
-.drawer-range button.active { background:var(--card); color:var(--accent-ink); box-shadow:var(--shadow-soft); font-weight:600; }
-.drawer-quote-strip { display:flex; align-items:center; gap:18px; flex-wrap:wrap; padding:2px 0; }
-.drawer-quote-main { display:flex; align-items:baseline; gap:10px; }
-.drawer-last { font-size:26px; font-weight:650; letter-spacing:-.04em; }
-.drawer-change { font-size:13px; }
-.drawer-quote-meta, .drawer-quote-badges { display:flex; gap:12px; color:var(--ink-faint); font-size:11px; flex-wrap:wrap; }
-.drawer-toolbar { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-top:8px; }
-.drawer-toolbar-group { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-.drawer-toggle { display:inline-flex; align-items:center; gap:5px; color:var(--ink-soft); font-size:12px; }
-.drawer-compare { border-top:1px solid var(--line); padding-top:14px; display:grid; gap:10px; }
-.drawer-section-head { display:flex; justify-content:space-between; gap:12px; }
-.drawer-section-head p { margin:4px 0 0; color:var(--ink-faint); font-size:12px; }
-.drawer-compare-controls { display:flex; align-items:flex-start; gap:10px; flex-wrap:wrap; }
-.drawer-compare-controls > :first-child { flex:1 1 300px; }
-.drawer-compare-chips { display:flex; gap:6px; flex-wrap:wrap; }
-.drawer-chip { display:inline-flex; align-items:center; gap:5px; padding:5px 8px; border:1px solid var(--line); border-radius:7px; background:var(--card); color:var(--ink-soft); font:inherit; font-size:11px; cursor:pointer; }
-.drawer-chip:hover { border-color:var(--accent); color:var(--accent-ink); }
-.drawer-chip.clear { color:var(--ink-faint); }
-.market-drawer-fade-enter-active, .market-drawer-fade-leave-active { transition:opacity .18s var(--ease); }
-.market-drawer-fade-enter-active .market-drawer, .market-drawer-fade-leave-active .market-drawer { transition:transform .22s var(--ease); }
-.market-drawer-fade-enter-from, .market-drawer-fade-leave-to { opacity:0; }
-.market-drawer-fade-enter-from .market-drawer, .market-drawer-fade-leave-to .market-drawer { transform:translateY(14px) scale(.985); }
-@media (max-width:900px) { .market-drawer { width:86vw; } }
-@media (max-width:640px) { .market-drawer-mask { padding:2vh 3vw; } .market-drawer { width:94vw; height:92vh; min-height:0; border-radius:12px; } .market-drawer-head, .market-drawer-body { padding-inline:16px; } .drawer-range { width:100%; } }
+@media(max-width:560px) {
+  .drawer-backdrop { padding:0 }
+  .drawer { width:100vw;max-height:100vh;height:100vh;border-radius:0 }
+  .drawer-quote { display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;padding:10px 18px 0 }
+  .quote-price { font-size:22px;font-weight:600 }
+  .quote-change.up { color:var(--hs-status-danger) }
+  .quote-change.down { color:var(--hs-status-ok) }
+  .quote-ohlc,.quote-meta { font-size:12px;color:var(--hs-text-muted) }
+  .quote-ohlc,.quote-meta { font-size:12px;color:var(--hs-text-muted) }
+  .drawer-toolbar { overflow-x:auto }
+}
+.drawer-table :is(td,th):not(:first-child) { text-align:right;font-variant-numeric:tabular-nums }
+.drawer-backdrop { position:fixed;inset:0;background:#2821186b;display:flex;align-items:center;justify-content:center;padding:24px;z-index:60 }
+.drawer { width:min(1120px,92vw);max-height:88vh;background:var(--hs-bg-surface);border:1px solid var(--hs-border-subtle);border-radius:14px;box-shadow:0 18px 50px #3c302038;display:flex;flex-direction:column;overflow:hidden }
+.drawer-head { display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--hs-bg-inset) }
+.drawer-title { display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0 }
+.drawer-title h2 { margin:0;font-size:17px }
+.drawer-actions { display:flex; align-items:center; gap:8px; flex-shrink:0 }
+.drawer-quote { display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;padding:10px 18px 0 }
+.quote-price { font-size:22px;font-weight:600 }
+.quote-change.up { color:var(--hs-status-danger) }
+.quote-change.down { color:var(--hs-status-ok) }
+.quote-ohlc,.quote-meta { font-size:12px;color:var(--hs-text-muted) }
+.quote-ohlc,.quote-meta { font-size:12px;color:var(--hs-text-muted) }
+.drawer-toolbar { display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--hs-bg-inset) }
+.segmented,.tabs-inline,.ma-toggles { display:inline-flex;gap:4px;background:var(--hs-bg-surface-hover);padding:3px;border-radius:10px }
+.segmented,.tabs-inline,.ma-toggles { display:inline-flex;gap:4px;background:var(--hs-bg-surface-hover);padding:3px;border-radius:10px }
+.segmented,.tabs-inline,.ma-toggles { display:inline-flex;gap:4px;background:var(--hs-bg-surface-hover);padding:3px;border-radius:10px }
+.seg,.chip-toggle { border:none;background:transparent;padding:5px 12px;border-radius:8px;font-size:13px;color:var(--hs-text-secondary);cursor:pointer }
+.seg,.chip-toggle { border:none;background:transparent;padding:5px 12px;border-radius:8px;font-size:13px;color:var(--hs-text-secondary);cursor:pointer }
+.seg.active,.chip-toggle.active { background:var(--hs-bg-surface);color:var(--hs-text-primary);box-shadow:0 1px 3px #604e3729 }
+.seg.active,.chip-toggle.active { background:var(--hs-bg-surface);color:var(--hs-text-primary);box-shadow:0 1px 3px #604e3729 }
+.drawer-body { padding:12px 18px 18px;overflow:auto }
+.chart-note { margin:8px 0 0;font-size:12px;color:var(--hs-text-muted) }
+.drawer-table .table { margin-top:4px }
 </style>

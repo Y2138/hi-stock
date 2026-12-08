@@ -152,6 +152,14 @@ async function upsertBoardCatalog(
   );
 }
 
+export interface CatalogStageTiming {
+  /** 阶段耗时（毫秒，单调递增的墙钟差）。 */
+  ms: number;
+  /** 该阶段内实际发出的扶摇请求数（交易所日历为其它供应商，不计入）。 */
+  hithinkCalls: number;
+  /** 该阶段内触发的退避重试次数。 */
+  backoffs: number;
+}
 export interface CatalogSyncSummary {
   tickerCount: number;
   boardCount: number;
@@ -161,6 +169,17 @@ export interface CatalogSyncSummary {
   /** 交易所日历缺数（当年/已过月份未取到）；次年未发布不算缺口。 */
   calendarGaps: Array<{ code: string; reason: string }>;
   fetchRunIds: string[];
+  /** 按阶段的可核耗时与调用计数：供应商请求与数据库事务分开记。 */
+  timing: {
+    boards: CatalogStageTiming;
+    tickers: CatalogStageTiming;
+    tradingDays: CatalogStageTiming;
+    calendar: CatalogStageTiming;
+    write: CatalogStageTiming;
+  };
+  /** 整个目录同步的扶摇调用与退避总数（= 各阶段之和，便于对账）。 */
+  hithinkCalls: number;
+  backoffs: number;
 }
 
 /** 同步窗口：上月至下季（共 5 个月），保证当天与近期节假日在调度门禁可见。 */
@@ -198,14 +217,35 @@ export async function syncMarketCatalog(
   db: TransactionDb,
   deps: HithinkDeps & { jobRunId?: string; exchangeCalendar?: (month: string) => Promise<ExchangeCalendarDay[] | null>; now?: () => Date } = {},
 ): Promise<CatalogSyncSummary> {
-  deps = { ...deps, db: deps.db ?? db };
+  // 阶段耗时与调用计数只用于本运行的审计：不记录请求正文、凭据或响应内容。
+  const metrics = { calls: 0, backoffs: 0 };
+  deps = { ...deps, db: deps.db ?? db, metrics };
+  const stages = {} as CatalogSyncSummary["timing"];
+  const stage = async <T>(name: keyof CatalogSyncSummary["timing"], run: () => Promise<T>): Promise<T> => {
+    const startedAt = Date.now();
+    const callBase = metrics.calls;
+    const backoffBase = metrics.backoffs;
+    try {
+      return await run();
+    } finally {
+      stages[name] = {
+        ms: Date.now() - startedAt,
+        hithinkCalls: metrics.calls - callBase,
+        backoffs: metrics.backoffs - backoffBase,
+      };
+    }
+  };
   const boards = [] as Awaited<ReturnType<typeof fetchBoardCatalog>>;
-  for (const boardType of BOARD_TYPES) boards.push(...await fetchBoardCatalog(boardType, deps));
+  await stage("boards", async () => {
+    for (const boardType of BOARD_TYPES) boards.push(...await fetchBoardCatalog(boardType, deps));
+    return boards;
+  });
   const boardCodes = new Set(boards.map((board) => board.code));
-  const tickers = await fetchAllTickers({ assetTypes: [...TICKER_ASSET_TYPES] }, deps);
-  const tradingDays = await fetchTradingDays(deps);
-  const calendar = await fetchExchangeCalendar(calendarMonthWindow(deps.now?.() ?? new Date()), deps);
+  const tickers = await stage("tickers", () => fetchAllTickers({ assetTypes: [...TICKER_ASSET_TYPES] }, deps));
+  const tradingDays = await stage("tradingDays", () => fetchTradingDays(deps));
+  const calendar = await stage("calendar", () => fetchExchangeCalendar(calendarMonthWindow(deps.now?.() ?? new Date()), deps));
   return inServiceTransaction(db, async (client) => {
+    const writeStartedAt = Date.now();
     await upsertBoardCatalog(client, boards);
     await upsertTickerIdentities(client, tickers, boardCodes);
     const activeCodes = [...new Set([...tickers.map((ticker) => ticker.code), ...boardCodes])];
@@ -254,13 +294,21 @@ export async function syncMarketCatalog(
         gaps: calendar.gaps,
       });
     }
-    return {
+    const committed = {
       tickerCount: tickers.length,
       boardCount: boards.length,
       tradingDayCount: tradingDays.length,
       calendarMonthCount: calendar.fetched.length,
       calendarGaps: calendar.gaps,
       fetchRunIds: calendarFetchRunId ? [fetchRunId, calendarFetchRunId] : [fetchRunId],
+    };
+    // 写事务耗时在事务体内先记下，提交后随返回值一起出去（提交/回滚本身不计入请求耗时）。
+    stages.write = { ms: Date.now() - writeStartedAt, hithinkCalls: 0, backoffs: 0 };
+    return {
+      ...committed,
+      timing: stages,
+      hithinkCalls: metrics.calls,
+      backoffs: metrics.backoffs,
     };
   });
 }

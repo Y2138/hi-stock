@@ -1,18 +1,8 @@
 import crypto from "node:crypto";
 import type pg from "pg";
 import { apiErrors } from "../../http/router.js";
-import { ACTION_LABELS as INTRADAY_ACTION_LABELS, EMOTION_LABELS, tradePlanLabel, type IntradaySignal } from "../intraday-risk/signals.js";
 
 type Db = Pick<pg.Pool | pg.PoolClient, "query">;
-const SAFE_SETTINGS = `enabled, job_codes,
-  CASE WHEN personal_webhook IS NULL AND personal_sign_secret IS NULL THEN enabled ELSE personal_enabled END AS personal_enabled,
-  COALESCE(personal_webhook, webhook) IS NOT NULL AS personal_webhook_configured,
-  COALESCE(personal_sign_secret, sign_secret) IS NOT NULL AS personal_sign_secret_configured,
-  CASE WHEN strategy_webhook IS NULL AND strategy_sign_secret IS NULL THEN enabled ELSE strategy_enabled END AS strategy_enabled,
-  COALESCE(strategy_webhook, webhook) IS NOT NULL AS strategy_webhook_configured,
-  COALESCE(strategy_sign_secret, sign_secret) IS NOT NULL AS strategy_sign_secret_configured,
-  webhook IS NOT NULL AS webhook_configured, sign_secret IS NOT NULL AS sign_secret_configured,
-  revision, personal_revision, strategy_revision, updated_at`;
 const SAFE_DELIVERY = `id::text, output_id::text, kind, channel, content, status, attempts, error, created_at, sent_at, next_attempt_at`;
 export const TEST_MESSAGE =
   "Stock 飞书推送测试\n连接验证消息，不包含持仓或计划内容。\n收到此消息表示当前群机器人配置可用。";
@@ -34,113 +24,6 @@ export function validateWebhook(value: string): string {
   return value;
 }
 
-export async function getNotificationSettings(db: Db) {
-  const settings = (
-    await db.query(
-      `SELECT ${SAFE_SETTINGS} FROM notification_setting WHERE singleton`,
-    )
-  ).rows[0]!;
-  const jobs = (
-    await db.query(
-      "SELECT code, name, enabled FROM job_definition WHERE job_type='agent_flow' ORDER BY id",
-    )
-  ).rows;
-  return { ...settings, jobs, strategy_jobs: jobs.filter((job) => job.code !== "daily_plan_flow"), strategy_job_codes: settings.job_codes };
-}
-
-export async function updateNotificationSettings(
-  pool: pg.Pool,
-  input: Record<string, unknown>,
-) {
-  const allowed = new Set([
-    "personal_enabled", "personal_webhook", "personal_sign_secret",
-    "strategy_enabled", "strategy_webhook", "strategy_sign_secret",
-    "strategy_job_codes", "enabled", "webhook", "sign_secret", "job_codes",
-  ]);
-  if (Object.keys(input).some((key) => !allowed.has(key)))
-    throw apiErrors.badRequest("推送设置包含未知字段");
-
-  const booleans = ["personal_enabled", "strategy_enabled", "enabled"];
-  for (const key of booleans) {
-    if (input[key] !== undefined && typeof input[key] !== "boolean")
-      throw apiErrors.badRequest(`${key} 必须为布尔值`);
-  }
-  const credentialFields = [
-    "personal_webhook", "personal_sign_secret", "strategy_webhook", "strategy_sign_secret",
-    "webhook", "sign_secret",
-  ];
-  for (const field of credentialFields) {
-    if (
-      input[field] !== undefined &&
-      (typeof input[field] !== "string" || (input[field] as string).length > 1024)
-    ) throw apiErrors.badRequest("推送凭据必须为不超过 1024 字符的字符串");
-  }
-  const rawJobCodes = input.strategy_job_codes ?? input.job_codes;
-  if (
-    rawJobCodes !== undefined && rawJobCodes !== null &&
-    (!Array.isArray(rawJobCodes) || rawJobCodes.length > 100 ||
-      rawJobCodes.some((code) => typeof code !== "string" || !/^[a-z][a-z0-9_]{0,99}$/.test(code)))
-  ) throw apiErrors.badRequest("策略任务必须为任务编码数组或空值（全部任务）");
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const old = (
-      await client.query("SELECT * FROM notification_setting WHERE singleton FOR UPDATE")
-    ).rows[0]!;
-    const legacy = input.webhook !== undefined || input.sign_secret !== undefined || input.enabled !== undefined;
-    const value = (key: string, fallback: unknown): string | null => {
-      if (input[key] === undefined) return typeof fallback === "string" ? fallback : null;
-      return (input[key] as string).trim() || null;
-    };
-    const personalWebhook = value("personal_webhook", legacy ? (input.webhook === undefined ? old.personal_webhook ?? old.webhook : input.webhook) : old.personal_webhook ?? old.webhook);
-    const personalSecret = value("personal_sign_secret", legacy ? (input.sign_secret === undefined ? old.personal_sign_secret ?? old.sign_secret : input.sign_secret) : old.personal_sign_secret ?? old.sign_secret);
-    const strategyWebhook = value("strategy_webhook", legacy ? (input.webhook === undefined ? old.strategy_webhook ?? old.webhook : input.webhook) : old.strategy_webhook ?? old.webhook);
-    const strategySecret = value("strategy_sign_secret", legacy ? (input.sign_secret === undefined ? old.strategy_sign_secret ?? old.sign_secret : input.sign_secret) : old.strategy_sign_secret ?? old.sign_secret);
-    if (personalWebhook) validateWebhook(personalWebhook);
-    if (strategyWebhook) validateWebhook(strategyWebhook);
-    const personalEnabled = input.personal_enabled ?? (legacy ? input.enabled ?? old.personal_enabled ?? old.enabled : old.personal_enabled ?? old.enabled);
-    const strategyEnabled = input.strategy_enabled ?? (legacy ? input.enabled ?? old.strategy_enabled ?? old.enabled : old.strategy_enabled ?? old.enabled);
-    const jobCodes = rawJobCodes === undefined
-      ? old.job_codes
-      : rawJobCodes === null ? null : [...new Set(rawJobCodes as string[])];
-    if (jobCodes?.length) {
-      const valid = await client.query(
-        "SELECT code FROM job_definition WHERE job_type='agent_flow' AND code <> 'daily_plan_flow' AND code=ANY($1::text[])",
-        [jobCodes],
-      );
-      if (valid.rows.length !== jobCodes.length) throw apiErrors.badRequest("只能订阅现有策略任务");
-    }
-    if (personalEnabled && (!personalWebhook || !personalSecret))
-      throw apiErrors.badRequest("启用个人消息前请填写个人 Webhook 和签名密钥");
-    if (strategyEnabled && (!strategyWebhook || !strategySecret))
-      throw apiErrors.badRequest("启用策略任务消息前请填写策略 Webhook 和签名密钥");
-    const changedPersonal = personalWebhook !== (old.personal_webhook ?? old.webhook) || personalSecret !== (old.personal_sign_secret ?? old.sign_secret);
-    const changedStrategy = strategyWebhook !== (old.strategy_webhook ?? old.webhook) || strategySecret !== (old.strategy_sign_secret ?? old.sign_secret);
-    const changed = changedPersonal || changedStrategy;
-    await client.query(
-      `UPDATE notification_setting SET
-        enabled=$1, webhook=$2, sign_secret=$3,
-        personal_enabled=$4, personal_webhook=$5, personal_sign_secret=$6,
-        strategy_enabled=$7, strategy_webhook=$8, strategy_sign_secret=$9,
-        revision=revision+$10, personal_revision=personal_revision+$11,
-        strategy_revision=strategy_revision+$12, job_codes=$13, updated_at=now() WHERE singleton`,
-      [personalEnabled, personalWebhook, personalSecret,
-        personalEnabled, personalWebhook, personalSecret, strategyEnabled, strategyWebhook, strategySecret,
-        changed ? 1 : 0, changedPersonal ? 1 : 0, changedStrategy ? 1 : 0, jobCodes],
-    );
-    if (changedPersonal) await client.query(`UPDATE notification_delivery SET status='cancelled', error='个人消息凭据已变更，请等待新的每日计划', lease_until=NULL WHERE channel='personal' AND status IN ('pending','failed')`);
-    if (changedStrategy) await client.query(`UPDATE notification_delivery SET status='cancelled', error='策略任务凭据已变更，请等待新的策略任务结果', lease_until=NULL WHERE channel='strategy' AND status IN ('pending','failed')`);
-    const settings = await getNotificationSettings(client);
-    await client.query("COMMIT");
-    return settings;
-  } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw error;
-  } finally {
-    client.release();
-  }
-}
 // 保留完整短字段；过长条件不截成可能改变含义的半句。
 function field(value: unknown, max: number): string {
   const plain = String(value ?? "")
@@ -151,7 +34,6 @@ function field(value: unknown, max: number): string {
   return [...plain].length > max ? "内容较长，请在系统查看完整原文" : plain;
 }
 
-/** 只提取明确的结论段；跳过代码块，不把中间进度或任意长报告头部当结论。 */
 export function extractConclusion(markdown: string, maxChars = AGENT_NOTIFICATION_SUMMARY_MAX_CHARS): string | null {
   const headings = ["结论摘要", "推送摘要", "核心结论", "结论", "总结"];
   const sections: Array<{ name: string; level: number; lines: string[] }> = [];
@@ -574,97 +456,13 @@ export async function enqueueJobConclusion(
 }
 
 /** 盘中风险只走个人通道，不关联 Agent 任务结果。 */
-export async function enqueueIntradayRiskAlert(
-  db: Db,
-  riskId: string,
-): Promise<boolean> {
-  const settings = (await db.query<{
-    enabled: boolean;
-    personal_enabled: boolean;
-    personal_webhook: string | null;
-    personal_sign_secret: string | null;
-    webhook: string | null;
-    sign_secret: string | null;
-    personal_revision: number;
-  }>(
-    `SELECT enabled, personal_enabled, personal_webhook, personal_sign_secret,
-            webhook, sign_secret, personal_revision
-       FROM notification_setting WHERE singleton FOR SHARE`,
-  )).rows[0];
-  if (!settings) return false;
-  const webhook = settings.personal_webhook ?? settings.webhook;
-  const secret = settings.personal_sign_secret ?? settings.sign_secret;
-  const enabled = settings.personal_webhook == null && settings.personal_sign_secret == null
-    ? settings.enabled
-    : settings.personal_enabled;
-  if (!enabled || !webhook || !secret) return false;
-  const risk = (await db.query<IntradaySignal & { name: string; trade_date: string; account_name: string; data_time: string | null }>(
-    `SELECT r.code,r.name,r.action,r.add_plan,r.reduce_plan,r.emotion,r.reason,r.trade_date::text,r.data_time::text,a.name AS account_name
-     FROM intraday_position_risk r JOIN portfolio_account a ON a.id=r.account_id WHERE r.id=$1`, [riskId],
-  )).rows[0];
-  if (!risk || !["add", "reduce"].includes(risk.action)) return false;
-  const plan = risk.action === "add" ? risk.add_plan : risk.reduce_plan;
-  if (!plan || plan.status !== "triggered") return false;
-  const target = (await withTargetBoards(db, [{ code: risk.code, name: risk.name }], risk.trade_date))[0]!;
-  const time = risk.data_time ? ` ${new Date(risk.data_time).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}` : "";
-  const content = [
-    `Stock｜盘中加减仓提醒｜${risk.trade_date}${time}｜${field(risk.account_name,40)}`, "",
-    `${field(target.name,30)}（${target.code}）${target.boards?.length ? `｜${field(target.boards[0],30)}` : ""}`,
-    `${INTRADAY_ACTION_LABELS[risk.action]}：${tradePlanLabel(plan)}`, `情绪：${EMOTION_LABELS[risk.emotion]}`,
-    `依据：${field(briefReason(risk.reason),100)}`, `确认：${field(plan.condition,100)}`, `取消：${field(plan.invalidation,100)}`,
-    "", "详情见 Stock 工作台持仓页",
-  ].join("\n");
-  const queued = await db.query(
-    `INSERT INTO notification_delivery
-      (intraday_risk_id, kind, channel, channel_revision, content,account_id)
-     VALUES ($1, 'intraday_risk', 'personal', $2, $3,(SELECT account_id FROM intraday_position_risk WHERE id=$1))
-     ON CONFLICT DO NOTHING`,
-    [riskId, settings.personal_revision, content],
-  );
-  return (queued.rowCount ?? 0) > 0;
-}
-
-/**
- * 超短提醒统一走个人通道，不关联任务结果；event_key 保证同一事件只入队一次。
- * 返回是否实际入队，发送失败由现有通知工作器重试。
- */
-export async function enqueueUltraShortAlert(
-  db: Db,
-  input: { event_key: string; content: string },
-): Promise<boolean> {
-  const settings = (await db.query<{
-    enabled: boolean;
-    personal_enabled: boolean;
-    personal_webhook: string | null;
-    personal_sign_secret: string | null;
-    webhook: string | null;
-    sign_secret: string | null;
-    personal_revision: number;
-  }>(
-    `SELECT enabled, personal_enabled, personal_webhook, personal_sign_secret,
-            webhook, sign_secret, personal_revision
-       FROM notification_setting WHERE singleton FOR SHARE`,
-  )).rows[0];
-  if (!settings) return false;
-  const webhook = settings.personal_webhook ?? settings.webhook;
-  const secret = settings.personal_sign_secret ?? settings.sign_secret;
-  const enabled = settings.personal_webhook == null && settings.personal_sign_secret == null
-    ? settings.enabled
-    : settings.personal_enabled;
-  if (!enabled || !webhook || !secret) return false;
-  const queued = await db.query(
-    `INSERT INTO notification_delivery (kind, channel, channel_revision, content, event_key)
-     VALUES ('ultra_short', 'personal', $1, $2, $3)
-     ON CONFLICT (event_key) WHERE event_key IS NOT NULL DO NOTHING`,
-    [settings.personal_revision, input.content, input.event_key],
-  );
-  return (queued.rowCount ?? 0) > 0;
-}
-
-/** 盘中任务汇总提醒：每个任务每轮最多一条，event_key 用内容哈希去重。 */
 export async function enqueueBatchAlert(
   db: Db,
-  input: { kind: "intraday_digest" | "ultra_short"; event_key: string; content: string; account_id?: string | null },
+  input: {
+    /** 事件种类：盘中提醒，或大盘盘后正式版这类"结论已发布"事件。 */
+    kind: "intraday_digest" | "ultra_short" | "market_formal";
+    event_key: string; content: string; account_id?: string | null;
+  },
 ): Promise<boolean> {
   const settings = (await db.query<{
     enabled: boolean; personal_enabled: boolean; personal_webhook: string | null;
@@ -739,10 +537,13 @@ export async function getNotification(db: Db, id: string) {
 }
 
 // 订阅暂停只影响尚未领取的任务结果；连接测试不受总开关或任务选择影响。
+// 订阅匹配分两类：
+//  - 旧产物通知（有 output_id）：按 job_run_output 关联的任务码判订阅；
+//  - 新工作台事件（output_id 为空）：投递行的 kind 就是任务码，直接按 job_codes 判订阅。
 const SUBSCRIBED = `(d.kind='test' OR (CASE WHEN d.channel='personal' THEN CASE WHEN s.personal_webhook IS NULL AND s.personal_sign_secret IS NULL THEN s.enabled ELSE s.personal_enabled END
-  ELSE CASE WHEN s.strategy_webhook IS NULL AND s.strategy_sign_secret IS NULL THEN s.enabled ELSE s.strategy_enabled END END AND (d.channel='personal' OR s.job_codes IS NULL OR EXISTS (
+  ELSE CASE WHEN s.strategy_webhook IS NULL AND s.strategy_sign_secret IS NULL THEN s.enabled ELSE s.strategy_enabled END END AND (d.channel='personal' OR s.job_codes IS NULL OR CASE WHEN d.output_id IS NULL THEN (CASE WHEN d.kind LIKE 'alert:%' THEN substring(d.kind from 7) = ANY(s.alert_codes) ELSE d.kind = ANY(s.job_codes) END) ELSE EXISTS (
   SELECT 1 FROM job_run_output source JOIN job_definition job ON job.id=source.job_id
-  WHERE source.id=d.output_id AND job.code=ANY(s.job_codes)))))`;
+  WHERE source.id=d.output_id AND job.code=ANY(s.job_codes)) END)))`;
 const SUPERSEDED = `(EXISTS (SELECT 1 FROM job_run_output newer JOIN job_run_output original ON original.id=d.output_id
   JOIN job_run newer_run ON newer_run.id=newer.run_id
   WHERE newer.job_id=original.job_id AND newer.account_id IS NOT DISTINCT FROM original.account_id AND newer.target_date=original.target_date AND newer.id>original.id
@@ -888,6 +689,31 @@ export async function deliverNextNotification(
   return true;
 }
 
+/**
+ * 失败/缺口告警入队：独立事件（kind=alert:<code>），按 alert_codes 订阅判定。
+ * 只对真的失败或带缺口的终态入队；事件键含目标日与缺口摘要，重试不重发。
+ */
+export async function enqueueTaskAlert(
+  db: Db,
+  input: { run_id: string; code: string; target_date: string; title: string; status: string; gaps: string[] },
+): Promise<{ queued: boolean; reason: string | null }> {
+  if (!input.gaps.length) return { queued: false, reason: "本次运行没有缺口，无需告警" };
+  const content = `${input.title}\n${input.target_date}\n\n状态 ${input.status}\n\n${input.gaps.map((gap) => `- ${gap}`).join("\n")}`;
+  const digest = input.gaps.join("|");
+  const eventKey = `alert:${input.code}:${input.target_date}:${input.status}:${digest.length}:${digest.slice(0, 64)}`;
+  const inserted = await db.query(
+    `INSERT INTO notification_delivery
+       (kind, channel, content, status, attempts, next_attempt_at, channel_revision, event_key, created_at)
+     VALUES ($1, 'strategy', $2, 'pending', 0, now(),
+       (SELECT strategy_revision FROM notification_setting WHERE singleton), $3, now())
+     ON CONFLICT (event_key) WHERE event_key IS NOT NULL DO NOTHING
+     RETURNING id::text`,
+    [`alert:${input.code}`, content, eventKey],
+  );
+  const queued = (inserted.rowCount ?? 0) > 0;
+  return { queued, reason: queued ? null : "该运行的同一告警已入队" };
+}
+
 export class NotificationWorker {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private current: Promise<void> | null = null;
@@ -920,4 +746,88 @@ export class NotificationWorker {
     this.timer = null;
     await this.current;
   }
+}
+
+// ---------------- 新工作台任务结论入队 ----------------
+
+export interface TaskConclusionInput {
+  run_id: string;
+  code: string;
+  target_date: string;
+  title: string;
+  summary: string;
+  /** 只有真实模型产出才允许推送；替身/演练一律不入队。 */
+  generator: "model" | "stub";
+  formal: boolean;
+  /** 事件键：默认 run:<run_id>:<code>；正式产物按目标日+摘要去重时由门禁给出。 */
+  event_key?: string;
+}
+
+export interface EnqueueDecision {
+  queue: boolean;
+  reason: string | null;
+}
+
+/** 是否允许把这个任务结论送进投递队列：演练/非正式不进队，避免“演练零发送”被打破。 */
+export function shouldEnqueueTaskConclusion(input: Pick<TaskConclusionInput, "generator" | "formal" | "summary">): EnqueueDecision {
+  if (input.generator !== "model") return { queue: false, reason: "替身/演练产出，不推送" };
+  if (!input.formal) return { queue: false, reason: "非正式产物，不推送" };
+  if (!input.summary.trim()) return { queue: false, reason: "没有可推送的结论正文" };
+  return { queue: true, reason: null };
+}
+
+/**
+ * 任务结论入队：同一个运行只入队一次（event_key 唯一索引兜底，重启不重发）。
+ * 订阅与通道启用状态在投递时由 deliverNextNotification 再判一次，未订阅不会发。
+ */
+/**
+ * 既有"策略结论"订阅资格（与投递前判定同一口径，不改动其它调用方）：
+ * 策略通道启用（没有独立 webhook/签名时沿用全局兼容位）+ webhook 与签名已配置 +
+ * job_codes 为 null（全订阅）或包含该任务；空数组表示一个都不订阅。
+ */
+export async function strategyConclusionSubscribed(
+  db: Db,
+  code: string,
+): Promise<boolean> {
+  const row = (await db.query<{
+    enabled: boolean; strategy_enabled: boolean;
+    webhook: string | null; sign_secret: string | null;
+    strategy_webhook: string | null; strategy_sign_secret: string | null;
+    job_codes: string[] | null;
+  }>(`SELECT enabled, strategy_enabled, webhook, sign_secret,
+             strategy_webhook, strategy_sign_secret, job_codes
+        FROM notification_setting WHERE singleton`)).rows[0];
+  if (!row) return false;
+  const legacy = row.strategy_webhook == null && row.strategy_sign_secret == null;
+  const enabled = legacy ? row.enabled : row.strategy_enabled;
+  const webhook = row.strategy_webhook ?? row.webhook;
+  const secret = row.strategy_sign_secret ?? row.sign_secret;
+  if (!enabled || !webhook || !secret) return false;
+  if (row.job_codes === null) return true;
+  return row.job_codes.includes(code);
+}
+
+export async function enqueueTaskConclusion(
+  db: Db,
+  input: TaskConclusionInput,
+  options: { requireSubscription?: boolean } = {},
+): Promise<{ queued: boolean; reason: string | null }> {
+  const decision = shouldEnqueueTaskConclusion(input);
+  if (!decision.queue) return { queued: false, reason: decision.reason };
+  // 只有显式要求时才按"策略结论"订阅资格判定；老协议与其它飞书任务保持原入队行为
+  if (options.requireSubscription && !(await strategyConclusionSubscribed(db, input.code))) {
+    return { queued: false, reason: "未订阅策略结论推送" };
+  }
+  const content = `${input.title}\n${input.target_date}\n\n${input.summary}`;
+  const inserted = await db.query(
+    `INSERT INTO notification_delivery
+       (kind, channel, content, status, attempts, next_attempt_at, channel_revision, event_key, created_at)
+     VALUES ($1, 'strategy', $2, 'pending', 0, now(),
+       (SELECT strategy_revision FROM notification_setting WHERE singleton), $3, now())
+     ON CONFLICT (event_key) WHERE event_key IS NOT NULL DO NOTHING
+     RETURNING id::text`,
+    [input.code, content, input.event_key ?? `run:${input.run_id}:${input.code}`],
+  );
+  const queued = (inserted.rowCount ?? 0) > 0;
+  return { queued, reason: queued ? null : "该运行已有同一任务的待发通知，不重复入队" };
 }

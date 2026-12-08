@@ -2,6 +2,7 @@
 // 设计契约：docs/product/Stock_策略演进系统_产品方案_v2.0.md §十
 import type pg from "pg";
 import { queryIndustryCoverage } from "./industry-coverage.js";
+import { conceptMembersAt, listConcepts, mergedBoardCatalog } from "./concept-service.js";
 import { queryStockResearch } from "./research.js";
 import { ApiError, apiErrors } from "../../http/router.js";
 import { resolveRemoteTicker } from "../../datasource/catalog-service.js";
@@ -155,6 +156,25 @@ async function resolveOnDemandInstrument(pool: pg.Pool, code: string): Promise<O
 }
 
 export const marketRoutes = {
+  /** 采集审计：最近若干次行情抓取的通道、写入行数与缺口，只读。 */
+  async fetchRuns({ pool, query }: Ctx) {
+    const raw = query.get("limit");
+    const limit = raw ? Number(raw) : 20;
+    if (!Number.isInteger(limit) || limit <= 0 || limit > 100) {
+      throw apiErrors.badRequest(`limit 非法：${raw}`);
+    }
+    const channel = query.get("channel")?.trim() ?? "";
+    const { rows } = await pool.query(
+      `SELECT id::text, job_run_id::text, channel, scope, rows_written, degraded_from, gaps,
+              started_at::text, finished_at::text
+         FROM market_fetch_run
+        WHERE ($2 = '' OR channel = $2)
+        ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT $1`,
+      [limit, channel],
+    );
+    return { data: rows };
+  },
+
   /** GET /api/market/research：只读本库，不触发抓取、登记或回填。 */
   async research({ pool, query }: Ctx) {
     const rawCodes = query.get("codes")?.split(",").map(code => code.trim()) ?? [];
@@ -306,8 +326,10 @@ export const marketRoutes = {
     }
     if (!instrument) throw apiErrors.notFound(`未知标的代码：${code}`);
     const indicator = await latestIndicatorStatus(pool, instrument.id, freqRaw as MarketFreq);
-    const v2Requested = include.size > 0 && process.env.INDICATOR_V2_READ === "true";
-    const useIndicatorV2 = v2Requested && indicator?.status === "success";
+    // 本地已存指标：请求 ma/macd 就直连 market_indicator_value，缺失的行保持 null，
+    // 不按接口现算、也不补假值；页面据此显式标注「本地无 MACD」。
+    // MARKET_INDICATOR_SOURCE=legacy 可回退旧行为（只读行情表自带 MA 列），用于发布回滚。
+    const useIndicatorV2 = include.size > 0 && process.env.MARKET_INDICATOR_SOURCE !== "legacy";
     const bars = useIndicatorV2
       ? await listBars(pool, { instrumentId: instrument.id, freq: freqRaw as MarketFreq, start, end, useIndicatorV2 })
       : storedBars;
@@ -353,6 +375,46 @@ export const marketRoutes = {
     if (!Number.isInteger(page) || page < 1) throw apiErrors.badRequest("page 必须是正整数");
     if (!Number.isInteger(size) || size < 1 || size > 200) throw apiErrors.badRequest("size 必须为 1..200");
     return { data: await queryMarketStructure(pool, { date, dataset: dataset as typeof MARKET_STRUCTURE_DATASETS[number], page, size }) };
+  },
+
+  /** GET /api/concepts：新概念目录（带快照水位），旧目录概念按代码合并去重。 */
+  async concepts({ pool, query }: Ctx) {
+    const cutoff = query.get("cutoff")?.trim() || new Date().toISOString();
+    const merged = await mergedBoardCatalog(pool, { cutoff });
+    const catalog = await listConcepts(pool, { cutoff, limit: Number(query.get("limit") ?? 500) });
+    return { data: { cutoff, counts: merged.counts, concepts: catalog, legacy_merged: merged.concepts.length } };
+  },
+
+  /** GET /api/concepts/:code：单个概念与截止时点前最近可用快照。 */
+  async conceptDetail({ pool, query, params }: Ctx) {
+    const code = (params.code ?? "").trim();
+    if (!code) throw apiErrors.badRequest("code 必须提供");
+    const cutoff = query.get("cutoff")?.trim() || new Date().toISOString();
+    const catalog = await listConcepts(pool, { cutoff, limit: 2000 });
+    const found = catalog.find((item) => item.code === code || item.source_code === code);
+    if (!found) throw apiErrors.notFound("概念不存在或已停用");
+    const members = await conceptMembersAt(pool, found.id, cutoff);
+    return { data: { concept: found, cutoff, snapshot: members.snapshot, members: members.members } };
+  },
+
+  /** GET /api/concepts/:code/members：按截止时点取不可变快照成分，没有就明确缺失。 */
+  async conceptMembers({ pool, query, params }: Ctx) {
+    const code = (params.code ?? "").trim();
+    if (!code) throw apiErrors.badRequest("code 必须提供");
+    const cutoff = query.get("cutoff")?.trim() || new Date().toISOString();
+    const catalog = await listConcepts(pool, { cutoff, limit: 2000 });
+    const found = catalog.find((item) => item.code === code || item.source_code === code);
+    if (!found) throw apiErrors.notFound("概念不存在或已停用");
+    const members = await conceptMembersAt(pool, found.id, cutoff);
+    if (!members.snapshot) {
+      return {
+        data: {
+          concept: found, cutoff, snapshot: null, members: [],
+          missing: `截止 ${cutoff} 没有可核成分快照：不能用当前成分回填历史`,
+        },
+      };
+    }
+    return { data: { concept: found, cutoff, snapshot: members.snapshot, members: members.members } };
   },
 
   /** GET /api/market/coverage：行情覆盖对账摘要（按 freq 分组） */

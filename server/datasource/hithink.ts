@@ -61,6 +61,8 @@ export interface HithinkDeps {
   /** 生产由业务 service 传数据库；apiKey 仅供无数据库的纯 HTTP 单测注入。 */
   db?: SystemSettingsDb;
   apiKey?: string;
+  /** 可选的调用/退避计数：只给按运行记录阶段耗时用，不改变请求行为。 */
+  metrics?: { calls: number; backoffs: number };
 }
 
 /** 读取数据库 API Key；缺失时报错，绝不输出 Key 本体。 */
@@ -122,20 +124,33 @@ export async function hithinkGet(
   deps.signal?.throwIfAborted();
   return withBackoff(
     async () => {
+      if (deps.metrics) deps.metrics.calls += 1;
       if (deps.limiter) {
         await deps.limiter.acquire(deps.signal);
         return requestOnce(path, params, timeoutMs, apiKey, deps.signal);
       }
       return (deps.scheduler ?? sharedHithinkRequestScheduler).schedule(
         deps.priority ?? "scheduled-medium",
-        () => requestOnce(path, params, timeoutMs, apiKey, deps.signal),
+        async () => {
+          // 跨进程配额：两个调度进程共用一个库内令牌，避免各自 3 秒导致实际并发翻倍。
+          // 没有库连接（纯 CLI/测试）时只靠进程内限流。
+          if (deps.db && process.env.HITHINK_DB_RATE_LIMIT !== "0") {
+            const { acquireVendorSlot } = await import("./vendor-rate.js");
+            await acquireVendorSlot(deps.db as never);
+          }
+          return requestOnce(path, params, timeoutMs, apiKey, deps.signal);
+        },
         deps.signal,
       );
     },
     {
       maxRetries: 2,
       sleep: deps.sleep,
-      shouldRetry: isHithinkRateLimited,
+      shouldRetry: (err) => {
+        const retry = isHithinkRateLimited(err);
+        if (retry && deps.metrics) deps.metrics.backoffs += 1;
+        return retry;
+      },
       retryAfterMs: (err) => (err instanceof HithinkHttpError ? err.retryAfterMs : null),
       signal: deps.signal,
     },
@@ -259,6 +274,8 @@ export interface SnapshotQuote {
   code: string;
   /** 快照时间毫秒戳（信封 data.timestamp） */
   timestampMs: number;
+  /** 信封是否真的给了 timestamp：缺失时 timestampMs 退回抓取时间，不可当行情时点 */
+  timestampKnown?: boolean;
   open: number;
   high: number;
   low: number;
@@ -305,10 +322,13 @@ export async function fetchSnapshot(
       item?: unknown;
     };
     if (!Array.isArray(data?.item)) throw new Error("调用成功但响应中的 item 格式异常");
-    const ts = Number(data.timestamp ?? Date.now());
+    const rawTs = Number(data.timestamp);
+    const timestampKnown = Number.isFinite(rawTs) && rawTs > 0;
+    const ts = timestampKnown ? rawTs : Date.now();
     quotes.push(...(data.item as Record<string, unknown>[]).map((row) => ({
       code: String(row.thscode),
       timestampMs: ts,
+      timestampKnown,
       open: Number(row.open_price),
       high: Number(row.high_price),
       low: Number(row.low_price),

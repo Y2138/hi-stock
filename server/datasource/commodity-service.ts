@@ -132,7 +132,7 @@ export interface FuturesDailyDetailInput {
   rawSummary?: Record<string, unknown>;
 }
 
-export async function storeFuturesDailyDetail(db: Db, input: FuturesDailyDetailInput): Promise<void> {
+export async function storeFuturesDailyDetail(db: Db, input: FuturesDailyDetailInput, options: { insertOnly?: boolean } = {}): Promise<void> {
   const id = await instrumentId(db, input.code, "futures");
   const upper = positive(input.upperLimit, "upperLimit");
   const lower = positive(input.lowerLimit, "lowerLimit");
@@ -141,11 +141,11 @@ export async function storeFuturesDailyDetail(db: Db, input: FuturesDailyDetailI
     `INSERT INTO market_futures_daily_detail
        (instrument_id,trade_date,settlement,prev_settlement,open_interest,upper_limit,lower_limit,source,raw_summary)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-     ON CONFLICT (instrument_id,trade_date) DO UPDATE SET
+     ON CONFLICT (instrument_id,trade_date) ${options.insertOnly ? "DO NOTHING" : `DO UPDATE SET
        settlement=EXCLUDED.settlement, prev_settlement=EXCLUDED.prev_settlement,
        open_interest=EXCLUDED.open_interest,
        upper_limit=EXCLUDED.upper_limit, lower_limit=EXCLUDED.lower_limit,
-       source=EXCLUDED.source, raw_summary=EXCLUDED.raw_summary, fetched_at=now()`,
+       source=EXCLUDED.source, raw_summary=EXCLUDED.raw_summary, fetched_at=now()`}`,
     [id, date(input.tradeDate, "tradeDate"), positive(input.settlement, "settlement"),
       positive(input.prevSettlement, "prevSettlement"), nonNegative(input.openInterest, "openInterest"),
       upper, lower, text(input.source, "source", 80),

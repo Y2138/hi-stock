@@ -1,44 +1,66 @@
-// 展示格式化小工具：时间、哈希、JSON 美化。空值一律显示「未记录」由调用方决定。
+// 展示格式化：比率、金额与状态文案。
+import type { ReadinessStatus } from "../api/types";
 
-/** ISO 时间 → "YYYY-MM-DD HH:mm"（本机时区）；空值返回 null */
-export function fmtTime(iso: string | null | undefined): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+export const STATUS_TEXT: Record<ReadinessStatus, string> = {
+  ready: "数据就绪",
+  partial: "部分就绪",
+  blocked: "阻塞",
+  closed: "休市/非交易日",
+};
+
+export function pct(value: number): string {
+  return `${(value * 100).toFixed(2)}%`;
 }
 
-/** ISO 时间 → "YYYY-MM-DD"；空值返回 null */
-export function fmtDate(iso: string | null | undefined): string | null {
-  if (!iso) return null;
-  return iso.slice(0, 10);
+/** 成交额按元汇总后展示为亿元。 */
+export function yi(value: number | null): string {
+  if (value === null) return "缺项";
+  return `${(value / 1e8).toFixed(2)} 亿`;
 }
 
-/** 哈希截断展示（前 10 位） */
-export function shortHash(hash: string | null | undefined): string | null {
-  if (!hash) return null;
-  return hash.slice(0, 10);
+export function num(value: number | null): string {
+  if (value === null) return "缺项";
+  return value.toLocaleString("zh-CN");
 }
 
-/** JSON 美化；null/undefined 返回 null（调用方显示「未记录」） */
-export function prettyJson(value: unknown): string | null {
-  if (value === null || value === undefined) return null;
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
+/** 检查时间统一按北京时间展示。 */
+export function beijingTime(iso: string | null): string {
+  if (!iso) return "缺项";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "缺项";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(date);
 }
 
-/** 数字千分位；空值返回 null */
-export function fmtNum(n: number | null | undefined): string | null {
-  if (n === null || n === undefined) return null;
-  return n.toLocaleString("zh-CN");
-}
+export const BIAS_TEXT: Record<string, string> = {
+  bullish: "偏多",
+  neutral: "震荡",
+  bearish: "偏空",
+};
 
-/** 价格与成本：最多 4 位小数，去掉无意义尾零。 */
-export function fmtPrice(n: number | null | undefined): string | null {
-  if (n === null || n === undefined) return null;
-  return n.toLocaleString("zh-CN", { maximumFractionDigits: 4 });
+export const SCENARIO_TEXT: Record<string, string> = {
+  bull: "偏强",
+  base: "基准",
+  bear: "偏弱",
+};
+
+export const RESULT_TEXT: Record<string, string> = {
+  hit: "命中",
+  miss: "未命中",
+  not_triggered: "未触发",
+  missing_facts: "缺事实",
+};
+
+export const BLOCKED_TEXT: Record<string, string> = {
+  target_date: "目标日缺数",
+  prev_open_date: "前一开市日缺数",
+  indices: "核心指数缺数",
+};
+
+export function price(value: number | null): string {
+  if (value === null) return "缺项";
+  return value.toFixed(2);
 }
