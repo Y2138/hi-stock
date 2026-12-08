@@ -27,16 +27,18 @@ import (
 
 func main() {
 	defaultAddr := defaultListenAddr()
-	defaultStatic := envOrDefault("WEB_STATIC_DIR", envOrDefault("HISTOCK_STATIC_DIR", "../server/public/app"))
+	defaultStatic := envOrDefault("WEB_STATIC_DIR", envOrDefault("HISTOCK_STATIC_DIR", resolveDefaultDir("public/app", "backend/public/app")))
+	defaultData := envOrDefault("HISTOCK_DATA_DIR", resolveDefaultDir("data", "backend/data"))
 
 	addr := flag.String("addr", defaultAddr, "HTTP listen address (must be loopback 127.0.0.1)")
-	dataDir := flag.String("data", envOrDefault("HISTOCK_DATA_DIR", "data"), "directory containing market.duckdb, oltp.db, and blobs/")
+	dataDir := flag.String("data", defaultData, "directory containing market.duckdb, oltp.db, and blobs/")
 	staticDir := flag.String("static", defaultStatic, "built Vue 3 SPA static directory")
 	enableCron := flag.Bool("cron", envBool("WORKBENCH_SCHEDULER", true), "enable background cron scheduler")
 	checkOnly := flag.Bool("check", false, "run storage and static asset preflight check and exit")
 	flag.Parse()
 
-	if !strings.HasPrefix(*addr, "127.0.0.1:") && !strings.HasPrefix(*addr, "localhost:") && !strings.HasPrefix(*addr, "[::1]:") {
+	allowContainerBind := envBool("HISTOCK_ALLOW_CONTAINER_BIND", false)
+	if !allowContainerBind && !strings.HasPrefix(*addr, "127.0.0.1:") && !strings.HasPrefix(*addr, "localhost:") && !strings.HasPrefix(*addr, "[::1]:") {
 		log.Fatalf("refusing to bind non-loopback address %q (hard security constraint: must bind 127.0.0.1)", *addr)
 	}
 
@@ -169,6 +171,18 @@ func defaultListenAddr() string {
 	host := envOrDefault("SERVER_HOST", "127.0.0.1")
 	port := envOrDefault("PORT", "8899")
 	return host + ":" + port
+}
+
+func resolveDefaultDir(candidates ...string) string {
+	for _, dir := range candidates {
+		if _, err := os.Stat(dir); err == nil {
+			return dir
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
 }
 
 func envOrDefault(key, fallback string) string {

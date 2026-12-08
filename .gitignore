@@ -30,10 +30,10 @@ __tmp/
 # 本机业务数据、附件与私有备份
 datavolume/
 private-backups/
-server/uploads/
-server/public/app/
 backend/data/
+backend/data.*/
 backend/bin/
+backend/public/app/
 *.dump
 
 bootstrap/

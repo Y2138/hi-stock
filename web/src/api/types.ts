@@ -1,4 +1,4 @@
-// 工作台类型：与 server/modules/workbench 的只读响应保持一致。
+// 工作台类型：与 backend/internal/api/workbench 的响应契约保持一致。
 export type ReadinessStatus = "ready" | "partial" | "blocked" | "closed";
 
 export interface IndexCoverage {

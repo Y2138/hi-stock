@@ -1,4 +1,5 @@
-# 仅部署工作台应用。PostgreSQL 由现有实例提供。
+# 单容器部署：内置 Go + DuckDB + SQLite WAL + Zstd 双引擎，无需外部数据库。
+# 宿主端口强制绑定 127.0.0.1；同一时间仅允许一个写实例访问同一 data 目录。
 name: hi-stock
 
 services:
@@ -8,31 +9,17 @@ services:
     ports:
       - "127.0.0.1:8899:8899"
     environment:
-      DATABASE_URL: ${WORKBENCH_CONTAINER_DATABASE_URL:-}
-      SERVER_HOST: 0.0.0.0
-      PORT: 8899
-      WORKBENCH_MODE: ${WORKBENCH_MODE:-readonly}
+      HOST_ADDR: 0.0.0.0:8899
+      HISTOCK_ALLOW_CONTAINER_BIND: "1"
+      HISTOCK_DATA_DIR: /app/data
+      WEB_STATIC_DIR: /app/public/app
+      WORKBENCH_MODE: ${WORKBENCH_MODE:-takeover}
+      WORKBENCH_READONLY: ${WORKBENCH_READONLY:-0}
       WORKBENCH_SCHEDULER: ${WORKBENCH_SCHEDULER:-off}
-      WORKBENCH_TAKEOVER_DB: stock
-      WORKBENCH_TAKEOVER_DB_OID: ${WORKBENCH_TAKEOVER_DB_OID:-}
-      WORKBENCH_TAKEOVER_CONFIRM: ${WORKBENCH_TAKEOVER_CONFIRM:-0}
-      WORKBENCH_WRITE_ENABLED: ${WORKBENCH_WRITE_ENABLED:-0}
-      WORKBENCH_WRITE_CAPABILITIES: ${WORKBENCH_WRITE_CAPABILITIES:-}
-      WORKBENCH_MARKET_EXECUTOR: llm
-      WORKBENCH_SECTOR_EXECUTOR: llm
-      WORKBENCH_WATCH_EXECUTOR: llm
-      WORKBENCH_POOL_REVIEW_EXECUTOR: llm
-      WORKBENCH_ANALYSIS_PIPELINE_DOMAINS: market
-      WORKBENCH_NOTIFY_WORKER: 0
-      WORKBENCH_BACKUP_ENABLED: 0
-    networks: [stock-db]
+    volumes:
+      - ./backend/data:/app/data
     healthcheck:
-      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8899/api/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8899/api/health"]
       interval: 10s
       timeout: 5s
       retries: 10
-
-networks:
-  stock-db:
-    external: true
-    name: ${WORKBENCH_DB_NETWORK:-project_default}

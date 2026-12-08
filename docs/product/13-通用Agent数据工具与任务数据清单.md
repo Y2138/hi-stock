@@ -171,7 +171,7 @@
 
 `get_stock_profile(codes, sections)`
 - 一次最多 5 个代码。`fundamentals` 为近 8 期营收、净利、经营现金流、ROE、毛利率、负债率和累计同比；`valuation` 为 PE、PB、PS、股息率、市值和本地历史分位；`dividends`；`character` 为股性画像和阶段；`peers` 为所属行业及板块内排名；`dragon_tiger`。
-- 底层复用现有 `queryStockResearch`（`server/modules/market/research.ts:33`）和基本面补采规则，缺项补采按授权执行。
+- 底层复用 `backend/internal/api/market/` 中的个股研报查询与基本面补采规则，缺项补采按授权执行。
 
 `get_news(scope, since_hours, min_impact)`
 - 按市场、代码或主题过滤。只返回截止时点前已核、出处非空的条目，未核条目只给计数。
