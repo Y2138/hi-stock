@@ -8,39 +8,18 @@
 
 ## 一、项目边界
 
-- 工作台在仓库根目录构建和部署。后端为 Go 单二进制，内置 DuckDB（列存行情/市场事实）+ SQLite WAL（业务 OLTP）+ Zstd 块存储，不再依赖外部 PostgreSQL。
-- `backend/data/`（`market.duckdb`、`oltp.db`、`blobs/`）是运行时唯一事实源；页面、Agent、调度器和维护命令都通过服务层读写存储。
-- 新增源码、文档、Schema、测试和脚本只能写在本仓库内。原 Node.js + PostgreSQL 后端保留在远端分支 `backup/nodejs-pg-backend`。
-- 产品 PRD 仍在 `docs/product`，跨页 UI 规范以根 `DESIGN.md` 为准；需求实施和设计变更按第十节维护 `specs/<需求名>/`，不复制 PRD 正文。
+- 工作台在仓库根目录构建和部署；后端为 Go 单二进制，内置 DuckDB + SQLite WAL + Zstd 块存储，`backend/data/` 为运行时唯一事实源，所有读写经过服务层。
+- 不要重新引入已退役的 Node.js 后端、PostgreSQL 强依赖、Markdown/CSV 同步器、纯前端事实源或外部 Python Runner。
+- 新增源码、文档、Schema、测试和脚本只能写在本仓库内；产品 PRD 见 `docs/product`，跨页 UI 规范以根 `DESIGN.md` 为准，需求实施和设计变更维护在 `specs/<需求名>/`。
 
-## 二、目录职责
-
-| 路径 | 职责 |
-|------|------|
-| `backend/cmd/` | 可执行入口：`server`（主服务）、`migrate-pg`（离线迁移）、`verify-parity`（回归对账） |
-| `backend/internal/storage/` | DuckDB 14 表 + SQLite WAL 79 表 Schema 与 Zstd 内容寻址块存储 |
-| `backend/internal/indicators/` | 向量化技术指标（MA / MACD / RSI14）与五维股性现算引擎 |
-| `backend/internal/httpserver/` | HTTP 路由包装、统一错误处理与 SPA 静态托管 |
-| `backend/internal/api/` | `market`、`workbench`、`ops` 全部领域 HTTP 接口 |
-| `backend/internal/datasource/` | 扶摇 / 金十行情与消息采集、限流退避 |
-| `backend/internal/llm/` | Agent Tool Loop 与 OpenAI / Anthropic 兼容客户端 |
-| `backend/internal/scheduler/` | 定时任务排程、领取、执行与飞书 / 邮件通知 |
-| `web/` | Vue 3 工作台前端（正式产物输出至 `backend/public/app/`） |
-| `scripts/` | 8899 预检、构建、热切换与监视脚本（`workbench-8899.sh`） |
-| `docs/` | 产品需求、技术口径和运维说明 |
-| `specs/` | Specz 状态账本与设计评审 |
-| `研究台账/` | 独立维护的研究结论、图表、评分历史与模板 |
-
-不要重新引入已退役的 Node.js 后端、PostgreSQL 强依赖、Markdown/CSV 同步器、纯前端事实源或外部 Python Runner。
-
-## 三、不可破坏的业务约束
+## 二、不可破坏的业务约束
 
 - API Key 只存 `oltp.db` 的设置表。查询接口只返回配置状态，密钥不得进入日志、URL、错误、审计或固定资产包。
 - 扶摇请求必须检查业务信封 `code == 0`，保持限流、退避和缺数显式失败；不得用公开行情推断个人持仓。
 - 持仓、账户、流水、标的池、行情、聊天、任务运行结果、分析和回测是本机运行数据，不得进入 Git 固定资产。
 - 服务无认证：宿主机监听和容器宿主端口必须绑定 `127.0.0.1`。不得把应用直接暴露到局域网或公网。
 
-## 四、修改流程
+## 三、修改流程
 
 1. 先运行 `git status --short`，保留并绕开用户已有改动。
 2. 用 `rg` 定位入口、全部调用方、对应测试和现有实现，优先复用已有模式。
@@ -50,16 +29,16 @@
 6. 回归测试与对应业务代码同目录维护（Go 为 `*_test.go`，前端为 `*.test.ts`）。同一行为优先补进现有套件，验证后清理临时测试。
 7. 只在用户可见行为、部署步骤或维护契约变化时更新对应文档，README 不保存内部实现流水账。
 
-## 五、验证要求
+## 四、验证要求
 
 - 按群 #1336：开发 → 同步 8899 生效 → 走真实业务验证 → 修复或请用户决定规则 → 再验 → 完成。不另建实例或库、不设单独常规发布／重启审批。按改动做必要的 Go/TS 测试、构建和定向检查。
 - 系统内任务使用同一 `backend/data/` 的现有模型、行情与权限，从正常入口执行并落真实记录。在 `状态.md` 记环境/版本、原运行号、时点、终态、产物和回放链接；验证数据留在原库，之后统一治理。读功能按真实读路径验收，不为凑结果造写入。
 - 注意 DuckDB 单写进程锁：不要同时起两个写进程指向同一 `backend/data/market.duckdb`；只读核查使用 `./backend/bin/hi-stock-server -check` 或经 8899 只读接口读取。
 - 不主动制造停机或覆盖原库做恢复演练。扩大权限、外送或清理业务数据，以及产品规定要用户明确确认的写入，仍各自确认。
 
-## 六、敏感信息与 Git
+## 五、敏感信息与 Git
 
-- 禁止提交 `.env.local`、`datavolume/`、`backend/data/`、`backend/bin/`、`backend/public/app/`、`web/dist/`、私有备份、依赖目录或日志。
+- 禁止提交 `.env.local`、`backend/data/`、`backend/bin/`、`backend/public/app/`、`web/dist/`、私有备份、依赖目录或日志。
 - `.env.local.example` 只能含占位配置，不能含可用凭据。
 - 完整私有备份由维护者管理，存放在 Git 忽略目录。
 - 提交前检查：
@@ -73,19 +52,19 @@ git ls-files
 
 同时扫描私钥头、GitHub/AWS/LLM Token、带明文凭据的连接串和 API Key 赋值。命中测试占位值时必须人工确认其不可用且仅用于验证脱敏。
 
-## 七、部署与数据同步
+## 六、部署与数据同步
 
 - 8899 是唯一正式实例。改完代码在仓库根目录运行 `npm start`，重新编译 Go 二进制与前端、执行 `-check` 预检并平滑切换进程。真实运行与数据留在 `backend/data/` 供回放。
 - 部署或运维前必须完整阅读根 `README.md` 的「部署与运维」章节。
 - 模型和行情凭据沿用 `oltp.db` 设置，不在仓库配置文件中保存。
 
-## 八、需要真实用户确认的操作
+## 七、需要真实用户确认的操作
 
 - 恢复会覆盖现有业务数据的私有备份。
 - 删除数据目录、历史数据库卷、附件或备份。
 - 将服务暴露到本机以外网络，或给容器挂载 Docker Socket。
 
-## 九、前端 UI 与设计契约
+## 八、前端 UI 与设计契约
 
 - 仓库根目录 [`DESIGN.md`](DESIGN.md) 是 hi-stock 前端设计、实现与交互验收的唯一契约（方向 C 交易席驾驶舱 + 明暗双主题）。任何前端页面、组件、原型和改版都以它为准；旧的 `docs/product/工作台UI规范.md` 已退役并由它取代。
 - 颜色只走 `DESIGN.md` 定义的 `--hs-*` 语义令牌，令牌集中在 `web/src/theme.css`，通过 `<html data-theme="dark|light">` 切换；禁止在组件里写死十六进制色值，禁止为两套主题各写一套样式。主题初值在 `web/index.html` 首屏前写入，选择记在 `localStorage['hs_theme']`。
@@ -93,7 +72,7 @@ git ls-files
 - 改设计的前后顺序固定：先改 `DESIGN.md`，再改 `web/src` 代码与令牌，最后按契约做浏览器验收（桌面 1280 与手机 390 各一遍，明暗两种主题）。只改代码不改契约、或只改契约不落代码，都算未完成。
 - 浏览器验收与任何页面检查统一用本机 `playwright-cli`（`~/.volta/bin/playwright-cli`），不再引入 puppeteer、其他浏览器 MCP 或一次性截图脚本。固定顺序 `open <url>` → `snapshot` 取元素 ref → `resize 1280 900` / `resize 390 844` → `screenshot --filename <路径>` → `console error` 读报错 → `close`；快照与截图默认落在当前目录的 `.playwright-cli/`，切换主题用 `eval` 改 `localStorage['hs_theme']` 后重截。`open` 需写 `~/Library/Caches/ms-playwright/daemon`，受限环境先放开该路径，否则报 EPERM。
 
-## 十、Specz 目录规范
+## 九、Specz 目录规范
 
 `specs/<需求名>/` 只允许以下内容，不按阶段或会话另开同类文件：
 
@@ -102,4 +81,4 @@ git ls-files
 - `任务拆分.md`：只有确需独立交付时才建；写任务目标、责任人、依赖、边界、设计引用及独立验收项。实际进度只更新 `状态.md`。
 - `原型/`：仅留最终采用且当前需要的原型及必要依赖；只引用，不复制原型说明。淘汰稿、重复截图、临时验证脚本和制品清单不在 `specs` 常驻。
 
-按第五、七节在 8899 同步实测；验收证据用原运行号和链接，不另开报告。修改后检查重复描述、废弃文件与内部链接。
+按第四、六节在 8899 同步实测；验收证据用原运行号和链接，不另开报告。修改后检查重复描述、废弃文件与内部链接。
