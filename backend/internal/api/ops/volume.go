@@ -21,7 +21,7 @@ import (
 	"hi-stock/backend/internal/storage"
 )
 
-type volumeSnapshotInfo struct {
+type VolumeSnapshotInfo struct {
 	Filename  string `json:"filename"`
 	SizeBytes int64  `json:"size_bytes"`
 	CreatedAt string `json:"created_at"`
@@ -32,12 +32,12 @@ func (a *API) volumeSnapshots(http.ResponseWriter, *http.Request) (any, error) {
 	dir := defaultSnapshotDir(a.store, a.hooks.SnapshotDir)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return []volumeSnapshotInfo{}, nil
+		return []VolumeSnapshotInfo{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read snapshot directory: %w", err)
 	}
-	out := make([]volumeSnapshotInfo, 0)
+	out := make([]VolumeSnapshotInfo, 0)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -58,7 +58,7 @@ func (a *API) volumeSnapshots(http.ResponseWriter, *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, volumeSnapshotInfo{
+		out = append(out, VolumeSnapshotInfo{
 			Filename: name, SizeBytes: info.Size(),
 			CreatedAt: info.ModTime().UTC().Format(time.RFC3339),
 			SHA256:    digest,
@@ -74,104 +74,108 @@ func (a *API) volumeSnapshots(http.ResponseWriter, *http.Request) (any, error) {
 }
 
 func (a *API) volumeExport(_ http.ResponseWriter, r *http.Request) (int, any, error) {
+	info, err := a.ExportVerifiedSnapshot(r.Context())
+	return http.StatusCreated, info, err
+}
+
+// ExportVerifiedSnapshot exports a private archive and verifies the bytes and
+// archive structure before publishing it. It does not run a restore.
+func (a *API) ExportVerifiedSnapshot(ctx context.Context) (VolumeSnapshotInfo, error) {
 	a.volumeMu.Lock()
 	defer a.volumeMu.Unlock()
 
-	ctx := context.Background()
+	var info VolumeSnapshotInfo
+	if err := ctx.Err(); err != nil {
+		return info, err
+	}
 	dir := defaultSnapshotDir(a.store, a.hooks.SnapshotDir)
 	if err := ensureDir(dir); err != nil {
-		return 0, nil, err
+		return info, err
 	}
 	if err := a.store.OLTP.Checkpoint(ctx); err != nil {
-		return 0, nil, fmt.Errorf("sqlite checkpoint: %w", err)
+		return info, fmt.Errorf("sqlite checkpoint: %w", err)
 	}
 	if err := a.store.OLAP.Checkpoint(ctx); err != nil {
-		return 0, nil, fmt.Errorf("duckdb checkpoint: %w", err)
+		return info, fmt.Errorf("duckdb checkpoint: %w", err)
 	}
 
-	now := time.Now()
-	filename := "snapshot-" + now.Format("20060102-150405") + ".tar.zst"
-	target := filepath.Join(dir, filename)
+	stamp := time.Now().Format("20060102-150405")
+	filename := "snapshot-" + stamp + ".tar.zst"
 	for sequence := 2; ; sequence++ {
-		_, statErr := os.Stat(target)
-		if errors.Is(statErr, os.ErrNotExist) {
+		_, archiveErr := os.Lstat(filepath.Join(dir, filename))
+		_, sidecarErr := os.Lstat(filepath.Join(dir, filename+".sha256"))
+		if errors.Is(archiveErr, os.ErrNotExist) && errors.Is(sidecarErr, os.ErrNotExist) {
 			break
 		}
-		if statErr != nil {
-			return 0, nil, statErr
+		for _, err := range []error{archiveErr, sidecarErr} {
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return info, err
+			}
 		}
-		filename = fmt.Sprintf("snapshot-%s-%d.tar.zst", now.Format("20060102-150405"), sequence)
-		target = filepath.Join(dir, filename)
+		filename = fmt.Sprintf("snapshot-%s-%d.tar.zst", stamp, sequence)
 	}
 
-	temp, err := os.CreateTemp(dir, ".snapshot-*.tar.zst")
+	temp, err := os.CreateTemp(dir, ".snapshot-*")
 	if err != nil {
-		return 0, nil, err
+		return info, err
 	}
-	tempPath := temp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tempPath)
-		}
-	}()
+	defer os.Remove(temp.Name())
+	defer temp.Close()
 
-	encoder, err := zstd.NewWriter(temp, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	hash := sha256.New()
+	encoder, err := zstd.NewWriter(io.MultiWriter(temp, hash), zstd.WithEncoderConcurrency(1))
 	if err != nil {
-		_ = temp.Close()
-		return 0, nil, err
+		return info, err
 	}
 	tarWriter := tar.NewWriter(encoder)
-	if err := a.writeSnapshotEntries(tarWriter); err != nil {
-		_ = tarWriter.Close()
-		_ = encoder.Close()
-		_ = temp.Close()
-		return 0, nil, err
-	}
-	if err := tarWriter.Close(); err != nil {
-		_ = encoder.Close()
-		_ = temp.Close()
-		return 0, nil, err
-	}
-	if err := encoder.Close(); err != nil {
-		_ = temp.Close()
-		return 0, nil, err
+	if err := errors.Join(a.writeSnapshotEntries(ctx, tarWriter), tarWriter.Close(), encoder.Close()); err != nil {
+		return info, err
 	}
 	if err := temp.Sync(); err != nil {
-		_ = temp.Close()
-		return 0, nil, err
+		return info, err
 	}
 	if err := temp.Close(); err != nil {
-		return 0, nil, err
+		return info, err
 	}
-	if err := os.Rename(tempPath, target); err != nil {
-		return 0, nil, err
+	digest := hex.EncodeToString(hash.Sum(nil))
+	if err := verifySnapshot(ctx, temp.Name(), digest); err != nil {
+		return info, fmt.Errorf("verify snapshot: %w", err)
 	}
-	cleanup = false
-	digest, err := hashFile(target)
+	stat, err := os.Stat(temp.Name())
 	if err != nil {
-		return 0, nil, err
+		return info, err
 	}
-	if err := os.WriteFile(target+".sha256", []byte(digest+"  "+filename+"\n"), 0o644); err != nil {
-		return 0, nil, err
+	if err := ctx.Err(); err != nil {
+		return info, err
 	}
-	info, err := os.Stat(target)
+	target := filepath.Join(dir, filename)
+	sidecar, err := os.OpenFile(target+".sha256", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 0, nil, err
+		return info, err
 	}
-	return http.StatusCreated, volumeSnapshotInfo{
-		Filename: filename, SizeBytes: info.Size(),
-		CreatedAt: info.ModTime().UTC().Format(time.RFC3339), SHA256: digest,
+	_, writeErr := fmt.Fprintf(sidecar, "%s  %s\n", digest, filename)
+	if err := errors.Join(writeErr, sidecar.Close()); err != nil {
+		_ = os.Remove(sidecar.Name())
+		return info, err
+	}
+	// Link publishes the archive atomically without replacing a preexisting file.
+	if err := os.Link(temp.Name(), target); err != nil {
+		_ = os.Remove(sidecar.Name())
+		return info, err
+	}
+	return VolumeSnapshotInfo{
+		Filename: filename, SizeBytes: stat.Size(),
+		CreatedAt: stat.ModTime().UTC().Format(time.RFC3339), SHA256: digest,
 	}, nil
 }
 
-func (a *API) writeSnapshotEntries(tarWriter *tar.Writer) error {
+func (a *API) writeSnapshotEntries(ctx context.Context, tarWriter *tar.Writer) error {
 	files := []string{
 		filepath.Join(a.store.DataDir, "oltp.db"),
 		filepath.Join(a.store.DataDir, "market.duckdb"),
 	}
 	for _, path := range files {
-		if err := addFileToTar(tarWriter, path, filepath.Base(path)); err != nil {
+		if err := addFileToTar(ctx, tarWriter, path, filepath.Base(path)); err != nil {
 			return err
 		}
 	}
@@ -211,15 +215,15 @@ func (a *API) writeSnapshotEntries(tarWriter *tar.Writer) error {
 			header.Mode = 0o755
 			return tarWriter.WriteHeader(header)
 		}
-		return addFileToTar(tarWriter, path, name)
+		return addFileToTar(ctx, tarWriter, path, name)
 	}); err != nil {
 		return fmt.Errorf("archive blobs: %w", err)
 	}
 	return nil
 }
 
-func addFileToTar(tarWriter *tar.Writer, path, name string) error {
-	info, err := os.Stat(path)
+func addFileToTar(ctx context.Context, tarWriter *tar.Writer, path, name string) error {
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
@@ -240,8 +244,76 @@ func addFileToTar(tarWriter *tar.Writer, path, name string) error {
 		return err
 	}
 	defer file.Close()
-	_, err = io.Copy(tarWriter, file)
+	_, err = io.Copy(tarWriter, snapshotReader{ctx, file})
 	return err
+}
+
+// snapshotReader lets both copying and verification stop on job cancellation.
+type snapshotReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r snapshotReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func verifySnapshot(ctx context.Context, path, digest string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	compressed := io.TeeReader(snapshotReader{ctx, file}, hash)
+	decoder, err := zstd.NewReader(compressed, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return err
+	}
+	defer decoder.Close()
+	reader := tar.NewReader(decoder)
+	var sqlite, duck, blobs bool
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		switch header.Name {
+		case "oltp.db":
+			sqlite = header.Typeflag == tar.TypeReg
+			if err := validateSnapshotHeader(reader, header.Name); err != nil {
+				return err
+			}
+		case "market.duckdb":
+			duck = header.Typeflag == tar.TypeReg
+			if err := validateSnapshotHeader(reader, header.Name); err != nil {
+				return err
+			}
+		case "blobs/":
+			blobs = header.Typeflag == tar.TypeDir
+		}
+		// Consume the entry now so a short payload cannot look like a clean end.
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			return err
+		}
+	}
+	// Drain the frame footer too, triggering Zstandard's checksum verification.
+	if _, err := io.Copy(io.Discard, decoder); err != nil {
+		return err
+	}
+	if !sqlite || !duck || !blobs {
+		return errors.New("snapshot missing oltp.db, market.duckdb or blobs directory")
+	}
+	if hex.EncodeToString(hash.Sum(nil)) != digest {
+		return errors.New("snapshot sha256 mismatch")
+	}
+	return nil
 }
 
 func hashFile(path string) (string, error) {
@@ -490,31 +562,31 @@ func extractSnapshot(archivePath, staging string) error {
 }
 
 func validateSnapshotDBs(staging string) error {
-	sqliteHeader := make([]byte, 16)
-	sqliteFile, err := os.Open(filepath.Join(staging, "oltp.db"))
-	if err != nil {
-		return err
+	for _, name := range []string{"oltp.db", "market.duckdb"} {
+		file, err := os.Open(filepath.Join(staging, name))
+		if err != nil {
+			return err
+		}
+		err = validateSnapshotHeader(file, name)
+		_ = file.Close()
+		if err != nil {
+			return err
+		}
 	}
-	if _, err := io.ReadFull(sqliteFile, sqliteHeader); err != nil {
-		_ = sqliteFile.Close()
-		return fmt.Errorf("oltp.db 头部不完整")
+	return nil
+}
+
+func validateSnapshotHeader(r io.Reader, name string) error {
+	magic, offset := "SQLite format 3\x00", 0
+	if name == "market.duckdb" {
+		magic, offset = "DUCK", 8
 	}
-	_ = sqliteFile.Close()
-	if string(sqliteHeader) != "SQLite format 3\x00" {
-		return fmt.Errorf("oltp.db 不是有效 SQLite 文件")
+	header := make([]byte, offset+len(magic))
+	if _, err := io.ReadFull(r, header); err != nil {
+		return fmt.Errorf("%s 头部不完整: %w", name, err)
 	}
-	duckHeader := make([]byte, 12)
-	duckFile, err := os.Open(filepath.Join(staging, "market.duckdb"))
-	if err != nil {
-		return err
-	}
-	if _, err := io.ReadFull(duckFile, duckHeader); err != nil {
-		_ = duckFile.Close()
-		return fmt.Errorf("market.duckdb 头部不完整")
-	}
-	_ = duckFile.Close()
-	if string(duckHeader[8:12]) != "DUCK" {
-		return fmt.Errorf("market.duckdb 不是有效 DuckDB 文件")
+	if string(header[offset:]) != magic {
+		return fmt.Errorf("%s 数据库格式无效", name)
 	}
 	return nil
 }

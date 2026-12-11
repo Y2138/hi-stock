@@ -444,7 +444,7 @@ func (w *Workbench) sectorLimitSets(ctx context.Context, date string) (map[int64
 
 func (w *Workbench) sectorDragonSet(ctx context.Context, date string) (map[int64]bool, error) {
 	rows, err := w.store.OLAP.DB.QueryContext(ctx, `SELECT DISTINCT CAST(instrument_id AS BIGINT)
-		FROM market_dragon_tiger_entry WHERE trade_date = CAST(? AS DATE)`, date)
+		FROM market_dragon_tiger_entry WHERE trade_date = CAST(? AS DATE) AND instrument_id IS NOT NULL`, date)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,7 +1283,10 @@ func (w *Workbench) backfillSectorPool(ctx context.Context, runID int64) (map[st
 	if run == nil {
 		return nil, &httpserver.APIError{HTTPStatus: http.StatusNotFound, Code: "RUN_NOT_FOUND", Message: "板块运行不存在"}
 	}
-	if run.SideEffectPolicy == "none" {
+	// Staged runs publish receipts and entries atomically; the legacy artifact
+	// backfill must never turn a staged replay or partial result into new entries.
+	if run.PipelineProtocol == evidenceSchema || run.SideEffectPolicy == "none" ||
+		asBool(run.RunSnapshot["simulation"]) || asBool(run.RunSnapshot["shadow_product"]) || run.SessionPhase == "intraday" {
 		return map[string]any{"patched_slots": 0, "entries": []any{}}, nil
 	}
 	artifact := findArtifact(run.Artifacts, branchArtifactKind)
@@ -1317,7 +1320,7 @@ func (w *Workbench) backfillSectorPool(ctx context.Context, runID int64) (map[st
 				SourceRunID:    strconvFormat(run.ID), BoardCode: asString(pick["sector_code"]),
 				EntryDate: run.TargetDate, Evidence: strings.Join(stringSlice(pick["evidence"]), " · "),
 				Invalidation:      asString(pick["invalidation"]),
-				RequireInArtifact: false, EnforceDailyLimit: false,
+				RequireInArtifact: false, EnforceDailyLimit: true,
 			})
 			if err != nil {
 				return nil, err

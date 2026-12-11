@@ -10,8 +10,18 @@ import (
 	"strings"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/httpserver"
 )
+
+// relayFuturesSnapshots is a package-level hook around datasource.RelayFuturesSnapshots
+// so unit tests can verify live overlay and fallback behavior deterministically.
+var relayFuturesSnapshots = datasource.RelayFuturesSnapshots
+
+func isForceRefresh(q map[string][]string) bool {
+	v := strings.TrimSpace(firstQuery(q, "refresh"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
 
 type futuresContractRow struct {
 	InstrumentID  string   `json:"instrument_id"`
@@ -32,9 +42,10 @@ type futuresContractRow struct {
 	ExternalCode  *string  `json:"external_code"`
 	TradeUnit     *string  `json:"trade_unit"`
 	SourceAsOf    *string  `json:"source_as_of"`
-	Code          string   `json:"code"`
-	Name          string   `json:"name"`
-	LatestDate    *string  `json:"latest_date"`
+	Code          string                          `json:"code"`
+	Name          string                          `json:"name"`
+	LatestDate    *string                         `json:"latest_date"`
+	LiveQuote     *datasource.FuturesLiveSnapshot `json:"live_quote,omitempty"`
 }
 
 type futuresCoverageRow struct {
@@ -123,7 +134,27 @@ func (a *API) futuresList(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"contracts": contracts, "coverage": coverage}, nil
+
+	codes := make([]string, 0, len(contracts))
+	for _, item := range contracts {
+		if c := strings.TrimSpace(item.Code); c != "" {
+			codes = append(codes, c)
+		}
+	}
+	relayRes := relayFuturesSnapshots(r.Context(), a.store, codes, isForceRefresh(queryMap(r)))
+	for index := range contracts {
+		key := strings.ToUpper(strings.TrimSpace(contracts[index].Code))
+		if snap, ok := relayRes.Items[key]; ok && snap.LastPrice > 0 {
+			snapCopy := snap
+			contracts[index].LiveQuote = &snapCopy
+		}
+	}
+
+	return map[string]any{
+		"contracts":  contracts,
+		"coverage":   coverage,
+		"live_relay": relayRes.Meta,
+	}, nil
 }
 
 func toNullString(value any) sql.NullString {
@@ -276,9 +307,23 @@ func (a *API) futuresDetail(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	relayRes := relayFuturesSnapshots(r.Context(), a.store, []string{code}, isForceRefresh(q))
+	var liveQuote *datasource.FuturesLiveSnapshot
+	if snap, ok := relayRes.Items[strings.ToUpper(code)]; ok && snap.LastPrice > 0 {
+		snapCopy := snap
+		liveQuote = &snapCopy
+		bars = overlayFuturesDetailBars(bars, snapCopy, limit)
+	}
+
 	return map[string]any{
-		"instrument": instrument, "bars": bars, "mapping": mapping,
-		"receipts": receipts, "contract": contract,
+		"instrument": instrument,
+		"bars":       bars,
+		"mapping":    mapping,
+		"receipts":   receipts,
+		"contract":   contract,
+		"live_quote": liveQuote,
+		"live_relay": relayRes.Meta,
 	}, nil
 }
 
@@ -530,6 +575,14 @@ func (a *API) futuresTab(ctx context.Context, code string, q map[string][]string
 	receipts := a.futuresTabReceipts(ctx, db, contract.CommodityCode, rangeValue)
 	inventory := a.futuresTabInventory(ctx, db, olap, contract.CommodityCode, rangeValue)
 
+	relayRes := relayFuturesSnapshots(ctx, a.store, []string{code}, isForceRefresh(q))
+	var liveQuote *datasource.FuturesLiveSnapshot
+	if snap, ok := relayRes.Items[strings.ToUpper(code)]; ok && snap.LastPrice > 0 {
+		snapCopy := snap
+		liveQuote = &snapCopy
+		overlayFuturesTabBars(bars, snapCopy, rangeValue)
+	}
+
 	return map[string]any{
 		"generated_at":      nowISO(),
 		"contract":          contract,
@@ -539,6 +592,8 @@ func (a *API) futuresTab(ctx context.Context, code string, q map[string][]string
 		"mapping":           mapping,
 		"product_receipts":  receipts,
 		"product_inventory": inventory,
+		"live_quote":        liveQuote,
+		"live_relay":        relayRes.Meta,
 	}, nil
 }
 
@@ -743,7 +798,15 @@ func (a *API) futuresTabReceipts(
 	rangeValue futuresRange,
 ) any {
 	args := []any{product}
-	filter := futuresDateFilter("report_date", rangeValue, &args)
+	filter := ""
+	if rangeValue.Start != nil {
+		filter += " AND report_date >= ?"
+		args = append(args, *rangeValue.Start)
+	}
+	if rangeValue.End != nil {
+		filter += " AND report_date <= ?"
+		args = append(args, *rangeValue.End)
+	}
 	args = append(args, rangeValue.Limit+1)
 	rows, err := db.QueryContext(ctx, `
 		SELECT report_date, external_code, amount, amount_change, equivalent_lots,
@@ -957,4 +1020,128 @@ func inventoryBreaks(rows []inventoryObservation) []map[string]string {
 		}
 	}
 	return result
+}
+
+func liveSnapshotBar(snap datasource.FuturesLiveSnapshot) map[string]any {
+	var channel *string
+	if strings.TrimSpace(snap.Source) != "" {
+		s := snap.Source
+		channel = &s
+	}
+	var fetchedAt *string
+	if strings.TrimSpace(snap.AsOf) != "" {
+		s := snap.AsOf
+		fetchedAt = &s
+	}
+	return map[string]any{
+		"bar_date":        snap.TradeDate,
+		"open":            snap.Open,
+		"high":            snap.High,
+		"low":             snap.Low,
+		"close":           snap.LastPrice,
+		"volume":          snap.Volume,
+		"turnover":        nil,
+		"open_interest":   snap.OpenInterest,
+		"settlement":      nil,
+		"prev_settlement": snap.PrevSettle,
+		"adjustment":      nil,
+		"channel":         channel,
+		"fetched_at":      fetchedAt,
+		"is_live":         true,
+	}
+}
+
+func applyLiveSnapshotToBar(bar map[string]any, snap datasource.FuturesLiveSnapshot) {
+	if snap.Open > 0 {
+		bar["open"] = snap.Open
+	}
+	if snap.High > 0 {
+		bar["high"] = snap.High
+	}
+	if snap.Low > 0 {
+		bar["low"] = snap.Low
+	}
+	bar["close"] = snap.LastPrice
+	if snap.Volume != nil {
+		bar["volume"] = snap.Volume
+	}
+	if snap.OpenInterest != nil {
+		bar["open_interest"] = snap.OpenInterest
+	}
+	if snap.PrevSettle != nil {
+		bar["prev_settlement"] = snap.PrevSettle
+	}
+	if strings.TrimSpace(snap.Source) != "" {
+		s := snap.Source
+		bar["channel"] = &s
+	}
+	if strings.TrimSpace(snap.AsOf) != "" {
+		s := snap.AsOf
+		bar["fetched_at"] = &s
+	}
+	bar["is_live"] = true
+}
+
+// overlayFuturesDetailBars overlays a live snapshot onto DESC-ordered detail bars without touching storage.
+func overlayFuturesDetailBars(bars []map[string]any, snap datasource.FuturesLiveSnapshot, limit int) []map[string]any {
+	if snap.TradeDate == "" || snap.LastPrice <= 0 {
+		return bars
+	}
+	if len(bars) > 0 {
+		latestDate := asString(bars[0]["bar_date"])
+		if latestDate == snap.TradeDate {
+			applyLiveSnapshotToBar(bars[0], snap)
+			return bars
+		}
+		if latestDate > snap.TradeDate {
+			return bars
+		}
+	}
+	merged := make([]map[string]any, 0, len(bars)+1)
+	merged = append(merged, liveSnapshotBar(snap))
+	merged = append(merged, bars...)
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged
+}
+
+// overlayFuturesTabBars overlays a live snapshot onto ASC-ordered tab bars when within the requested date range.
+func overlayFuturesTabBars(barsPayload any, snap datasource.FuturesLiveSnapshot, rangeValue futuresRange) {
+	if snap.TradeDate == "" || snap.LastPrice <= 0 {
+		return
+	}
+	if rangeValue.Start != nil && snap.TradeDate < *rangeValue.Start {
+		return
+	}
+	if rangeValue.End != nil && snap.TradeDate > *rangeValue.End {
+		return
+	}
+	barsMap, ok := barsPayload.(map[string]any)
+	if !ok || barsMap["state"] == "error" {
+		return
+	}
+	items, ok := barsMap["items"].([]map[string]any)
+	if !ok {
+		return
+	}
+	if len(items) > 0 {
+		lastIdx := len(items) - 1
+		latestDate := asString(items[lastIdx]["bar_date"])
+		if latestDate == snap.TradeDate {
+			applyLiveSnapshotToBar(items[lastIdx], snap)
+			return
+		}
+		if latestDate > snap.TradeDate {
+			return
+		}
+	}
+	items = append(items, liveSnapshotBar(snap))
+	if rangeValue.Limit > 0 && len(items) > rangeValue.Limit {
+		items = items[len(items)-rangeValue.Limit:]
+		barsMap["truncated"] = true
+	}
+	barsMap["items"] = items
+	barsMap["returned"] = len(items)
+	barsMap["state"] = "ok"
 }

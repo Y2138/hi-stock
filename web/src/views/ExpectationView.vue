@@ -4,6 +4,7 @@ import { today } from '@internationalized/date';
 import { apiClient } from '../api/client';
 import AnalysisTimePoints from "../components/AnalysisTimePoints.vue";
 import { openMarketDrawer } from '../utils/market-drawer';
+import { openTaskRunDrawer } from '../utils/task-run-drawer';
 import { namedText, recordedText, resolveNames } from '../utils/instrument-names';
 import { PHASE_LABELS, STATUS_LABELS, formatEvidenceList, parseGapItem, type AnalysisTimeline } from '../utils/analysis-format';
 import UiDatePicker from '../components/forms/UiDatePicker.vue';
@@ -204,7 +205,21 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
       <label class="date-control">分析日期 <UiDatePicker :model-value="date" @update:model-value="changeDate" /></label>
     </header>
     <AnalysisTimePoints v-if="date && !loading" domain="market" :date="date" :selected="selectedRun" :timeline="timeline" :show-snapshot="false" @select="pickRun" @complete="pickCompleted" />
-    <p v-if="loading" role="status">正在读取{{ date }}的行情和分析…</p>
+    <div v-if="loading" class="skeleton-board" role="status" aria-label="正在读取行情和分析" data-testid="expectation-skeleton">
+      <div class="sk-card">
+        <span class="hs-skeleton sk-line head"></span>
+        <div class="sk-grid">
+          <span v-for="cell in 4" :key="cell" class="hs-skeleton sk-cell"></span>
+        </div>
+      </div>
+      <div class="sk-card">
+        <span class="hs-skeleton sk-line head"></span>
+        <span class="hs-skeleton sk-line"></span>
+        <span class="hs-skeleton sk-line"></span>
+        <span class="hs-skeleton sk-line short"></span>
+      </div>
+      <span class="sk-note muted num">正在读取 {{ date || "所选日" }} 的行情与分析…</span>
+    </div>
     <section v-if="isViewingFailedRun && detail" class="card" data-testid="run-failure">
       <div class="card-head">
         <h2>{{ detail.run.status === 'cancelled' ? '本次运行已取消' : detail.run.status === 'failed' ? '本次运行失败，未产出报告' : '本次运行尚未产出报告' }}</h2>
@@ -213,13 +228,15 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
         </span>
       </div>
       <p class="muted">
-        运行 #{{ detail.run.run_id }} ·
+        <button type="button" class="run-link" data-testid="expectation-failed-run"
+                :aria-label="`查看运行 #${detail.run.run_id} 的执行详情`"
+                @click="openTaskRunDrawer({ runId: detail.run.run_id, kind: 'agent' })">运行 #{{ detail.run.run_id }}</button> ·
         {{ PHASE_LABELS[detail.run.session_phase ?? ''] ?? '分析' }} ·
         {{ detail.run.analysis_at ? beijingMinutes(detail.run.analysis_at) : '时点未记录' }}
       </p>
       <p v-for="(g, index) in runFailureGaps" :key="`gap-${index}`" class="failure-line">缺项 · {{ g }}</p>
       <p v-if="failureReason" class="muted failure-line">{{ failureReason }}</p>
-      <p class="muted">可切换到上方其他已成功时点查看报告，或通过「当日盘后补跑」重新执行。</p>
+      <p class="muted">可切换到上方其他已成功时点查看报告，或前往「定时任务」重新执行。</p>
     </section>
     <p v-if="partialNotice && !isViewingFailedRun" class="muted" role="status" data-testid="run-partial">{{ partialNotice }}</p>
     <p v-if="detailError" role="alert">所选运行读取失败 · {{ detailError }} <button class="btn" @click="loadDetail(selectedRun)">重试</button></p>
@@ -230,7 +247,9 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
         <div class="card-head">
           <h2>核心指数与判断</h2>
           <small class="muted num">
-            运行 #{{ current.run_id }}
+            <button type="button" class="run-link" data-testid="expectation-run"
+                    :aria-label="`查看运行 #${current.run_id} 的执行详情`"
+                    @click="openTaskRunDrawer({ runId: current.run_id, kind: 'agent' })">运行 #{{ current.run_id }}</button>
             <span v-if="detail?.run.analysis_at"> · 分析于 {{ beijingMinutes(detail.run.analysis_at) }}</span>
             <span v-if="runAsOf"> · 行情截至 {{ beijingMinutes(runAsOf) }}</span>
           </small>
@@ -372,24 +391,29 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
 .quote small,.quote span { font-size:12px }
 .quote small,.quiet { color:var(--ink-2) }
 .quote small,.quiet { color:var(--ink-2) }
-.quote b { font-size:21px;font-variant-numeric:tabular-nums }
-.up { color:var(--hs-status-danger) }
-.down { color:var(--hs-status-ok) }
+.quote b { font-size:21px;font-variant-numeric:tabular-nums;letter-spacing:-0.015em }
+.quote-grid { row-gap:10px }
+.code-tag,.prob-chip { font-variant-numeric:tabular-nums }
+/* A 股红涨绿跌：上涨走 --hs-market-up，下跌走 --hs-market-down，不用状态色代替（DESIGN.md §2） */
+.up { color:var(--hs-market-up) }
+.down { color:var(--hs-market-down) }
 .forecast-option { display:flex;flex-wrap:wrap;gap:4px 10px;justify-content:space-between;font-size:13px }
 .forecast-option[aria-pressed=true] { background:var(--hs-bg-surface-hover);outline:1px solid var(--index-color) }
 .trend-summary,.scenario-grid p { font-size:13px;margin:6px 0 }
 .trend-summary,.scenario-grid p { font-size:13px;margin:6px 0 }
 .trend-summary { margin:10px 0 }
 .scenario-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px }
-.scenario-grid article { border-top:1px solid var(--line);padding-top:6px }
+.scenario-grid article { border-top:1px solid var(--line);padding-top:10px }
+.scenario-grid article strong { display:block;margin-bottom:2px;font-variant-numeric:tabular-nums }
+.scenario-grid details { margin-top:6px }
 .quiet,summary { font-size:12px }
 .quiet,summary { font-size:12px }
 .quiet { margin-top:8px;overflow-wrap:anywhere }
 summary { cursor:pointer;width:fit-content }
 .quiet .form-actions { margin-top:8px }
 .overview .muted { margin:5px 0 }
-.quote:hover,.forecast-option:hover { background:var(--hs-bg-surface) }
-.quote:hover,.forecast-option:hover { background:var(--hs-bg-surface) }
+.quote,.forecast-option { transition:background-color var(--hs-dur-fast) var(--hs-ease-out),border-color var(--hs-dur-fast) var(--hs-ease-out) }
+.quote:hover,.forecast-option:hover { background:var(--hs-bg-surface-hover);border-color:var(--hs-border-strong) }
 .commentary-summary { margin:4px 0 12px;font-size:15px;line-height:1.7 }
 .findings { margin:0 0 10px;padding-left:20px;display:grid;gap:10px }
 .findings li { font-size:14px;line-height:1.65 }
@@ -400,12 +424,13 @@ summary { cursor:pointer;width:fit-content }
 .evidence-tag { padding:2px 8px;border-radius:999px;background:var(--hs-bg-inset);color:var(--ink-2);font-size:12px }
 .failure-line { font-size:13px;overflow-wrap:anywhere }
 .quiet-board summary { font-size:13px;color:var(--ink-2) }
-.run-quote { display:flex;flex-direction:column;gap:6px;padding:10px 12px;transition:background .15s,border-color .15s }
-.run-quote.selected { background:var(--hs-bg-surface-hover);box-shadow:inset 0 0 0 1px var(--index-color) }
+.run-quote { display:flex;flex-direction:column;gap:6px;padding:10px 12px;transition:background-color var(--hs-dur-fast) var(--hs-ease-out),border-color var(--hs-dur-fast) var(--hs-ease-out) }
+.run-quote:hover { background:var(--hs-bg-surface-hover) }
+.run-quote.selected { background:var(--hs-bg-surface-hover);border-color:var(--index-color);box-shadow:inset 0 0 0 1px var(--index-color) }
 .run-quote-head { display:flex;align-items:flex-start;justify-content:space-between;gap:6px }
 .run-quote-head strong { display:block;font-size:14px;line-height:1.3 }
 .code-tag { display:block;font-size:11px;color:var(--ink-2);margin-top:1px }
-.quote-chart-btn { border:1px solid var(--line);background:var(--hs-bg-surface);color:var(--ink-2);border-radius:6px;padding:2px 7px;font-size:11px;cursor:pointer;flex:none }
+.quote-chart-btn { border:1px solid var(--line);background:var(--hs-bg-surface);color:var(--ink-2);border-radius:6px;padding:2px 7px;font-size:11px;cursor:pointer;flex:none;transition:border-color var(--hs-dur-fast) var(--hs-ease-out),color var(--hs-dur-fast) var(--hs-ease-out) }
 .quote-chart-btn:hover { border-color:var(--accent);color:var(--accent) }
 .run-quote-num { display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap }
 .run-quote-num b { font-size:20px;font-variant-numeric:tabular-nums;white-space:nowrap }
@@ -414,8 +439,29 @@ summary { cursor:pointer;width:fit-content }
 .run-quote-probs { display:flex;flex-wrap:wrap;gap:4px;margin-top:2px }
 .prob-chip { font-size:11px;padding:1px 6px;border-radius:999px;background:var(--hs-bg-inset);color:var(--ink-2);white-space:nowrap }
 .prob-chip.base { background:var(--hs-accent-soft);color:var(--hs-status-warn);font-weight:500 }
+/* 加载骨架：卡片等高，替换原来的单行「正在读取…」文字（DESIGN.md §6.2）。 */
+.skeleton-board { display:grid;gap:12px }
+.sk-card {
+  border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-panel);
+  background:var(--hs-bg-surface);padding:14px 16px;display:grid;gap:10px;
+}
+.sk-line { height:12px;width:100% }
+.sk-line.head { height:15px;width:38%;margin-bottom:2px }
+.sk-line.short { width:56% }
+.sk-grid { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px }
+.sk-cell { height:76px;border-radius:8px }
+.sk-note { display:block;font-size:12px;margin-top:2px }
 /* 基础 4 列规则在媒体查询之后，390 下需要末尾覆盖，避免四张指数卡横向裁切。 */
 @media(max-width:600px) {
   .quote-grid,.forecast-options { grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .sk-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
 }
+/* 运行号入口：行内可点，直开全站执行详情抽屉（§4.6） */
+.run-link {
+  padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--hs-accent-text);
+  cursor:pointer;border-radius:4px;text-decoration:underline;text-underline-offset:3px;
+  text-decoration-color:var(--hs-accent-border);
+}
+.run-link:hover { text-decoration-color:currentColor }
+.run-link:focus-visible { outline:2px solid var(--hs-accent);outline-offset:2px }
 </style>

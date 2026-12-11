@@ -39,39 +39,99 @@ var scheduledTasks = []scheduledTaskSpec{
 	{Code: "data_board_membership", Name: "板块成分（行业与概念）", Group: "data", Category: "data", JobType: "datasource", Cron: "30 7 * * 1", TradingDayOnly: true, Pipeline: "board_membership_sync", LegacyCode: "board_membership_sync", LegacyEnabled: true, Purpose: "同步行业与概念成分及其有效时点。"},
 	{Code: "workbench_collect_daily", Name: "股票/指数/板块日线与 30 分钟线", Group: "data", Category: "data", JobType: "datasource", Cron: "15 17 * * 1-5", TradingDayOnly: true, Pipeline: "daily_market_update", LegacyCode: "daily_data_update", LegacyEnabled: true, HistoricalRun: true, Purpose: "收盘后写入当日与历史缺口行情。"},
 	{Code: "data_market_structure", Name: "市场结构（涨跌停、龙虎榜）", Group: "data", Category: "data", JobType: "datasource", Cron: "10 17 * * 1-5", TradingDayOnly: true, Pipeline: "daily_market_structure", LegacyCode: "daily_market_structure", LegacyEnabled: true, HistoricalRun: true, Purpose: "同步涨跌停、龙虎榜等结构数据集。"},
+	{Code: "data_market_funds", Name: "资金数据（融资、北向成交与 ETF 份额）", Group: "data", Category: "data", JobType: "datasource", Cron: "30 8,17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "采集交易所融资余额、北向总成交额和 ETF 份额。"},
 	{Code: "data_futures_daily", Name: "期货日更（合约、主连、仓单）", Group: "data", Category: "data", JobType: "datasource", Cron: "10 17,18,20 * * 1-5", TradingDayOnly: true, Pipeline: "futures_daily_sync", LegacyCode: "futures_daily_sync", LegacyEnabled: true, HistoricalRun: true, Purpose: "同步期货合约、主连映射、日线与仓单。"},
 	{Code: "workbench_indicators_refresh", Name: "行情指标刷新", Group: "data", Category: "data", JobType: "datasource", Cron: "10 18 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "按真实指标服务重算当日缺指标行情。"},
-	{Code: "data_full_indicators", Name: "全市场指标周度重算", Group: "data", Category: "data", JobType: "datasource", Cron: "30 5 * * 6", Pipeline: "full_market_indicator_refresh", LegacyCode: "weekly_full_market_indicators", LegacyEnabled: true, Purpose: "把全市场日线指标标记为待算，由指标工作器分批重算。"},
+	{Code: "data_full_indicators", Name: "全市场指标周度重算", Group: "data", Category: "data", JobType: "datasource", Cron: "30 5 * * 6", Pipeline: "full_market_indicator_refresh", LegacyCode: "weekly_full_market_indicators", LegacyEnabled: true, Purpose: "重算并持久化全市场股性缓存，日线技术指标按需计算。"},
 	{Code: "data_value_candidate", Name: "价值候选数据（成分、行情、财报、估值）", Group: "data", Category: "data", JobType: "datasource", Cron: "40 6 * * 6", Pipeline: "value_candidate_sync", LegacyCode: "value_candidate_sync", LegacyEnabled: true, Requires: []string{"collect"}, Purpose: "同步价值候选范围的成分、行情、财报、估值与公司行动。"},
 	{Code: "market_news_preopen", Name: "盘前消息采集", Group: "agent", Category: "market", JobType: "analysis", Cron: "45 8 * * 1-5", TradingDayOnly: true, ExpectedBy: "09:20", Requires: []string{"collect"}, Purpose: "开盘前核验公开消息并冻结快照，供盘前调整引用。"},
 	{Code: "market_preopen_adjust", Name: "盘前预期调整", Group: "agent", Category: "market", JobType: "analysis", Cron: "5 9 * * 1-5", TradingDayOnly: true, Deadline: "09:30", ExpectedBy: "09:20", Purpose: "开盘前用盘后预期与已核消息产出盘前版本。"},
 	{Code: "market_postclose_review", Name: "盘后复盘", Group: "agent", Category: "market", JobType: "analysis", Cron: "35 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "对照上一开市日预期与当日盘前调整复盘全天走势。"},
 	{Code: "market_postclose_expectation", Name: "盘后大盘预期", Group: "agent", Category: "market", JobType: "analysis", Cron: "45 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "针对下一开市日给出概率预期与失效条件。"},
 	{Code: "workbench_sector_analysis", Name: "板块分析与筛选", Group: "agent", Category: "sector", JobType: "analysis", Cron: "55 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "按所选子 Agent 独立分析板块并提交候选结论。"},
-	{Code: "workbench_pool_review", Name: "系统关注池每日复核", Group: "agent", Category: "sector", JobType: "analysis", Cron: "20 18 * * 1-5", TradingDayOnly: true, Purpose: "按目标日行情逐来源复核当前关注。"},
-	{Code: "workbench_watch_daily", Name: "自选研究每日复核", Group: "agent", Category: "sector", JobType: "analysis", Cron: "30 18 * * 1-5", TradingDayOnly: true, Purpose: "只跑开启每日复核且数据就绪的自选标的。"},
+	// 主题研究：5 条主题任务 20:00 并行，1 条汇总任务 21:00 兜底；口径见 specs/主题研究/评审说明.md 第 1 节。
+	{Code: "topic_nonferrous", Name: "有色金属主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "铜 / 锂 / 金 / 铝四条并行分支的盘后主题研究，逐标的给 1–100 进场推荐度与四档结论。"},
+	{Code: "topic_steel", Name: "钢铁主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "钢铁行业供需、吨钢利润与三家半锚标的的盘后主题研究。"},
+	{Code: "topic_pv", Name: "光伏设备主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "光伏设备行业与迈为股份（不可交易，仅观察）的盘后主题研究。"},
+	{Code: "topic_livestock", Name: "养殖主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "生猪养殖行业与牧原股份、神农集团的盘后主题研究。"},
+	{Code: "topic_electronics", Name: "消费电子主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "消费电子行业与立讯精密的盘后主题研究。"},
+	{Code: "topic_daily_digest", Name: "主题研究每日汇总与邮件", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 21 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "汇总当日全部主题结论、较前日变化与缺项，落库并发送晚间决策邮件；Barrier 也会提前触发。"},
 	{Code: "ops_private_backup", Name: "私有备份", Group: "ops", Category: "ops", JobType: "worker", Cron: "30 2 * * *", Requires: []string{"export"}, Purpose: "导出完整私有备份并保留校验记录。"},
 	{Code: "workbench_memory_cleanup", Name: "记忆清理建议", Group: "ops", Category: "ops", JobType: "analysis", Cron: "40 18 * * 1-5", TradingDayOnly: true, Purpose: "只生成归档建议与复验提醒，不自动归档。"},
 }
 
-var scheduledTaskByCode = func() map[string]scheduledTaskSpec {
-	out := make(map[string]scheduledTaskSpec, len(scheduledTasks))
-	for _, spec := range scheduledTasks {
+// realtimeTasks are manual-only tasks: no cron, triggered from the realtime page.
+// They reuse the scheduled pipelines with run_mode=realtime and formal=false.
+var realtimeTasks = []scheduledTaskSpec{
+	{Code: "realtime_market_analysis", Name: "盘中大盘分析", Group: "agent", Category: "market", JobType: "analysis", Purpose: "盘中按当前行情复核大盘走势、结构强弱与风险位。"},
+	{Code: "realtime_sector_analysis", Name: "盘中板块分析", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "盘中按当前板块强弱筛选候选板块与个股。"},
+	{Code: "workbench_pool_review", Name: "系统关注池复核", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "按目标日行情逐来源复核当前关注。"},
+	{Code: "workbench_watch_research", Name: "自选研究复核", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "按目标日行情逐标的复核自选研究结论。"},
+	{Code: "workbench_experience_distill", Name: "经验提炼", Group: "agent", Category: "analysis", JobType: "analysis", Purpose: "结合目标日真实行情反推投喂观点的判断逻辑，产出经验新增/合并/冲突/验证提案进入待审核队列。"},
+}
+
+// realtimeTaskByCode indexes the manual-only task catalog.
+var realtimeTaskByCode = func() map[string]scheduledTaskSpec {
+	out := make(map[string]scheduledTaskSpec, len(realtimeTasks))
+	for _, spec := range realtimeTasks {
 		out[spec.Code] = spec
 	}
 	return out
 }()
 
+// allTaskSpecs is the full catalog (scheduled + realtime) used for prompt,
+// agent-binding and agent-option lookups.
+var allTaskSpecs = func() []scheduledTaskSpec {
+	out := make([]scheduledTaskSpec, 0, len(scheduledTasks)+len(realtimeTasks))
+	out = append(out, scheduledTasks...)
+	out = append(out, realtimeTasks...)
+	return out
+}()
+
+var scheduledTaskByCode = func() map[string]scheduledTaskSpec {
+	out := make(map[string]scheduledTaskSpec, len(allTaskSpecs))
+	for _, spec := range allTaskSpecs {
+		out[spec.Code] = spec
+	}
+	return out
+}()
+
+// isRealtimeOnlyTask reports whether a catalog entry is only ever triggered by
+// a user action, so its definition may be enabled without owning a cron.
+func isRealtimeOnlyTask(code string) bool {
+	return code == experienceDistillJobCode
+}
+
+// manualOnlyTaskCodes are catalogued but never registered as cron definitions.
+func isManualOnlyTask(code string) bool {
+	_, ok := realtimeTaskByCode[code]
+	return ok
+}
+
+// manualOnlyCodePlaceholders renders the manual-only task codes as SQL
+// placeholders for a literal IN list (codes are compile-time constants).
+func manualOnlyCodePlaceholders() string {
+	codes := make([]string, 0, len(realtimeTaskByCode))
+	for code := range realtimeTaskByCode {
+		codes = append(codes, "'"+code+"'")
+	}
+	if len(codes) == 0 {
+		return "''"
+	}
+	return strings.Join(codes, ", ")
+}
+
 var manualTaskCodes = map[string]struct{}{
 	"workbench_attention": {}, "workbench_research": {}, "workbench_watch_research": {},
+	"realtime_market_analysis": {}, "realtime_sector_analysis": {},
 }
 
 var ownerResolvedTasks = map[string]struct {
 	Label      string
 	ManagePath string
 }{
-	"workbench_pool_review": {Label: "系统关注池每日复核", ManagePath: "/pool"},
-	"workbench_watch_daily": {Label: "自选研究每日复核", ManagePath: "/watch"},
+	"workbench_pool_review":    {Label: "系统关注池复核", ManagePath: "/pool"},
+	"workbench_watch_research": {Label: "自选研究复核", ManagePath: "/watch"},
 }
 
 var retiredTaskScopes = map[string][]string{
@@ -140,7 +200,33 @@ func scheduledTaskName(code string) string {
 	return code
 }
 
+var taskGroups = map[string]struct{}{
+	"scheduled": {}, "realtime": {}, "data": {}, "ops": {},
+}
+
+// taskGroupOf classifies a catalog entry for GET /api/jobs?group=.
+// scheduled/data/ops follow the spec group; manual-only entries are realtime.
+func taskGroupOf(spec scheduledTaskSpec) string {
+	if isManualOnlyTask(spec.Code) {
+		return "realtime"
+	}
+	switch spec.Group {
+	case "ops":
+		return "ops"
+	case "data":
+		return "data"
+	default:
+		return "scheduled"
+	}
+}
+
 func (a *API) jobsList(_ http.ResponseWriter, r *http.Request) (any, error) {
+	group := strings.TrimSpace(r.URL.Query().Get("group"))
+	if group != "" {
+		if _, ok := taskGroups[group]; !ok {
+			return nil, badRequest("group 只能是 scheduled / realtime / data / ops")
+		}
+	}
 	definitions, err := a.listJobDefinitions(context.Background(), false)
 	if err != nil {
 		return nil, err
@@ -149,8 +235,11 @@ func (a *API) jobsList(_ http.ResponseWriter, r *http.Request) (any, error) {
 	for _, definition := range definitions {
 		byCode[definition.Code] = definition
 	}
-	out := make([]map[string]any, 0, len(scheduledTasks))
-	for _, spec := range scheduledTasks {
+	out := make([]map[string]any, 0, len(allTaskSpecs))
+	for _, spec := range allTaskSpecs {
+		if group != "" && taskGroupOf(spec) != group {
+			continue
+		}
 		definition, registered := byCode[spec.Code]
 		if !registered {
 			definition = syntheticJobDefinition(spec)
@@ -159,12 +248,13 @@ func (a *API) jobsList(_ http.ResponseWriter, r *http.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		view["registered"] = registered
 		if !registered {
+			// Unregistered catalog entries carry no definition row identifiers.
 			view["id"] = nil
 			view["created_at"] = nil
 			view["updated_at"] = nil
 		}
+		view["registered"] = registered
 		out = append(out, view)
 	}
 	return out, nil
@@ -209,10 +299,33 @@ func (a *API) tasksRegister(_ http.ResponseWriter, r *http.Request) (int, any, e
 	created := make([]string, 0)
 	existing := make([]string, 0)
 	err := a.store.OLTP.WithTx(context.Background(), func(tx *sql.Tx) error {
-		for _, spec := range scheduledTasks {
+		for _, spec := range allTaskSpecs {
+			if isManualOnlyTask(spec.Code) {
+				// Manual-only tasks keep a definition row (owner-resolved agent
+				// binding, live lookups) but must never own a cron.
+				now := nowISO()
+				if _, err := tx.ExecContext(context.Background(),
+					`INSERT INTO job_definition
+					   (code, name, cron, job_type, config, enabled, created_at, updated_at, trading_day_only, execution_scope)
+					 VALUES (?, ?, '', ?, '{}', 0, ?, ?, ?, 'global')
+					 ON CONFLICT(code) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at
+					   WHERE job_definition.cron = ''`,
+					spec.Code, spec.Name, spec.JobType, now, now, boolInt(spec.TradingDayOnly),
+				); err != nil {
+					return err
+				}
+				existing = append(existing, spec.Code)
+				continue
+			}
 			config := map[string]any{}
 			if spec.Pipeline != "" {
 				config["pipeline"] = spec.Pipeline
+			}
+			if isRealtimeOnlyTask(spec.Code) {
+				// Realtime-only tasks may register an enabled definition: it is
+				// the 幂等投喂目标 for the experience-distill form and carries no
+				// cron, so the scheduler never picks it up on its own.
+				config["trigger_mode"] = "realtime"
 			}
 			now := nowISO()
 			result, err := tx.ExecContext(context.Background(),
@@ -342,6 +455,9 @@ func (a *API) jobControl(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if !ok {
 		return nil, badRequest("enabled 必须是布尔值")
 	}
+	if enabled && isManualOnlyTask(strings.TrimSpace(r.PathValue("code"))) {
+		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不能开启定时", scheduledTaskName(strings.TrimSpace(r.PathValue("code")))))
+	}
 	base, ok := body["base_updated_at"].(string)
 	if !ok || strings.TrimSpace(base) == "" {
 		return nil, badRequest("base_updated_at 必须是时间字符串")
@@ -392,6 +508,9 @@ func (a *API) jobSchedule(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	code := strings.TrimSpace(r.PathValue("code"))
+	if isManualOnlyTask(code) {
+		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不参与定时排程", scheduledTaskName(code)))
+	}
 	current, err := a.findJobByCode(context.Background(), code)
 	if err != nil {
 		return nil, err
@@ -628,7 +747,7 @@ func (a *API) jobTrigger(_ http.ResponseWriter, r *http.Request) (int, any, erro
 	if definition == nil {
 		return 0, nil, notFound("NOT_FOUND", "未知作业 code："+code)
 	}
-	if a.hooks.TriggerJob == nil {
+	if a.hooks.TriggerJob == nil || (a.hooks.HasHandler != nil && !a.hooks.HasHandler(code)) {
 		return 0, nil, conflict("EXECUTOR_NOT_CONFIGURED", "该任务没有接入真实执行器：拒绝执行")
 	}
 	result, err := a.hooks.TriggerJob(r.Context(), code, input)
@@ -646,6 +765,14 @@ func (a *API) jobPrompt(_ http.ResponseWriter, r *http.Request) (any, error) {
 	definition, err := a.findJobByCode(context.Background(), code)
 	if err != nil {
 		return nil, err
+	}
+	if definition == nil {
+		// Manual-only tasks (realtime) may exist only in the catalog until they
+		// are first triggered, so fall back to the synthetic definition.
+		if spec, ok := scheduledTaskByCode[code]; ok {
+			synthetic := syntheticJobDefinition(spec)
+			definition = &synthetic
+		}
 	}
 	if definition == nil {
 		return nil, notFound("NOT_FOUND", "任务定义不存在")
@@ -846,6 +973,10 @@ func (a *API) jobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Datasource pulls live in data_job_run; agent and ops runs in job_run.
+	if definition.JobType == "datasource" {
+		return a.listDataJobRuns(context.Background(), definition.Code, limit, targetDate)
+	}
 	return a.listJobRuns(context.Background(), definition.ID, limit, targetDate)
 }
 
@@ -864,7 +995,9 @@ func (a *API) allJobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 		}
 	}
 	args := []any{}
-	where := []string{"1 = 1"}
+	// GET /api/job-runs reports job_run only: datasource pulls are served by
+	// GET /api/data-job-runs so both streams keep their own #1 numbering.
+	where := []string{"d.job_type IS NULL OR d.job_type != 'datasource'"}
 	if beforeID != "" {
 		where = append(where, "r.id < ?")
 		args = append(args, beforeID)
@@ -1247,6 +1380,8 @@ func (a *API) scanDefinition(row rowScanner) (*jobDefinition, error) {
 }
 
 func (a *API) listJobDefinitions(ctx context.Context, includeRetired bool) ([]jobDefinition, error) {
+	// Definitions only ever exist for schedulable tasks: manual-only realtime
+	// tasks are served from the catalog with synthetic definitions instead.
 	rows, err := a.store.OLTP.Reader.QueryContext(ctx,
 		`SELECT id, code, name, cron, job_type, config, enabled, created_at, updated_at,
 		        prompt_id, purpose, phase, priority, strategy_code, agent_role, trading_day_only, execution_scope
@@ -1287,7 +1422,13 @@ func jobBaseView(definition *jobDefinition) map[string]any {
 
 func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (map[string]any, error) {
 	view := jobBaseView(&definition)
-	latest, err := a.latestRunSummary(ctx, definition.ID)
+	var latest any
+	var err error
+	if definition.JobType == "datasource" {
+		latest, err = a.latestDataRunSummary(ctx, definition.Code)
+	} else {
+		latest, err = a.latestRunSummary(ctx, definition.ID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1312,20 +1453,43 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 	view["upcoming"] = upcoming
 	view["schedule_text"] = describeCron(definition.Cron, definition.TradingDayOnly, definition.JobType)
 	view["group"] = jobGroup(definition.JobType)
+	fallbackGroup := "agent"
+	if definition.JobType == "datasource" {
+		fallbackGroup = "data"
+	} else if definition.JobType == "worker" {
+		fallbackGroup = "ops"
+	}
+	view["task_group"] = taskGroupOf(scheduledTaskSpec{Code: definition.Code, JobType: definition.JobType, Group: fallbackGroup})
 	view["unsupported"] = false
 	if spec, ok := scheduledTaskByCode[definition.Code]; ok {
+		if isManualOnlyTask(spec.Code) {
+			view["schedule_text"] = "手动触发（无定时）"
+			view["next_run"] = nil
+			view["upcoming"] = []any{}
+		}
+		view["task_group"] = taskGroupOf(spec)
 		view["group"] = spec.Group
 		view["category"] = spec.Category
 		view["deadline"] = nilIfEmpty(spec.Deadline)
 		view["expected_by"] = nilIfEmpty(spec.ExpectedBy)
 		view["registered"] = true
-		view["executor"] = "ready"
-		view["historical_run"] = spec.HistoricalRun
-		executorState := "wired"
-		if latestRun, ok := latest.(map[string]any); ok && latestRun["status"] != nil && latestRun["status"] != "success" {
-			executorState = "wired_unverified"
+		wired := true
+		if a.hooks.HasHandler != nil {
+			wired = a.hooks.HasHandler(definition.Code)
 		}
-		view["executor_state"] = executorState
+		if wired {
+			view["executor"] = "ready"
+			executorState := "wired"
+			if latestRun, ok := latest.(map[string]any); ok && latestRun["status"] != nil && latestRun["status"] != "success" {
+				executorState = "wired_unverified"
+			}
+			view["executor_state"] = executorState
+		} else {
+			view["executor"] = "unwired"
+			view["executor_state"] = "unwired"
+		}
+		view["historical_run"] = spec.HistoricalRun
+		view["manual_only"] = isManualOnlyTask(spec.Code)
 		view["run_capability"] = runCapability(spec)
 		requires := spec.Requires
 		if requires == nil {
@@ -1334,9 +1498,22 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 		view["requires"] = requires
 		view["legacy_code"] = nilIfEmpty(spec.LegacyCode)
 		view["legacy_enabled"] = spec.LegacyEnabled
-		view["depends_on"] = []any{}
-		view["dependencies_ready"] = true
-		view["dependency_gaps"] = []any{}
+		dependsOn := []any{}
+		depsReady := true
+		depGaps := []any{}
+		if a.hooks.CheckDeps != nil {
+			ready, deps, gaps := a.hooks.CheckDeps(ctx, definition.Code, time.Now().In(shanghaiLocation()).Format("2006-01-02"))
+			depsReady = ready
+			for _, d := range deps {
+				dependsOn = append(dependsOn, d)
+			}
+			for _, g := range gaps {
+				depGaps = append(depGaps, g)
+			}
+		}
+		view["depends_on"] = dependsOn
+		view["dependencies_ready"] = depsReady
+		view["dependency_gaps"] = depGaps
 		view["congestion_note"] = nil
 		view["plan_is_estimate"] = false
 	} else {
@@ -1364,6 +1541,28 @@ func runCapability(spec scheduledTaskSpec) string {
 		return "collect"
 	}
 	return "plan"
+}
+
+// latestDataRunSummary reports the newest data_job_run of a datasource task.
+func (a *API) latestDataRunSummary(ctx context.Context, jobCode string) (any, error) {
+	var id int64
+	var targetDate, status, scheduledFor, startedAt, finishedAt sql.NullString
+	var attemptCount sql.NullInt64
+	err := a.store.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT id, target_date, status, attempt_count, scheduled_for, started_at, finished_at
+		   FROM data_job_run WHERE job_code = ? ORDER BY id DESC LIMIT 1`, jobCode,
+	).Scan(&id, &targetDate, &status, &attemptCount, &scheduledFor, &startedAt, &finishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"id": idString(id), "target_date": targetDate.String, "status": status.String,
+		"attempt_count": attemptCount.Int64, "scheduled_for": nullString(scheduledFor),
+		"started_at": nullString(startedAt), "finished_at": nullString(finishedAt), "data_gaps": []any{},
+	}, nil
 }
 
 func (a *API) latestRunSummary(ctx context.Context, jobID int64) (any, error) {

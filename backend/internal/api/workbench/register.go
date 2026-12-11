@@ -85,4 +85,11 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
 	mux.HandleFunc("POST /api/workbench/attention/change", httpserver.WrapStatus(w.attentionChange))
 	mux.HandleFunc("GET /api/workbench/attention/{objectType}/{code}", httpserver.Wrap(w.attentionDetail))
 	mux.HandleFunc("GET /api/workbench/attention/{objectType}/{code}/history", httpserver.Wrap(w.attentionHistoryRoute))
+
+	// 主题研究：列表、单主题详情、手动触发与当日汇总简报。
+	// digest 是静态段，Go 1.22 的 ServeMux 优先匹配更具体的模式。
+	mux.HandleFunc("GET /api/workbench/topics", httpserver.Wrap(w.topicsList))
+	mux.HandleFunc("GET /api/workbench/topics/digest", httpserver.Wrap(w.topicsDigest))
+	mux.HandleFunc("GET /api/workbench/topics/{code}", httpserver.Wrap(w.topicsDetail))
+	mux.HandleFunc("POST /api/workbench/topics/{code}/run", httpserver.WrapStatus(w.topicsRun))
 }

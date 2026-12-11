@@ -275,6 +275,7 @@ watch(
   },
 );
 watch(() => props.target?.code, () => {
+  bars.value = [];
   if (props.open) void load();
 });
 watch(range, () => {
@@ -361,7 +362,7 @@ onBeforeUnmount(() => close());
         </div>
 
         <div class="drawer-body">
-          <div v-if="loading" class="empty-box">正在读取库内行情…</div>
+          <div v-if="loading && bars.length === 0" class="empty-box">正在读取库内行情…</div>
           <div v-else-if="error" class="empty-box">
             {{ error }}
             <button class="btn ghost" style="margin-left: 8px" @click="load">重新读取</button>

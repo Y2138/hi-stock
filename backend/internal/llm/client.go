@@ -21,7 +21,7 @@ type ModelConfig struct {
 	ProviderID    int64
 	ProviderKey   string
 	ProviderName  string
-	APIProtocol   string // "openai" | "anthropic" (and compatible variants)
+	APIProtocol   string // "openai" | "openai-completions" | "openai-responses" | "anthropic" | "anthropic-messages"
 	BaseURL       string
 	APIKey        string `json:"-"`
 	ModelID       int64
@@ -64,14 +64,60 @@ type ChatResponse struct {
 	Usage        Usage      `json:"usage"`
 }
 
-// Client is a lightweight HTTP client speaking both OpenAI Chat Completions and Anthropic Messages.
+type ChatOptions struct {
+	MaxTokens   int
+	Temperature *float64
+	NoRetry     bool
+	ForceTool   string
+}
+
+var (
+	errProviderConnection = errors.New("model provider connection failed")
+	// FallbackModelKeys mirrors the Node.js runtime fallback priority.
+	FallbackModelKeys = []string{"glm-5.3", "GLM-5.3-Flash"}
+)
+
+// HTTPError captures upstream HTTP failure codes without leaking API keys.
+type HTTPError struct {
+	Protocol    string
+	StatusCode  int
+	unsupported bool
+}
+
+func (e *HTTPError) Error() string {
+	if e.StatusCode == http.StatusPaymentRequired {
+		return "模型厂商余额不足（HTTP 402），请充值后手动重新运行；本次不自动重试"
+	}
+	return fmt.Sprintf("%s HTTP %d", e.Protocol, e.StatusCode)
+}
+
+// InsufficientBalanceMessage returns a user-facing Chinese hint when the error
+// indicates HTTP 402 or insufficient provider balance, or empty string otherwise.
+func InsufficientBalanceMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusPaymentRequired {
+		return "模型厂商余额不足（HTTP 402），请充值后手动重新运行；本次不自动重试"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "http 402") || strings.Contains(msg, "insufficient_balance") ||
+		strings.Contains(msg, "insufficient balance") || strings.Contains(msg, "余额不足") {
+		return "模型厂商余额不足（HTTP 402），请充值后手动重新运行；本次不自动重试"
+	}
+	return ""
+}
+
+// Client is a lightweight HTTP client speaking OpenAI Chat Completions,
+// OpenAI Responses, and Anthropic Messages protocols.
 type Client struct {
 	HTTP *http.Client
 }
 
 func NewClient(timeout time.Duration) *Client {
 	if timeout <= 0 {
-		timeout = 120 * time.Second
+		timeout = 30 * time.Minute
 	}
 	return &Client{HTTP: &http.Client{Timeout: timeout}}
 }
@@ -85,27 +131,30 @@ func ResolveActiveModel(ctx context.Context, store *storage.Store, modelID int64
 		}
 	}
 	var cfg ModelConfig
-	var reasoning int
+	var reasoning, providerEnabled, modelEnabled int
 	var ctxWin, maxTok sql.NullInt64
 	var apiKey sql.NullString
 	err := store.OLTP.Reader.QueryRowContext(ctx, `
 		SELECT p.id, COALESCE(p.provider_key,''), COALESCE(p.name,''), COALESCE(p.api_protocol,'openai'),
-		       COALESCE(p.base_url,''), p.api_key,
+		       COALESCE(p.base_url,''), p.api_key, COALESCE(p.enabled, 1),
 		       m.id, COALESCE(m.model_key,''), COALESCE(m.name,''),
-		       m.context_window, m.max_tokens, COALESCE(m.reasoning, 0)
+		       m.context_window, m.max_tokens, COALESCE(m.reasoning, 0), COALESCE(m.enabled, 1)
 		FROM llm_model m
 		JOIN llm_provider p ON p.id = m.provider_id
 		WHERE m.id = ?
 	`, modelID).Scan(
 		&cfg.ProviderID, &cfg.ProviderKey, &cfg.ProviderName, &cfg.APIProtocol,
-		&cfg.BaseURL, &apiKey,
+		&cfg.BaseURL, &apiKey, &providerEnabled,
 		&cfg.ModelID, &cfg.ModelKey, &cfg.ModelName,
-		&ctxWin, &maxTok, &reasoning,
+		&ctxWin, &maxTok, &reasoning, &modelEnabled,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("load model %d: %w", modelID, err)
 	}
-	cfg.APIKey = apiKey.String
+	if providerEnabled == 0 || modelEnabled == 0 {
+		return nil, errors.New("当前模型或模型厂商已停用，请在设置页重新选择")
+	}
+	cfg.APIKey = strings.TrimSpace(apiKey.String)
 	cfg.ContextWindow = int(ctxWin.Int64)
 	cfg.MaxTokens = int(maxTok.Int64)
 	if cfg.MaxTokens <= 0 {
@@ -115,22 +164,135 @@ func ResolveActiveModel(ctx context.Context, store *storage.Store, modelID int64
 	return &cfg, nil
 }
 
-// Chat executes one model turn using the provider's configured wire protocol.
-func (c *Client) Chat(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec) (*ChatResponse, error) {
-	if cfg == nil {
-		return nil, errors.New("llm: nil model config")
+// ResolveFallbackModel resolves the first enabled fallback model with a configured
+// API key from FallbackModelKeys, skipping primaryModelKey. Returns (nil, nil) if none is available.
+func ResolveFallbackModel(ctx context.Context, store *storage.Store, primaryModelKey string) (*ModelConfig, error) {
+	if store == nil || store.OLTP == nil || store.OLTP.Reader == nil {
+		return nil, nil
 	}
-	if strings.TrimSpace(cfg.BaseURL) == "" {
-		return nil, errors.New("llm: empty base_url")
+	for _, key := range FallbackModelKeys {
+		if key == primaryModelKey {
+			continue
+		}
+		var modelID int64
+		err := store.OLTP.Reader.QueryRowContext(ctx, `
+			SELECT m.id
+			FROM llm_model m
+			JOIN llm_provider p ON p.id = m.provider_id
+			WHERE m.model_key = ? AND COALESCE(m.enabled, 1) <> 0 AND COALESCE(p.enabled, 1) <> 0
+			  AND trim(COALESCE(p.api_key, '')) <> ''
+			LIMIT 1
+		`, key).Scan(&modelID)
+		if err != nil {
+			continue
+		}
+		cfg, err := ResolveActiveModel(ctx, store, modelID)
+		if err == nil && cfg != nil && strings.TrimSpace(cfg.APIKey) != "" {
+			return cfg, nil
+		}
 	}
-	proto := strings.ToLower(strings.TrimSpace(cfg.APIProtocol))
-	if strings.Contains(proto, "anthropic") {
-		return c.chatAnthropic(ctx, cfg, messages, tools)
-	}
-	return c.chatOpenAI(ctx, cfg, messages, tools)
+	return nil, nil
 }
 
-func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec) (*ChatResponse, error) {
+// Chat executes one model turn using the provider's configured wire protocol.
+func (c *Client) Chat(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec) (*ChatResponse, error) {
+	return c.ChatWithOptions(ctx, cfg, messages, tools, ChatOptions{})
+}
+
+// ChatWithOptions executes one model turn with optional overrides and transient retry.
+func (c *Client) ChatWithOptions(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
+	if cfg == nil {
+		return nil, errors.New("nil model config")
+	}
+	if strings.TrimSpace(cfg.BaseURL) == "" {
+		return nil, errors.New("model base_url is empty")
+	}
+	maxAttempts := 3
+	if opts.NoRetry {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 1200 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		resp, err := c.chatOnce(ctx, cfg, messages, tools, opts)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !isRetryableErr(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	client := http.Client{}
+	if c.HTTP != nil {
+		client = *c.HTTP
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		if req.Context().Err() != nil {
+			return nil, req.Context().Err()
+		}
+		if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, errProviderConnection
+	}
+	return resp, nil
+}
+
+func (c *Client) chatOnce(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
+	proto := strings.ToLower(strings.TrimSpace(cfg.APIProtocol))
+	switch {
+	case strings.Contains(proto, "anthropic"):
+		return c.chatAnthropic(ctx, cfg, messages, tools, opts)
+	case strings.Contains(proto, "responses"):
+		return c.chatOpenAIResponses(ctx, cfg, messages, tools, opts)
+	default:
+		return c.chatOpenAI(ctx, cfg, messages, tools, opts)
+	}
+}
+
+func isRetryableErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, errProviderConnection) {
+		return true
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusTooManyRequests ||
+			httpErr.StatusCode == http.StatusInternalServerError ||
+			httpErr.StatusCode == http.StatusBadGateway ||
+			httpErr.StatusCode == http.StatusServiceUnavailable ||
+			httpErr.StatusCode == http.StatusGatewayTimeout
+	}
+	return false
+}
+
+func resolveMaxTokens(cfg *ModelConfig, opts ChatOptions) int {
+	if opts.MaxTokens > 0 {
+		return opts.MaxTokens
+	}
+	if cfg.MaxTokens > 0 {
+		return cfg.MaxTokens
+	}
+	return 4096
+}
+
+func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
 	endpoint := strings.TrimRight(cfg.BaseURL, "/")
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
 		endpoint += "/chat/completions"
@@ -138,9 +300,9 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 
 	wireMsgs := make([]map[string]any, 0, len(messages))
 	for _, m := range messages {
-		entry := map[string]any{"role": m.Role, "content": m.Content}
+		obj := map[string]any{"role": m.Role, "content": m.Content}
 		if m.ToolCallID != "" {
-			entry["tool_call_id"] = m.ToolCallID
+			obj["tool_call_id"] = m.ToolCallID
 		}
 		if len(m.ToolCalls) > 0 {
 			tcs := make([]map[string]any, 0, len(m.ToolCalls))
@@ -154,17 +316,18 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 					},
 				})
 			}
-			entry["tool_calls"] = tcs
+			obj["tool_calls"] = tcs
 		}
-		wireMsgs = append(wireMsgs, entry)
+		wireMsgs = append(wireMsgs, obj)
 	}
 
 	payload := map[string]any{
-		"model":    cfg.ModelKey,
-		"messages": wireMsgs,
+		"model":      cfg.ModelKey,
+		"messages":   wireMsgs,
+		"max_tokens": resolveMaxTokens(cfg, opts),
 	}
-	if cfg.MaxTokens > 0 {
-		payload["max_tokens"] = cfg.MaxTokens
+	if opts.Temperature != nil {
+		payload["temperature"] = *opts.Temperature
 	}
 	if len(tools) > 0 {
 		wireTools := make([]map[string]any, 0, len(tools))
@@ -179,6 +342,9 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 			})
 		}
 		payload["tools"] = wireTools
+		if opts.ForceTool != "" {
+			payload["tool_choice"] = map[string]any{"type": "function", "function": map[string]string{"name": opts.ForceTool}}
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -187,30 +353,32 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid model endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("openai request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("openai HTTP %d: %s", resp.StatusCode, sanitizeErrBody(raw))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{Protocol: "openai", StatusCode: resp.StatusCode, unsupported: unsupportedModel(raw)}
 	}
 
 	var parsed struct {
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []struct {
 					ID       string `json:"id"`
+					Type     string `json:"type"`
 					Function struct {
 						Name      string `json:"name"`
 						Arguments string `json:"arguments"`
@@ -227,8 +395,12 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 		return nil, errors.New("openai response contained no choices")
 	}
 	ch := parsed.Choices[0]
+	content := ch.Message.Content
+	if strings.TrimSpace(content) == "" && strings.TrimSpace(ch.Message.ReasoningContent) != "" {
+		content = ch.Message.ReasoningContent
+	}
 	out := &ChatResponse{
-		Content:      ch.Message.Content,
+		Content:      content,
 		FinishReason: ch.FinishReason,
 		Usage:        parsed.Usage,
 	}
@@ -242,7 +414,174 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 	return out, nil
 }
 
-func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec) (*ChatResponse, error) {
+func (c *Client) chatOpenAIResponses(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
+	endpoint := strings.TrimRight(cfg.BaseURL, "/")
+	if !strings.HasSuffix(endpoint, "/responses") {
+		endpoint += "/responses"
+	}
+
+	var instructions []string
+	inputItems := make([]map[string]any, 0, len(messages))
+	for _, m := range messages {
+		switch m.Role {
+		case "system":
+			if strings.TrimSpace(m.Content) != "" {
+				instructions = append(instructions, m.Content)
+			}
+		case "tool":
+			inputItems = append(inputItems, map[string]any{
+				"type":    "function_call_output",
+				"call_id": m.ToolCallID,
+				"output":  m.Content,
+			})
+		case "assistant":
+			if strings.TrimSpace(m.Content) != "" {
+				inputItems = append(inputItems, map[string]any{
+					"role":    "assistant",
+					"content": m.Content,
+				})
+			}
+			for _, tc := range m.ToolCalls {
+				inputItems = append(inputItems, map[string]any{
+					"type":      "function_call",
+					"call_id":   tc.ID,
+					"name":      tc.Name,
+					"arguments": tc.Arguments,
+				})
+			}
+		default:
+			inputItems = append(inputItems, map[string]any{
+				"role":    m.Role,
+				"content": m.Content,
+			})
+		}
+	}
+
+	payload := map[string]any{
+		"model":             cfg.ModelKey,
+		"input":             inputItems,
+		"max_output_tokens": resolveMaxTokens(cfg, opts),
+	}
+	// The BigModel Responses API defaults to maximum reasoning effort even on
+	// models configured without reasoning. Reserve the output for the requested
+	// submission when the operator has not enabled reasoning.
+	if cfg.ProviderKey == "bigmodel" && !cfg.Reasoning && opts.ForceTool != "" {
+		payload["reasoning"] = map[string]string{"effort": "none"}
+	}
+	if len(instructions) > 0 {
+		payload["instructions"] = strings.Join(instructions, "\n\n")
+	}
+	if opts.Temperature != nil {
+		payload["temperature"] = *opts.Temperature
+	}
+	if len(tools) > 0 {
+		wireTools := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			wireTools = append(wireTools, map[string]any{
+				"type":        "function",
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  t.Parameters,
+			})
+		}
+		payload["tools"] = wireTools
+		if opts.ForceTool != "" {
+			payload["tool_choice"] = map[string]any{"type": "function", "name": opts.ForceTool}
+		}
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, errors.New("invalid model endpoint")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, fmt.Errorf("openai-responses request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{Protocol: "openai-responses", StatusCode: resp.StatusCode, unsupported: unsupportedModel(raw)}
+	}
+
+	var parsed struct {
+		Status     string `json:"status"`
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Type      string `json:"type"`
+			CallID    string `json:"call_id"`
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+			Content   []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+		Usage struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+			TotalTokens  int `json:"total_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("decode openai-responses response: %w", err)
+	}
+
+	out := &ChatResponse{
+		FinishReason: parsed.Status,
+		Usage: Usage{
+			PromptTokens:     parsed.Usage.InputTokens,
+			CompletionTokens: parsed.Usage.OutputTokens,
+			TotalTokens:      parsed.Usage.TotalTokens,
+		},
+	}
+	if out.Usage.TotalTokens == 0 {
+		out.Usage.TotalTokens = out.Usage.PromptTokens + out.Usage.CompletionTokens
+	}
+	var textParts []string
+	for _, item := range parsed.Output {
+		switch item.Type {
+		case "message":
+			for _, cPart := range item.Content {
+				if (cPart.Type == "output_text" || cPart.Type == "text") && cPart.Text != "" {
+					textParts = append(textParts, cPart.Text)
+				}
+			}
+		case "function_call":
+			callID := item.CallID
+			if callID == "" {
+				callID = item.ID
+			}
+			args := item.Arguments
+			if strings.TrimSpace(args) == "" {
+				args = "{}"
+			}
+			out.ToolCalls = append(out.ToolCalls, ToolCall{
+				ID:        callID,
+				Name:      item.Name,
+				Arguments: args,
+			})
+		}
+	}
+	if len(textParts) > 0 {
+		out.Content = strings.Join(textParts, "\n")
+	} else {
+		out.Content = parsed.OutputText
+	}
+	return out, nil
+}
+
+func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
 	endpoint := strings.TrimRight(cfg.BaseURL, "/")
 	if !strings.HasSuffix(endpoint, "/messages") {
 		if strings.HasSuffix(endpoint, "/v1") {
@@ -294,14 +633,13 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 		}
 	}
 
-	maxTok := cfg.MaxTokens
-	if maxTok <= 0 {
-		maxTok = 4096
-	}
 	payload := map[string]any{
 		"model":      cfg.ModelKey,
-		"max_tokens": maxTok,
+		"max_tokens": resolveMaxTokens(cfg, opts),
 		"messages":   wireMsgs,
+	}
+	if opts.Temperature != nil {
+		payload["temperature"] = *opts.Temperature
 	}
 	if len(sysParts) > 0 {
 		payload["system"] = strings.Join(sysParts, "\n\n")
@@ -316,6 +654,9 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 			})
 		}
 		payload["tools"] = wireTools
+		if opts.ForceTool != "" {
+			payload["tool_choice"] = map[string]any{"type": "tool", "name": opts.ForceTool}
+		}
 	}
 
 	bodyBytes, err := json.Marshal(payload)
@@ -324,7 +665,7 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("invalid model endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
@@ -332,14 +673,14 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 		req.Header.Set("x-api-key", cfg.APIKey)
 	}
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("anthropic request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("anthropic HTTP %d: %s", resp.StatusCode, sanitizeErrBody(raw))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{Protocol: "anthropic", StatusCode: resp.StatusCode, unsupported: unsupportedModel(raw)}
 	}
 
 	var parsed struct {
@@ -388,10 +729,7 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 	return out, nil
 }
 
-func sanitizeErrBody(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	if len(s) > 400 {
-		s = s[:400] + "..."
-	}
-	return s
+func unsupportedModel(raw []byte) bool {
+	text := strings.ToLower(string(raw))
+	return strings.Contains(text, "model") || strings.Contains(text, "unsupported") || strings.Contains(text, "invalid_request")
 }

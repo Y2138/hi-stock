@@ -23,9 +23,12 @@ import (
 
 // Hooks connects the HTTP layer to the real scheduler and Agent runtime.
 type Hooks struct {
-	TriggerJob   func(ctx context.Context, code string, input map[string]any) (any, error)
-	RunAgentTask func(ctx context.Context, taskID int64) (any, error)
-	SnapshotDir  string
+	TriggerJob     func(ctx context.Context, code string, input map[string]any) (any, error)
+	HasHandler     func(code string) bool
+	CheckDeps      func(ctx context.Context, code, targetDate string) (ready bool, deps []string, gaps []string)
+	RunAgentTask   func(ctx context.Context, taskID int64, date string, force bool) (any, error)
+	RetryAgentTask func(ctx context.Context, runID int64) (any, error)
+	SnapshotDir    string
 }
 
 type API struct {
@@ -42,7 +45,7 @@ type queryer interface {
 }
 
 // Register mounts every operational API route on mux.
-func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) {
+func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) *API {
 	api := &API{store: store, hooks: hooks}
 
 	mux.HandleFunc("GET /api/agents/options", httpserver.Wrap(api.agentOptions))
@@ -74,6 +77,16 @@ func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) {
 	mux.HandleFunc("GET /api/memory/{id}", httpserver.Wrap(api.memoryDetail))
 	mux.HandleFunc("POST /api/memory/archive", httpserver.Wrap(api.memoryArchive))
 
+	// 经验管理：与旧 /api/memory/* 并行挂载，旧路由保持完全可用。
+	// 口径见 specs/经验管理与Agent进化闭环/评审说明.md §4。
+	mux.HandleFunc("GET /api/ops/experiences", httpserver.Wrap(api.experiencesList))
+	mux.HandleFunc("POST /api/ops/experiences/distill", httpserver.WrapStatus(api.experienceDistill))
+	mux.HandleFunc("GET /api/ops/experiences/proposals", httpserver.Wrap(api.experienceProposalsList))
+	mux.HandleFunc("POST /api/ops/experiences/proposals/{id}/approve", httpserver.Wrap(api.experienceApprove))
+	mux.HandleFunc("POST /api/ops/experiences/proposals/{id}/reject", httpserver.Wrap(api.experienceReject))
+	// 旧 /api/ops/memory/* 前缀（前端经验管理页读取单条详情与状态变更）。
+	mux.HandleFunc("GET /api/ops/memory/{id}", httpserver.Wrap(api.memoryDetail))
+
 	mux.HandleFunc("GET /api/jobs", httpserver.Wrap(api.jobsList))
 	mux.HandleFunc("GET /api/jobs/legacy", httpserver.Wrap(api.jobsLegacy))
 	mux.HandleFunc("POST /api/tasks/register", httpserver.WrapStatus(api.tasksRegister))
@@ -87,6 +100,8 @@ func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) {
 	mux.HandleFunc("GET /api/jobs/{code}/runs", httpserver.Wrap(api.jobRuns))
 	mux.HandleFunc("GET /api/jobs/{code}/outputs", httpserver.Wrap(api.jobOutputs))
 	mux.HandleFunc("GET /api/job-runs", httpserver.Wrap(api.allJobRuns))
+	mux.HandleFunc("GET /api/data-job-runs", httpserver.Wrap(api.dataJobRuns))
+	mux.HandleFunc("GET /api/data-job-runs/{id}", httpserver.Wrap(api.dataJobRunDetail))
 	mux.HandleFunc("GET /api/job-runs/{id}", httpserver.Wrap(api.jobRunDetail))
 	mux.HandleFunc("GET /api/job-runs/{id}/timeline", httpserver.Wrap(api.jobRunTimeline))
 	mux.HandleFunc("GET /api/job-outputs/{id}", httpserver.Wrap(api.jobOutputDetail))
@@ -94,6 +109,11 @@ func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) {
 	mux.HandleFunc("GET /api/volume/snapshots", httpserver.Wrap(api.volumeSnapshots))
 	mux.HandleFunc("POST /api/volume/export", httpserver.WrapStatus(api.volumeExport))
 	mux.HandleFunc("POST /api/volume/restore", httpserver.Wrap(api.volumeRestore))
+
+	// 本机 Agent 只读数据探索接口（DuckDB + SQLite，屏蔽敏感配置表）。
+	mux.HandleFunc("GET /api/agent/schema", httpserver.Wrap(api.agentDataSchema))
+	mux.HandleFunc("POST /api/agent/query", httpserver.Wrap(api.agentDataQuery))
+	return api
 }
 
 func nowISO() string {

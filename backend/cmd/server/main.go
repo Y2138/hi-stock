@@ -20,7 +20,9 @@ import (
 	"hi-stock/backend/internal/api/market"
 	"hi-stock/backend/internal/api/ops"
 	"hi-stock/backend/internal/api/workbench"
+	"hi-stock/backend/internal/executor"
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
@@ -35,6 +37,7 @@ func main() {
 	staticDir := flag.String("static", defaultStatic, "built Vue 3 SPA static directory")
 	enableCron := flag.Bool("cron", envBool("WORKBENCH_SCHEDULER", true), "enable background cron scheduler")
 	checkOnly := flag.Bool("check", false, "run storage and static asset preflight check and exit")
+	resetTasks := flag.Bool("reset-tasks", false, "clear task run records (job_run, data_job_run, outputs, timeline, readiness, submissions) and restart run numbering at #1, then exit")
 	flag.Parse()
 
 	allowContainerBind := envBool("HISTOCK_ALLOW_CONTAINER_BIND", false)
@@ -69,11 +72,15 @@ func main() {
 		}
 	}()
 
-	sched := scheduler.New(store)
-	if *enableCron {
-		sched.Start(ctx)
-		defer sched.Stop()
+	if *resetTasks {
+		if err := runResetTasks(ctx, absData); err != nil {
+			log.Fatalf("reset task runs failed: %v", err)
+		}
+		return
 	}
+
+	sched := scheduler.New(store)
+	defer sched.Stop()
 
 	triggerFn := func(ctx context.Context, code string, input map[string]any) (any, error) {
 		return sched.Trigger(ctx, code, input)
@@ -81,11 +88,81 @@ func main() {
 
 	mux := http.NewServeMux()
 	market.Register(mux, store)
-	workbench.Register(mux, store, triggerFn)
-	ops.Register(mux, store, ops.Hooks{
-		TriggerJob:  triggerFn,
+	watch := executor.NewWatchExecutors(store, sched)
+	workbench.Register(mux, store, executor.WorkbenchTrigger(sched, watch))
+	tasks := executor.NewAgentTasks(store)
+	defer tasks.Close()
+	opsAPI := ops.Register(mux, store, ops.Hooks{
+		RunAgentTask:   tasks.Run,
+		RetryAgentTask: tasks.Retry,
+		TriggerJob: func(ctx context.Context, code string, input map[string]any) (any, error) {
+			input["async"] = true
+			return triggerFn(ctx, code, input)
+		},
+		HasHandler: sched.HasHandler,
+		CheckDeps: func(ctx context.Context, code, day string) (bool, []string, []string) {
+			ready, gaps := sched.CheckDependencies(ctx, code, day)
+			return ready, sched.DependenciesFor(code), gaps
+		},
 		SnapshotDir: filepath.Join(absData, "snapshots"),
 	})
+	sched.Register("data_market_catalog", executor.NewMarketCatalogHandler(store))
+	sched.Register("data_board_membership", executor.NewBoardMembershipHandler(store))
+	sched.Register("workbench_collect_daily", executor.NewDailyCollectionHandler(store))
+	sched.Register("data_market_funds", executor.NewMarketFundsHandler(store))
+	sched.Register("data_market_structure", executor.NewMarketStructureHandler(store))
+	sched.Register("data_futures_daily", executor.NewFuturesDailyHandler(store))
+	sched.Register("workbench_indicators_refresh", executor.IndicatorsRefresh(store))
+	sched.Register("data_full_indicators", executor.FullIndicators(store))
+	sched.Register("data_value_candidate", executor.NewValueCandidateHandler(store))
+	sched.Register("ops_private_backup", executor.PrivateBackup(opsAPI.ExportVerifiedSnapshot))
+	sched.Register("workbench_memory_cleanup", executor.MemoryCleanup(store))
+	sched.Register("workbench_sector_analysis", executor.NewSectorAnalysisHandler(store))
+	sched.Register("workbench_pool_review", executor.NewPoolReviewHandler(store))
+	sched.Register("workbench_watch_daily", watch.Daily)
+	sched.Register("workbench_watch_research", watch.Research)
+	sched.Register("workbench_experience_distill", executor.ExperienceDistill(store))
+
+	// 主题研究：2 个内置 Agent 与 6 条任务定义都在每次启动时幂等补齐，
+	// 汇总邮件复用系统已配置的 SMTP 与默认收件人。
+	if err := executor.EnsureTopicJobDefinitions(ctx, store); err != nil {
+		log.Printf("seed topic job definitions failed: %v", err)
+	}
+	llm.TopicDigestMailer = scheduler.SendTopicDigestEmail
+	sched.Register(executor.TopicNonferrousJobCode, executor.NewTopicResearchHandler(store))
+	sched.Register(executor.TopicSteelJobCode, executor.NewTopicResearchHandler(store))
+	sched.Register(executor.TopicPVJobCode, executor.NewTopicResearchHandler(store))
+	sched.Register(executor.TopicLivestockJobCode, executor.NewTopicResearchHandler(store))
+	sched.Register(executor.TopicElectronicsJobCode, executor.NewTopicResearchHandler(store))
+	sched.Register(executor.TopicDailyDigestJobCode, executor.NewTopicDigestHandler(store))
+	// The 经验提炼 form needs an enabled definition row before it can feed a
+	// viewpoint; seed it on every boot so both an empty库 and an existing
+	// oltp.db upgrade get it without a manual "register tasks" click.
+	if err := executor.EnsureJobDefinitions(ctx, store, executor.ExperienceDistillSeed()); err != nil {
+		log.Printf("seed job definitions failed: %v", err)
+	}
+	marketHandlers := executor.NewMarketAnalysisHandlers(store)
+	for code, handler := range marketHandlers {
+		sched.Register(code, handler)
+	}
+	// Realtime tasks share the scheduled pipelines: the wrapped handler only
+	// changes the data mode (run_mode=realtime) and never publishes formally.
+	registerRealtimeHandlers(sched, marketHandlers, executor.NewSectorAnalysisHandler(store))
+	sched.SetOnComplete(func(ctx context.Context, code string, runID int64, day, status, _ string, input map[string]any) {
+		executor.NotifyPublishedConclusion(ctx, store, code, runID, day, status)
+		if err := executor.NotifyScheduledIssue(ctx, store, code, runID, day, status, input); err != nil {
+			log.Printf("notification enqueue failed for run %d", runID)
+		}
+		// Barrier 汇合：主题任务终态后检查当日 5 个主题是否全部到达，全部到达
+		// 且当日尚未汇总时提前触发 topic_daily_digest。
+		sched.OnTopicRunComplete(ctx, code, runID, day, status)
+	})
+	if *enableCron {
+		sched.Start(ctx)
+		notifications := scheduler.NewNotificationWorker(store)
+		notifications.Start(ctx)
+		defer notifications.Stop()
+	}
 
 	if absStatic != "" {
 		if _, err := os.Stat(filepath.Join(absStatic, "index.html")); err == nil {
@@ -124,6 +201,59 @@ func main() {
 		log.Fatalf("listen error: %v", err)
 	}
 	fmt.Println("hi-stock Go server stopped cleanly.")
+}
+
+// registerRealtimeHandlers wires the manual-only realtime tasks onto the
+// existing analysis pipelines.
+func registerRealtimeHandlers(sched *scheduler.Scheduler, marketHandlers map[string]scheduler.JobHandler, sector scheduler.JobHandler) {
+	realtimeInput := func(input map[string]any) map[string]any {
+		out := make(map[string]any, len(input)+3)
+		for k, v := range input {
+			out[k] = v
+		}
+		out["run_mode"] = "realtime"
+		out["formal"] = false
+		out["session_phase"] = "intraday"
+		return out
+	}
+	if market, ok := marketHandlers["market_postclose_expectation"]; ok && market != nil {
+		sched.Register("realtime_market_analysis", func(ctx context.Context, runID int64, input map[string]any) (string, error) {
+			return market(ctx, runID, realtimeInput(input))
+		})
+	}
+	if sector != nil {
+		sched.Register("realtime_sector_analysis", func(ctx context.Context, runID int64, input map[string]any) (string, error) {
+			return sector(ctx, runID, realtimeInput(input))
+		})
+	}
+}
+
+func runResetTasks(ctx context.Context, absData string) error {
+	store, err := storage.Open(ctx, absData)
+	if err != nil {
+		return fmt.Errorf("open dual-engine storage at %s: %w", absData, err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			log.Printf("close storage error: %v", closeErr)
+		}
+	}()
+	// Release the DuckDB single-writer lock right away: the reset only needs SQLite.
+	if store.OLAP != nil {
+		_ = store.OLAP.Close()
+		store.OLAP = nil
+	}
+	cleared, err := store.ResetTaskRuns(ctx)
+	if err != nil {
+		return err
+	}
+	out := map[string]any{
+		"ok":               true,
+		"data_dir":         absData,
+		"cleared":          cleared,
+		"sequence_restart": storage.TaskRunSequenceTables,
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
 }
 
 func runPreflightCheck(absData, absStatic string) error {

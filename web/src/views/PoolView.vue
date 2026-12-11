@@ -11,6 +11,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { apiClient } from "../api/client";
 import type { InstanceInfo } from "../api/types";
 import { openMarketDrawer } from "../utils/market-drawer";
+import { openTaskRunDrawer } from "../utils/task-run-drawer";
 import { buildRows, day, removeDescription, removeNotice, sourceSort, type EvidenceDetail, type PoolItem, type Source } from "../components/pool/pool-table";
 
 interface PoolPage { items: PoolItem[]; total: number; page: number; page_size: number }
@@ -410,16 +411,25 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
           <p v-if="reviewError" role="alert" class="review-error">{{ reviewError }} <button v-if="reviewConflict" type="button" class="btn small" @click="reloadSource">刷新来源</button></p>
           <p v-if="entryReviewLoadError" role="alert" class="review-error">复核记录读取失败：{{ entryReviewLoadError }} <button type="button" class="btn small" @click="retryEntryReview">重试读取</button></p>
           <p v-if="entryPollPaused" role="status" class="review-note">{{ entryPollPaused }} <button type="button" class="btn small" @click="resumeEntryFollow">继续跟踪此运行</button></p>
-          <p v-if="entryReview && entryReview.action==='in_flight'" class="inline-hint" role="status">该来源正在复核（运行 #{{ entryReview.run_id }}），结果出来后需要你确认，确认前不改任何来源状态。</p>
+          <p v-if="entryReview && entryReview.action==='in_flight'" class="inline-hint" role="status">该来源正在复核（
+            <button type="button" class="run-link" data-testid="pool-entry-run"
+                    :aria-label="`查看运行 #${entryReview.run_id} 的执行详情`"
+                    @click="openTaskRunDrawer({ runId: entryReview.run_id, kind: 'agent' })">运行 #{{ entryReview.run_id }}</button>），结果出来后需要你确认，确认前不改任何来源状态。</p>
           <div v-if="entryReview && entryReview.action!=='none' && entryReview.action!=='in_flight'" class="suggestion">
             <p class="suggestion-head"><span class="pill" :class="{warn:entryReview.action==='pending_confirmation', danger:entryReview.action==='confirmed'||entryReview.action==='invalidated_elsewhere'}">{{ REVIEW_ACTION_LABEL[entryReview.action]||entryReview.action }}</span>
-              <span class="inline-hint">{{ entryReview.date }} · 运行 #{{ entryReview.run_id || '—' }}</span></p>
+              <span class="inline-hint">{{ entryReview.date }} ·
+                <button v-if="entryReview.run_id" type="button" class="run-link" data-testid="pool-review-run"
+                        :aria-label="`查看运行 #${entryReview.run_id} 的执行详情`"
+                        @click="openTaskRunDrawer({ runId: entryReview.run_id, kind: 'agent' })">运行 #{{ entryReview.run_id }}</button>
+                <template v-else>运行 —</template></span></p>
             <p v-if="entryReview.decision?.reason">{{ entryReview.decision.reason }}</p>
             <p v-if="entryReview.decision?.error" class="review-error">{{ entryReview.decision.error }}</p>
             <p v-if="entryReview.decision?.verdict==='invalidated'"><strong>原失效条件</strong> · {{ namedText(entryReview.entry_invalidation||'当次未记录') }}</p>
             <ul v-if="entryReview.decision?.evidence?.length" class="facts"><li v-for="(f,i) in entryReview.decision.evidence" :key="i">{{ f }}</li></ul>
             <p class="inline-hint">本次取证 {{ entryReview.facts_dates.join(' / ') || '—' }} · 取证时点 {{ entryReview.captured_at || '—' }}</p>
-            <p class="inline-hint">实际复核身份 {{ agentName(entryReview.reviewer_agent_id || source.agent_id) }} · v{{ entryReview.decision?.reviewer_version_no ?? '—' }} · 基线 v{{ entryReview.decision?.review_baseline_version_no ?? '—' }} · 运行 #{{ entryReview.run_id || '—' }}</p>
+            <p class="inline-hint">实际复核身份 {{ agentName(entryReview.reviewer_agent_id || source.agent_id) }} · v{{ entryReview.decision?.reviewer_version_no ?? '—' }} · 基线 v{{ entryReview.decision?.review_baseline_version_no ?? '—' }} · <button v-if="entryReview.run_id" type="button" class="run-link" data-testid="pool-review-run-foot"
+                        :aria-label="`查看运行 #${entryReview.run_id} 的执行详情`"
+                        @click="openTaskRunDrawer({ runId: entryReview.run_id, kind: 'agent' })">运行 #{{ entryReview.run_id }}</button><template v-else>运行 —</template></p>
             <p v-if="entryReview.confirmation" class="review-note">已确认回执 · {{ entryReview.confirmation.at }} · {{ entryReview.confirmation.invalidated_by_ref }}</p>
             <div class="form-actions" v-if="entryReview.action==='pending_confirmation' && suggestionOpen">
               <button class="btn danger" :disabled="!canWrite||suggestionBusy" @click="confirmEntryInvalidation">{{ suggestionBusy ? '正在确认…' : '确认将此来源标为失效' }}</button>
@@ -440,7 +450,9 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
         <h3 class="hs-tier-title">证据</h3>
         <details class="pool-evidence">
           <summary>证据与来源（{{ refCount }} 条锚点）</summary>
-          <p class="hs-evidence">运行 #{{ source.source_run_id }} · {{ source.source_ref }}</p>
+          <p class="hs-evidence"><button type="button" class="run-link" data-testid="pool-source-run"
+                    :aria-label="`查看运行 #${source.source_run_id} 的执行详情`"
+                    @click="openTaskRunDrawer({ runId: source.source_run_id, kind: 'agent' })">运行 #{{ source.source_run_id }}</button> · {{ source.source_ref }}</p>
           <p class="hs-evidence">{{ refs(source) }}</p>
           <div class="form-actions pool-evidence-actions">
             <button class="btn" :disabled="!canWrite||source.status==='invalidated'" @click="handover(source)">交回原 Agent</button>
@@ -495,4 +507,12 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
 .facts { margin:6px 0 8px;padding-inline-start:18px }
 .facts li { font-size:13px;margin:2px 0 }
 .footer-error { flex-basis:100%;margin:0 }
+/* 运行号入口：行内可点，叠层打开全站执行详情抽屉（§4.6） */
+.run-link {
+  padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--hs-accent-text);
+  cursor:pointer;border-radius:4px;font-variant-numeric:tabular-nums;
+  text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--hs-accent-border);
+}
+.run-link:hover { text-decoration-color:currentColor }
+.run-link:focus-visible { outline:2px solid var(--hs-accent);outline-offset:2px }
 </style>

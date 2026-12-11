@@ -80,12 +80,15 @@ type industryInfo struct {
 func (a *API) marketStructure(r *http.Request) (any, error) {
 	q := queryMap(r)
 	dateRaw := strings.TrimSpace(firstQuery(q, "date"))
+	var date string
+	var err error
 	if dateRaw == "" {
-		return nil, httpserver.BadRequest("缺少 query 参数 date")
-	}
-	date, err := parseDate(dateRaw, "date", true)
-	if err != nil {
-		return nil, err
+		date = a.resolveLatestStructureDate(r.Context())
+	} else {
+		date, err = parseDate(dateRaw, "date", true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	dataset := strings.TrimSpace(firstQuery(q, "dataset"))
 	if dataset == "" || !containsString(structureDatasets, dataset) {
@@ -159,6 +162,26 @@ func (a *API) marketStructure(r *http.Request) (any, error) {
 		"items":  items,
 		"counts": counts,
 	}, nil
+}
+
+func (a *API) resolveLatestStructureDate(ctx context.Context) string {
+	if db, err := a.oltp(); err == nil {
+		var latest sql.NullString
+		if err := db.QueryRowContext(ctx, `SELECT MAX(target_date) FROM market_special_sync_run WHERE target_date <> ''`).Scan(&latest); err == nil {
+			if value := strings.TrimSpace(latest.String); latest.Valid && value != "" {
+				return value
+			}
+		}
+	}
+	if db, err := a.olap(); err == nil {
+		var latest sql.NullString
+		if err := db.QueryRowContext(ctx, `SELECT CAST(MAX(trade_date) AS VARCHAR) FROM market_limit_event`).Scan(&latest); err == nil {
+			if value := strings.TrimSpace(latest.String); latest.Valid && value != "" {
+				return value
+			}
+		}
+	}
+	return nowShanghaiDate()
 }
 
 func (a *API) structureSyncCoverage(ctx context.Context, date, dataset string) (structureCoverage, error) {
@@ -285,6 +308,14 @@ func (a *API) limitLadderItems(ctx context.Context, date string) ([]map[string]a
 	}
 	sort.Strings(keys)
 	result := make([]map[string]any, 0)
+	seenCodes := map[string]bool{}
+	upEvents, _ := a.limitEvents(ctx, date, "up", 1, 500)
+	upByCode := make(map[string]limitEventItem, len(upEvents))
+	for _, ev := range upEvents {
+		if ev.Code != nil && *ev.Code != "" {
+			upByCode[*ev.Code] = ev
+		}
+	}
 	for _, key := range keys {
 		rawItems, _ := boards[key].([]any)
 		for _, rawItem := range rawItems {
@@ -292,7 +323,7 @@ func (a *API) limitLadderItems(ctx context.Context, date string) ([]map[string]a
 			if !ok {
 				continue
 			}
-			clone := make(map[string]any, len(item)+1)
+			clone := make(map[string]any, len(item)+6)
 			for field, value := range item {
 				clone[field] = value
 			}
@@ -304,8 +335,40 @@ func (a *API) limitLadderItems(ctx context.Context, date string) ([]map[string]a
 			} else {
 				clone["tier"] = key
 			}
+			code := asString(item["thscode"])
+			if code != "" {
+				seenCodes[code] = true
+				if ev, ok := upByCode[code]; ok {
+					clone["event_price"] = ev.EventPrice
+					clone["first_event_time"] = ev.FirstEventTime
+					clone["reason"] = ev.Reason
+					clone["industry_name"] = ev.IndustryName
+				}
+			}
 			result = append(result, clone)
 		}
+	}
+	// 补充当日一板涨停标的，使连板梯队覆盖 1板 到最高板
+	for _, ev := range upEvents {
+		if ev.Code == nil || *ev.Code == "" || seenCodes[*ev.Code] {
+			continue
+		}
+		if ev.StreakCount != nil && *ev.StreakCount > 1 {
+			continue
+		}
+		seenCodes[*ev.Code] = true
+		ticker := strings.SplitN(*ev.Code, ".", 2)[0]
+		result = append(result, map[string]any{
+			"board_num":        int64(1),
+			"tier":             "1板",
+			"thscode":          *ev.Code,
+			"ticker":           ticker,
+			"name":             ev.Name,
+			"event_price":      ev.EventPrice,
+			"first_event_time": ev.FirstEventTime,
+			"reason":           ev.Reason,
+			"industry_name":    ev.IndustryName,
+		})
 	}
 	return result, nil
 }

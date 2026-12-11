@@ -1,9 +1,8 @@
 <script setup lang="ts">
-// 管理入口：Agent、全局记忆、设置；任务已独立成 /tasks。
+// 管理入口：Agent、设置；任务已独立成 /tasks，经验已独立成 /experiences。
 import { computed, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import AgentsView from "./AgentsView.vue";
-import MemoryView from "./MemoryView.vue";
 import SettingsView from "./SettingsView.vue";
 
 const route = useRoute();
@@ -11,15 +10,18 @@ const router = useRouter();
 
 const TABS = [
   { key: "agents", label: "Agent", component: AgentsView },
-  { key: "memory", label: "全局记忆", component: MemoryView },
   { key: "settings", label: "设置", component: SettingsView },
 ] as const;
 
 // 设置页的三个分区（模型/行情数据源/消息设置）也带 ?tab=，这里把它们的旧链接归到「设置」，
 // 子分区由 SettingsView 自己按同一个参数决定，避免 /manage?tab=messages 落到 Agent。
 const SETTINGS_SUBTABS = ["models", "market-data", "messages"];
+// 「记忆」已升级为一级菜单「经验管理」：旧 /manage?tab=memory 链接转到新页面。
 const requestedTab = typeof route.query.tab === "string" ? route.query.tab : "agents";
-const active = ref<string>(SETTINGS_SUBTABS.includes(requestedTab) ? "settings" : requestedTab);
+if (requestedTab === "memory") void router.replace("/experiences");
+const active = ref<string>(
+  SETTINGS_SUBTABS.includes(requestedTab) ? "settings" : requestedTab === "memory" ? "agents" : requestedTab,
+);
 const current = computed(() => TABS.find((tab) => tab.key === active.value) ?? TABS[0]!);
 
 function select(key: string): void {

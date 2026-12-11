@@ -15,6 +15,7 @@
 | `UiInput.vue` | 单行/多行文本与数字 | `type`（text/number/search）、`multiline`，其余属性透传 | 原生输入语义，样式由 `.control` 统一 |
 | `UiInstrumentSearch.vue` | 标的搜索（代码/名称） | `existing`、`canWrite`、`busy`；`choose` | 上下键在候选间移动，回车选中，Esc 取消 |
 | `UiConfirmAction.vue` | 需要二次确认的破坏性动作 | `label`、`title`、`description`、`disabled`；`confirm` | 打开后焦点进确认按钮，Esc 取消并回原焦点 |
+| `UiRadioGroup.vue` | 互斥单选（如冲突提案的处理策略） | `modelValue: string`、`options: {label,value}[]`、`name`（组标签）、`disabled`；`update:modelValue` | 方向键在选项间移动并即时选中，空格选中；ARIA 由 reka-ui radiogroup 提供 |
 
 ## 约定
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,9 +14,20 @@ import (
 )
 
 func TestHithinkEnvelopeAndRetry(t *testing.T) {
-	var attempts atomic.Int32
+	var attempts, businessAttempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-api-key") != "dummy-token" || r.Header.Get("Authorization") != "" || r.URL.RawQuery != "" {
+			t.Error("expected credential only in X-api-key header")
+		}
 		switch r.URL.Path {
+		case "/business-retry":
+			if businessAttempts.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"code":4001,"message":"quota"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":[]}`))
+		case "/missing-code":
+			_, _ = w.Write([]byte(`{"data":[]}`))
 		case "/retry-ok":
 			if attempts.Add(1) == 1 {
 				http.Error(w, "rate limit", http.StatusTooManyRequests)
@@ -44,6 +56,12 @@ func TestHithinkEnvelopeAndRetry(t *testing.T) {
 
 	if _, err := client.Get(context.Background(), "/biz-error", nil); err == nil {
 		t.Fatal("expected code != 0 to fail explicitly")
+	}
+	if _, err := client.Get(context.Background(), "/business-retry", nil); err != nil || businessAttempts.Load() != 2 {
+		t.Fatalf("business 4001 did not retry: attempts=%d err=%v", businessAttempts.Load(), err)
+	}
+	if _, err := client.Get(context.Background(), "/missing-code", nil); err == nil {
+		t.Fatal("expected a missing envelope code to fail")
 	}
 	if _, err := client.Get(context.Background(), "/empty-data", nil); err == nil {
 		t.Fatal("expected null data to fail explicitly")
@@ -79,5 +97,22 @@ func TestUpsertBarsToDuckDB(t *testing.T) {
 	}
 	if count != 2 || latestClose != 11.15 {
 		t.Fatalf("expected 2 bars with close=11.15, got count=%d close=%v", count, latestClose)
+	}
+}
+
+func TestWebNewsNativeSources(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 45, 0, 0, time.UTC)
+	data := `{"content":[{"type":"web_search_tool_result","content":[{"type":"web_search_result","title":"公开公告","url":"https://www.pbc.gov.cn/article.html"},{"type":"web_search_result","title":"非财经网页","url":"https://example.com/"}]},{"type":"text","citations":[{"url":"https://www.pbc.gov.cn/article.html","cited_text":"公告摘要"}]}]}`
+	items, err := decodeWebNews(strings.NewReader(data), now, 4)
+	if err != nil || len(items) != 1 || items[0].Snippet != "公告摘要" || !items[0].Published.IsZero() {
+		t.Fatalf("native result %v %v", items, err)
+	}
+	raw := `<meta property="article:published_time" content="2026-12-09T08:40:00+08:00"><p>` + strings.Repeat("公开公告", 40) + `</p>`
+	if err := parseWebNewsBody(raw, &items[0]); err != nil || !items[0].BodyVerified || !items[0].Published.Equal(now.Add(-5*time.Minute)) {
+		t.Fatalf("body time verification %v %v", items[0], err)
+	}
+	_, err = decodeWebNews(strings.NewReader(`{"content":[{"type":"web_search_tool_result","content":[{"type":"web_search_tool_result_error"}]}]}`), now, 4)
+	if err == nil {
+		t.Fatal("provider error treated as successful empty search")
 	}
 }

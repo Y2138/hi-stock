@@ -36,8 +36,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	`).Scan(&sqliteTables); err != nil {
 		t.Fatalf("count sqlite tables: %v", err)
 	}
-	if sqliteTables != 78 {
-		t.Fatalf("sqlite table count = %d, want 78", sqliteTables)
+	if sqliteTables != 85 {
+		t.Fatalf("sqlite table count = %d, want 85", sqliteTables)
 	}
 
 	var duckDBTables int
@@ -48,8 +48,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	`).Scan(&duckDBTables); err != nil {
 		t.Fatalf("count duckdb tables: %v", err)
 	}
-	if duckDBTables != 13 {
-		t.Fatalf("duckdb table count = %d, want 13", duckDBTables)
+	if duckDBTables != 14 {
+		t.Fatalf("duckdb table count = %d, want 14", duckDBTables)
 	}
 	var preserveInsertionOrder bool
 	if err := store.OLAP.DB.QueryRowContext(ctx, "SELECT current_setting('preserve_insertion_order')").Scan(&preserveInsertionOrder); err != nil {
@@ -58,8 +58,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	if preserveInsertionOrder {
 		t.Fatal("duckdb preserve_insertion_order = true, want false")
 	}
-	if len(DuckDBTables) != 13 {
-		t.Fatalf("DuckDBTables metadata count = %d, want 13", len(DuckDBTables))
+	if len(DuckDBTables) != 14 {
+		t.Fatalf("DuckDBTables metadata count = %d, want 14", len(DuckDBTables))
 	}
 	if len(MirroredTables) != 2 {
 		t.Fatalf("MirroredTables metadata count = %d, want 2", len(MirroredTables))
@@ -259,7 +259,9 @@ func TestSQLiteConcurrentReadWrite(t *testing.T) {
 	}
 
 	var count int
-	if err := store.OLTP.Reader.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent").Scan(&count); err != nil {
+	// The store seeds the built-in topic research agents on open, so count only
+	// the rows this test wrote.
+	if err := store.OLTP.Reader.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent WHERE name LIKE 'concurrent-agent-%'").Scan(&count); err != nil {
 		t.Fatalf("count agents: %v", err)
 	}
 	want := writerCount * writesPerWriter
@@ -396,8 +398,8 @@ func TestDuckDBAppenderAndCompact(t *testing.T) {
 	`).Scan(&tables); err != nil {
 		t.Fatalf("count duckdb tables after compaction: %v", err)
 	}
-	if tables != 13 {
-		t.Fatalf("duckdb table count after compaction = %d, want 13", tables)
+	if tables != 14 {
+		t.Fatalf("duckdb table count after compaction = %d, want 14", tables)
 	}
 }
 
@@ -662,4 +664,218 @@ func assertPhysicalMarketBarOrder(t *testing.T, db *sql.DB) {
 
 func barSortKey(freq string, instrumentID int64, barDate, barTime time.Time) string {
 	return fmt.Sprintf("%s|%020d|%s|%s", freq, instrumentID, barDate.Format(time.RFC3339Nano), barTime.Format(time.RFC3339Nano))
+}
+
+func TestResearchTopicSeedIdempotent(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := Open(ctx, dataDir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	topics := []struct {
+		code     string
+		jobCode  string
+		branchID string
+		category string
+		industry string
+	}{
+		{"copper", "topic_nonferrous", "copper", "commodity", "881168.TI"},
+		{"lithium", "topic_nonferrous", "lithium", "commodity", "881267.TI"},
+		{"gold", "topic_nonferrous", "gold", "commodity", "881169.TI"},
+		{"aluminum", "topic_nonferrous", "aluminum", "commodity", "881168.TI"},
+		{"steel", "topic_steel", "main", "industry", "881112.TI"},
+		{"pv", "topic_pv", "main", "industry", "881279.TI"},
+		{"livestock", "topic_livestock", "main", "industry", "881102.TI"},
+		{"electronics", "topic_electronics", "main", "industry", "881124.TI"},
+	}
+
+	assertSeed := func(stage string) {
+		t.Helper()
+		var topicCount int
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM research_topic WHERE enabled = 1`).Scan(&topicCount); err != nil {
+			t.Fatalf("%s: count research_topic: %v", stage, err)
+		}
+		if topicCount != len(topics) {
+			t.Fatalf("%s: research_topic count = %d, want %d", stage, topicCount, len(topics))
+		}
+
+		var symbolCount int
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM research_topic_symbol`).Scan(&symbolCount); err != nil {
+			t.Fatalf("%s: count research_topic_symbol: %v", stage, err)
+		}
+		if symbolCount != 21 {
+			t.Fatalf("%s: research_topic_symbol count = %d, want 21", stage, symbolCount)
+		}
+
+		for _, topic := range topics {
+			var jobCode, branchID, category, industry, focus string
+			if err := store.OLTP.Reader.QueryRowContext(ctx, `
+				SELECT job_code, branch_id, category, industry_index_code, focus_prompt
+				FROM research_topic WHERE code = ?
+			`, topic.code).Scan(&jobCode, &branchID, &category, &industry, &focus); err != nil {
+				t.Fatalf("%s: read topic %s: %v", stage, topic.code, err)
+			}
+			if jobCode != topic.jobCode || branchID != topic.branchID ||
+				category != topic.category || industry != topic.industry {
+				t.Fatalf("%s: topic %s = (%s,%s,%s,%s), want (%s,%s,%s,%s)", stage, topic.code,
+					jobCode, branchID, category, industry,
+					topic.jobCode, topic.branchID, topic.category, topic.industry)
+			}
+			if len([]rune(focus)) < 60 {
+				t.Fatalf("%s: topic %s focus_prompt 过短: %q", stage, topic.code, focus)
+			}
+		}
+
+		// 有色 4 分支与其余主题的任务归属。
+		var branchCount int
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `
+			SELECT COUNT(DISTINCT branch_id) FROM research_topic WHERE job_code = 'topic_nonferrous'
+		`).Scan(&branchCount); err != nil {
+			t.Fatalf("%s: count nonferrous branches: %v", stage, err)
+		}
+		if branchCount != 4 {
+			t.Fatalf("%s: nonferrous branch count = %d, want 4", stage, branchCount)
+		}
+
+		// 迈为股份不可交易；紫金矿业在铜/金两个主题各一条且行业映射一致。
+		var tradable int
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT tradable FROM research_topic_symbol WHERE topic_code = 'pv' AND symbol_code = '300751.SZ'`,
+		).Scan(&tradable); err != nil {
+			t.Fatalf("%s: read pv symbol: %v", stage, err)
+		}
+		if tradable != 0 {
+			t.Fatalf("%s: 迈为股份 tradable = %d, want 0", stage, tradable)
+		}
+
+		var zijinRows, zijinIndustries int
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `
+			SELECT COUNT(*), COUNT(DISTINCT industry_code)
+			FROM research_topic_symbol
+			WHERE symbol_code = '601899.SH' AND topic_code IN ('copper', 'gold')
+		`).Scan(&zijinRows, &zijinIndustries); err != nil {
+			t.Fatalf("%s: read zijin rows: %v", stage, err)
+		}
+		if zijinRows != 2 || zijinIndustries != 1 {
+			t.Fatalf("%s: 紫金矿业 rows=%d industries=%d, want 2/1", stage, zijinRows, zijinIndustries)
+		}
+
+		var anchorType string
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `
+			SELECT anchor_type FROM research_topic_symbol WHERE topic_code = 'gold' AND symbol_code = '601899.SH'
+		`).Scan(&anchorType); err != nil {
+			t.Fatalf("%s: read zijin gold anchor: %v", stage, err)
+		}
+		if anchorType != "ref" {
+			t.Fatalf("%s: 紫金矿业黄金锚定 = %q, want ref", stage, anchorType)
+		}
+	}
+
+	assertSeed("空库首次初始化")
+
+	// 重复初始化必须幂等：再次打开同一数据目录不应重复插入或报错。
+	for round := 0; round < 2; round++ {
+		reopened, err := Open(ctx, dataDir)
+		if err != nil {
+			t.Fatalf("reopen %d: %v", round, err)
+		}
+		if err := SeedResearchTopics(ctx, reopened.OLTP); err != nil {
+			t.Fatalf("重复写入种子 %d: %v", round, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("close reopened %d: %v", round, err)
+		}
+	}
+	assertSeed("重复初始化后")
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	afterReopen, err := Open(ctx, dataDir)
+	if err != nil {
+		t.Fatalf("Open after close: %v", err)
+	}
+	defer func() {
+		if err := afterReopen.Close(); err != nil {
+			t.Errorf("Close after reopen: %v", err)
+		}
+	}()
+	var total int
+	if err := afterReopen.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM research_topic`).Scan(&total); err != nil {
+		t.Fatalf("count topics after reopen: %v", err)
+	}
+	if total != len(topics) {
+		t.Fatalf("research_topic count after reopen = %d, want %d", total, len(topics))
+	}
+}
+
+func TestResearchTablesExist(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+
+	for _, table := range []string{
+		"research_topic",
+		"research_topic_symbol",
+		"research_daily_verdict",
+		"research_daily_digest",
+	} {
+		var name string
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name); err != nil {
+			t.Fatalf("表 %s 未创建: %v", table, err)
+		}
+	}
+
+	// 唯一约束：同日汇总只允许一条。
+	if _, err := store.OLTP.Exec(ctx, `
+		INSERT INTO research_daily_digest (trade_date, title) VALUES ('2026-12-10', '晚间决策')
+	`); err != nil {
+		t.Fatalf("insert digest: %v", err)
+	}
+	if _, err := store.OLTP.Exec(ctx, `
+		INSERT INTO research_daily_digest (trade_date, title) VALUES ('2026-12-10', '重复')
+	`); err == nil {
+		t.Fatal("research_daily_digest.trade_date 第二次插入应失败")
+	}
+
+	// 唯一约束：(topic_code, symbol_code)。
+	if _, err := store.OLTP.Exec(ctx, `
+		INSERT INTO research_topic_symbol (topic_code, symbol_code, symbol_name)
+		VALUES ('copper', '601899.SH', '紫金矿业')
+	`); err == nil {
+		t.Fatal("research_topic_symbol 重复主题+标的插入应失败")
+	}
+
+	// 默认值：verdict 默认 watch，revision_no 默认 1。
+	if _, err := store.OLTP.Exec(ctx, `
+		INSERT INTO research_daily_verdict (topic_code, symbol_code, trade_date)
+		VALUES ('copper', '601899.SH', '2026-12-10')
+	`); err != nil {
+		t.Fatalf("insert verdict: %v", err)
+	}
+	var verdict string
+	var revision int
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `
+		SELECT verdict, revision_no FROM research_daily_verdict
+		WHERE topic_code = 'copper' AND symbol_code = '601899.SH'
+	`).Scan(&verdict, &revision); err != nil {
+		t.Fatalf("read verdict: %v", err)
+	}
+	if verdict != "watch" || revision != 1 {
+		t.Fatalf("verdict 默认值 = (%q,%d), want (watch,1)", verdict, revision)
+	}
 }

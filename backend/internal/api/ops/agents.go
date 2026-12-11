@@ -721,7 +721,8 @@ func (a *API) agentTaskRun(_ http.ResponseWriter, r *http.Request) (int, any, er
 	if a.hooks.RunAgentTask == nil {
 		return 0, nil, conflict("EXECUTOR_NOT_CONFIGURED", "该任务没有接入真实执行器：拒绝执行，也不写任何结论")
 	}
-	result, err := a.hooks.RunAgentTask(r.Context(), taskID)
+	force, _ := body["force"].(bool)
+	result, err := a.hooks.RunAgentTask(r.Context(), taskID, date, force)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -762,8 +763,11 @@ func (a *API) agentTaskRetry(_ http.ResponseWriter, r *http.Request) (any, error
 	}
 	var taskID int64
 	var taskCode, date, status sql.NullString
+	if a.hooks.RetryAgentTask != nil {
+		return a.hooks.RetryAgentTask(r.Context(), runID)
+	}
 	var artifacts sql.NullString
-	err = a.store.OLTP.Reader.QueryRowContext(context.Background(),
+	err = a.store.OLTP.Reader.QueryRowContext(r.Context(),
 		`SELECT r.job_id, d.code, r.target_date, r.status, r.artifacts
 		   FROM job_run r JOIN job_definition d ON d.id = r.job_id WHERE r.id = ?`, runID,
 	).Scan(&taskID, &taskCode, &date, &status, &artifacts)
@@ -792,17 +796,7 @@ func (a *API) agentTaskRetry(_ http.ResponseWriter, r *http.Request) (any, error
 			"status": status.String, "slots": slots, "summary": summary, "reused": true,
 		}, nil
 	}
-	if a.hooks.RunAgentTask == nil {
-		return nil, conflict("EXECUTOR_NOT_CONFIGURED", "该任务没有接入真实执行器：拒绝执行，也不写任何结论")
-	}
-	result, err := a.hooks.RunAgentTask(r.Context(), taskID)
-	if err != nil {
-		return nil, err
-	}
-	if result == nil {
-		result = map[string]any{}
-	}
-	return result, nil
+	return nil, conflict("EXECUTOR_NOT_CONFIGURED", "该任务没有接入真实执行器：拒绝执行，也不写任何结论")
 }
 
 func (a *API) agentTaskPromptGet(_ http.ResponseWriter, r *http.Request) (any, error) {

@@ -1,4 +1,4 @@
--- Auto-generated SQLite WAL OLTP schema from active PostgreSQL tables (78 tables).
+-- Auto-generated SQLite WAL OLTP schema from active PostgreSQL tables (79 tables).
 -- Large JSON payloads (>4KB) may store content-addressed Zstd references: "zstd:<sha256>".
 
 CREATE TABLE IF NOT EXISTS "agent" (
@@ -453,6 +453,33 @@ CREATE TABLE IF NOT EXISTS "email_notification_setting" (
   PRIMARY KEY ("singleton")
 );
 
+-- 经验提案队列：经验提炼 Agent（distill）与盘后复盘（recap）产出的候选经验，
+-- 人工审核后写入 agent_memory_artifact。口径见 specs/经验管理与Agent进化闭环/评审说明.md §2。
+CREATE TABLE IF NOT EXISTS "experience_proposal" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "run_id" INTEGER,
+  "source_type" TEXT NOT NULL DEFAULT 'distill',
+  "source_label" TEXT NOT NULL DEFAULT '',
+  "target_date" TEXT NOT NULL DEFAULT '',
+  "action" TEXT NOT NULL,
+  "target_memory_id" INTEGER,
+  "domain" TEXT NOT NULL DEFAULT 'market',
+  "title" TEXT NOT NULL DEFAULT '',
+  "summary" TEXT NOT NULL DEFAULT '',
+  "content" TEXT NOT NULL DEFAULT '',
+  "invalidation" TEXT NOT NULL DEFAULT '',
+  "tags_json" TEXT NOT NULL DEFAULT '[]',
+  "rationale" TEXT NOT NULL DEFAULT '',
+  "evidence_json" TEXT NOT NULL DEFAULT '[]',
+  "verdict" TEXT NOT NULL DEFAULT '',
+  "status" TEXT NOT NULL DEFAULT 'pending',
+  "decision_note" TEXT NOT NULL DEFAULT '',
+  "applied_memory_id" INTEGER,
+  "created_at" TEXT NOT NULL,
+  "decided_at" TEXT
+);
+CREATE INDEX IF NOT EXISTS experience_proposal_status_idx ON "experience_proposal" (status, id DESC);
+
 CREATE TABLE IF NOT EXISTS "futures_receipt_observation" (
   "product_code" TEXT,
   "report_date" TEXT,
@@ -593,7 +620,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS job_prompt_revision_prompt_id_revision_no_key 
 CREATE INDEX IF NOT EXISTS job_prompt_revision_prompt_time ON "job_prompt_revision" (prompt_id, revision_no DESC);
 
 CREATE TABLE IF NOT EXISTS "job_run" (
-  "id" INTEGER,
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
   "job_id" INTEGER,
   "target_date" TEXT,
   "trigger_kind" TEXT,
@@ -633,8 +660,7 @@ CREATE TABLE IF NOT EXISTS "job_run" (
   "evidence_source" TEXT,
   "evidence_data_version" TEXT,
   "evidence_attempt" INTEGER,
-  "evidence_replay_only" INTEGER,
-  PRIMARY KEY ("id")
+  "evidence_replay_only" INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_job_run_day_time ON "job_run" (job_id, target_date, scope_key, analysis_at DESC);
 CREATE INDEX IF NOT EXISTS job_run_account_date ON "job_run" (account_id, target_date DESC, id DESC);
@@ -663,6 +689,39 @@ CREATE TABLE IF NOT EXISTS "job_run_output" (
 );
 CREATE INDEX IF NOT EXISTS job_run_output_job_date ON "job_run_output" (job_id, target_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS job_run_output_run ON "job_run_output" (run_id, id DESC) WHERE (run_id IS NOT NULL);
+
+-- data_job_run holds execution records of datasource pulls (job_definition.job_type
+-- = 'datasource'). Agent and ops runs stay in job_run so both streams keep their
+-- own #1-based numbering.
+CREATE TABLE IF NOT EXISTS "data_job_run" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "job_id" INTEGER NOT NULL,
+  "job_code" TEXT NOT NULL,
+  "target_date" TEXT,
+  "trigger_kind" TEXT NOT NULL DEFAULT 'scheduled',
+  "scheduled_for" TEXT,
+  "status" TEXT NOT NULL DEFAULT 'running',
+  "attempt_count" INTEGER NOT NULL DEFAULT 1,
+  "log" TEXT,
+  "artifacts" TEXT,
+  "data_gaps" TEXT,
+  "triggered_by_agent_run_id" INTEGER,
+  "started_at" TEXT,
+  "finished_at" TEXT,
+  "created_at" TEXT NOT NULL,
+  "updated_at" TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_data_job_run_code_date ON "data_job_run" (job_code, target_date);
+CREATE INDEX IF NOT EXISTS idx_data_job_run_status ON "data_job_run" (status);
+CREATE INDEX IF NOT EXISTS idx_data_job_run_created ON "data_job_run" (created_at DESC);
+
+-- scheduler_sequence_next restarts run numbering after ResetTaskRuns. Existing
+-- databases keep the legacy INTEGER PRIMARY KEY tables, which never populate
+-- sqlite_sequence, so the next id is stored explicitly per run table.
+CREATE TABLE IF NOT EXISTS "scheduler_sequence_next" (
+  "name" TEXT PRIMARY KEY,
+  "next_id" INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS "job_worker_status" (
   "code" TEXT,
@@ -1343,3 +1402,72 @@ CREATE TABLE IF NOT EXISTS "workbench_watch_item" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS workbench_watch_item_active_key ON "workbench_watch_item" (lower(instrument_code)) WHERE active;
 CREATE INDEX IF NOT EXISTS workbench_watch_item_daily_idx ON "workbench_watch_item" (daily_enabled) WHERE active;
+
+-- 主题研究：主题/分支配置、主题标的、每日逐标的结论、每日汇总简报。
+-- 口径见 specs/主题研究/评审说明.md 第 1、4 节。
+CREATE TABLE IF NOT EXISTS "research_topic" (
+  "code" TEXT PRIMARY KEY,
+  "job_code" TEXT NOT NULL,
+  "branch_id" TEXT NOT NULL DEFAULT 'main',
+  "category" TEXT NOT NULL,
+  "name" TEXT NOT NULL,
+  "industry_index_code" TEXT NOT NULL DEFAULT '',
+  "commodity_codes_json" TEXT NOT NULL DEFAULT '[]',
+  "focus_prompt" TEXT NOT NULL DEFAULT '',
+  "enabled" INTEGER NOT NULL DEFAULT 1,
+  "sort_order" INTEGER NOT NULL DEFAULT 0,
+  "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
+  "updated_at" TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS research_topic_job_idx ON "research_topic" (job_code, enabled, sort_order);
+
+CREATE TABLE IF NOT EXISTS "research_topic_symbol" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "topic_code" TEXT NOT NULL,
+  "symbol_code" TEXT NOT NULL,
+  "symbol_name" TEXT NOT NULL,
+  "industry_code" TEXT NOT NULL DEFAULT '',
+  "anchor_type" TEXT NOT NULL DEFAULT 'none',
+  "anchor_note" TEXT NOT NULL DEFAULT '',
+  "tradable" INTEGER NOT NULL DEFAULT 1,
+  "sort_order" INTEGER NOT NULL DEFAULT 0,
+  UNIQUE ("topic_code", "symbol_code")
+);
+CREATE INDEX IF NOT EXISTS research_topic_symbol_topic_idx ON "research_topic_symbol" (topic_code, sort_order);
+
+CREATE TABLE IF NOT EXISTS "research_daily_verdict" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "topic_code" TEXT NOT NULL,
+  "symbol_code" TEXT NOT NULL,
+  "trade_date" TEXT NOT NULL,
+  "run_id" INTEGER NOT NULL DEFAULT 0,
+  "revision_no" INTEGER NOT NULL DEFAULT 1,
+  "close_price" REAL,
+  "ma_position" TEXT NOT NULL DEFAULT '',
+  "tech_score" INTEGER,
+  "recommend_score" INTEGER,
+  "verdict" TEXT NOT NULL DEFAULT 'watch',
+  "rr_summary" TEXT NOT NULL DEFAULT '',
+  "metrics_json" TEXT NOT NULL DEFAULT '{}',
+  "four_dims_json" TEXT NOT NULL DEFAULT '{}',
+  "summary_md" TEXT NOT NULL DEFAULT '',
+  "data_gaps_json" TEXT NOT NULL DEFAULT '[]',
+  "created_at" TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS research_daily_verdict_topic_date_idx ON "research_daily_verdict" (topic_code, trade_date, revision_no);
+CREATE INDEX IF NOT EXISTS research_daily_verdict_symbol_date_idx ON "research_daily_verdict" (topic_code, symbol_code, trade_date);
+
+CREATE TABLE IF NOT EXISTS "research_daily_digest" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "trade_date" TEXT NOT NULL UNIQUE,
+  "run_id" INTEGER NOT NULL DEFAULT 0,
+  "title" TEXT NOT NULL DEFAULT '',
+  "summary_md" TEXT NOT NULL DEFAULT '',
+  "highlights_json" TEXT NOT NULL DEFAULT '[]',
+  "missing_topics_json" TEXT NOT NULL DEFAULT '[]',
+  "mail_status" TEXT NOT NULL DEFAULT 'pending',
+  "mail_error" TEXT NOT NULL DEFAULT '',
+  "mail_sent_at" TEXT,
+  "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
+  "updated_at" TEXT NOT NULL DEFAULT (datetime('now'))
+);

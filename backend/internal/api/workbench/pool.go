@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/storage"
 )
 
 type poolEntryRow struct {
@@ -424,7 +425,29 @@ type addPoolEntryResult struct {
 	RejectedReason *string
 }
 
-func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (addPoolEntryResult, error) {
+func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (result addPoolEntryResult, err error) {
+	err = w.store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
+		result, err = w.addPoolEntryTx(ctx, tx, input)
+		return err
+	})
+	return result, err
+}
+
+// AddFormalSectorPoolEntry uses the publisher's transaction. The publisher
+// verifies the run's eligibility and passes only frozen, completed candidates.
+func AddFormalSectorPoolEntry(ctx context.Context, store *storage.Store, tx *sql.Tx, runID, agentID, versionID int64, day, code, board, evidence, invalidation string) (addPoolEntryResult, error) {
+	w := &Workbench{store: store}
+	if err := w.requireWrite(); err != nil {
+		return addPoolEntryResult{}, err
+	}
+	return w.addPoolEntryTx(ctx, tx, addPoolEntryInput{
+		InstrumentCode: code, BoardCode: board, EntryDate: day, Evidence: evidence, Invalidation: invalidation,
+		SourceRunID: strconvFormat(runID), AgentID: strconvFormat(agentID), AgentVersionID: strconvFormat(versionID),
+		Origin: "postclose_auto", EnforceDailyLimit: true,
+	})
+}
+
+func (w *Workbench) addPoolEntryTx(ctx context.Context, tx *sql.Tx, input addPoolEntryInput) (addPoolEntryResult, error) {
 	if !validDate(input.EntryDate) {
 		return addPoolEntryResult{}, httpserver.BadRequest("entry_date 必须是 YYYY-MM-DD")
 	}
@@ -445,7 +468,7 @@ func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (
 		input.SourceRunID, input.AgentID, input.AgentVersionID, input.BoardCode, input.InstrumentCode)
 	var existingID int64
 	var existingStatus string
-	err := w.store.OLTP.Reader.QueryRowContext(ctx, `SELECT id, COALESCE(status, 'active')
+	err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(status, 'active')
 		FROM workbench_pool_entry WHERE pool = 'attention' AND instrument_code = ? AND source_ref = ?`,
 		input.InstrumentCode, sourceRef).Scan(&existingID, &existingStatus)
 	if err == nil {
@@ -462,33 +485,18 @@ func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (
 			return addPoolEntryResult{}, err
 		}
 	}
-	var usedCount int
-	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `SELECT DISTINCT instrument_code
-		FROM workbench_pool_entry
-		WHERE pool = 'attention' AND agent_id = ? AND entry_date = ? AND entry_origin = ?`,
-		agentID, input.EntryDate, origin)
-	if err != nil {
-		return addPoolEntryResult{}, err
-	}
-	already := false
-	for rows.Next() {
-		var code string
-		if err := rows.Scan(&code); err != nil {
-			rows.Close()
+	if input.EnforceDailyLimit {
+		var usedCount int
+		var already bool
+		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT instrument_code), count(CASE WHEN instrument_code = ? THEN 1 END)>0
+			FROM workbench_pool_entry WHERE pool = 'attention' AND agent_id = ? AND entry_date = ? AND entry_origin = ?`,
+			input.InstrumentCode, agentID, input.EntryDate, origin).Scan(&usedCount, &already); err != nil {
 			return addPoolEntryResult{}, err
 		}
-		usedCount++
-		if code == input.InstrumentCode {
-			already = true
+		if !already && usedCount >= 2 {
+			reason := fmt.Sprintf("该 Agent 在 %s 已新增 %d 只，达上限 2", input.EntryDate, usedCount)
+			return addPoolEntryResult{InstrumentCode: input.InstrumentCode, Status: "review_required", RejectedReason: &reason}, nil
 		}
-	}
-	rows.Close()
-	if input.EnforceDailyLimit && !already && usedCount >= 2 {
-		reason := fmt.Sprintf("该 Agent 在 %s 已新增 %d 只，达上限 2", input.EntryDate, usedCount)
-		return addPoolEntryResult{
-			InstrumentCode: input.InstrumentCode, Status: "review_required",
-			RejectedReason: &reason,
-		}, nil
 	}
 	now := nowISO(w.now())
 	storedEvidence, err := w.offloadOptionalText(truncateRunes(input.Evidence, 4000))
@@ -506,7 +514,7 @@ func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (
 	if input.AdoptedSubmissionID != "" {
 		adoptedSubmission = input.AdoptedSubmissionID
 	}
-	res, err := w.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO workbench_pool_entry
+	res, err := tx.ExecContext(ctx, `INSERT INTO workbench_pool_entry
 		(pool, instrument_code, agent_id, agent_version_id, source_run_id, source_ref,
 		 entry_date, review_owner, status, evidence, invalidation, entry_origin,
 		 adopted_from_run_id, adopted_branch_id, adopted_submission_id, created_at, updated_at)
@@ -544,6 +552,9 @@ func (w *Workbench) assertSourceProduced(ctx context.Context, input addPoolEntry
 	}
 	if run == nil {
 		return &httpserver.APIError{HTTPStatus: http.StatusNotFound, Code: "SOURCE_RUN_NOT_FOUND", Message: "来源运行不存在"}
+	}
+	if run.PipelineProtocol == evidenceSchema || asBool(run.RunSnapshot["simulation"]) || asBool(run.RunSnapshot["shadow_product"]) || run.SideEffectPolicy == "none" {
+		return &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "SOURCE_NOT_FORMAL", Message: "来源运行不允许通过旧接口入池"}
 	}
 	if run.Status != "success" && run.Status != "partial" {
 		return &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "SOURCE_NOT_FORMAL", Message: fmt.Sprintf("来源运行状态为 %s，不能入池", run.Status)}
@@ -811,7 +822,7 @@ func (w *Workbench) poolEntryReview(_ http.ResponseWriter, r *http.Request) (int
 	if existing, err := w.findEntryReviewRun(r.Context(), entry.ID); err != nil {
 		return 0, nil, err
 	} else if existing != nil {
-		artifact := findEntryReviewArtifact(existing.Run.Artifacts, entry.ID)
+		artifact := existing.Artifact
 		if isActiveStatus(existing.Run.Status) {
 			return http.StatusCreated, map[string]any{
 				"run_id": strconvFormat(existing.Run.ID), "date": date, "entry_id": strconvFormat(entry.ID),
@@ -876,12 +887,22 @@ func (w *Workbench) findEntryReviewRun(ctx context.Context, entryID int64) (*ent
 		return nil, err
 	}
 	for _, run := range runs {
-		artifact := findEntryReviewArtifact(run.Artifacts, entryID)
+		artifact := entryReviewArtifactForRun(run, entryID)
 		if artifact != nil {
 			return &entryReviewRun{Run: run, Artifact: artifact}, nil
 		}
 	}
 	return nil, nil
+}
+
+func entryReviewArtifactForRun(run *jobRun, entryID int64) map[string]any {
+	if artifact := findEntryReviewArtifact(run.Artifacts, entryID); artifact != nil {
+		return artifact
+	}
+	if run.ScopeKey == "entry:"+strconvFormat(entryID) {
+		return map[string]any{"date": run.TargetDate, "entry_id": strconvFormat(entryID)}
+	}
+	return nil
 }
 
 func findEntryReviewArtifact(artifacts []any, entryID int64) map[string]any {
@@ -919,7 +940,7 @@ func (w *Workbench) poolEntryReviewRead(_ http.ResponseWriter, r *http.Request) 
 		if run == nil {
 			return nil, &httpserver.APIError{HTTPStatus: http.StatusNotFound, Code: "RUN_NOT_FOUND", Message: "复核运行不存在"}
 		}
-		artifact := findEntryReviewArtifact(run.Artifacts, entry.ID)
+		artifact := entryReviewArtifactForRun(run, entry.ID)
 		if artifact == nil {
 			return nil, &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "RUN_SOURCE_MISMATCH", Message: "该运行不属于所选来源"}
 		}

@@ -1,4 +1,5 @@
-// 工作台路由：业务页 + 独立任务中心 /tasks；管理内只留 Agent、全局记忆与设置。
+// 工作台路由：业务页 + 控制面（定时任务 /tasks、实时任务 /realtime-tasks、执行记录 /task-runs、经验管理 /experiences、设置 · Agent /manage）。
+// 经验管理已从设置内独立为一级菜单；/memory 保留重定向，旧书签与旧链接照常打开。
 import { createRouter, createWebHistory } from "vue-router";
 import HomeView from './views/HomeView.vue';
 import ExpectationView from "./views/ExpectationView.vue";
@@ -9,6 +10,11 @@ import PoolView from "./views/PoolView.vue";
 import WatchView from "./views/WatchView.vue";
 import MarketNewsView from "./views/MarketNewsView.vue";
 import FuturesView from "./views/FuturesView.vue";
+import StructureView from "./views/StructureView.vue";
+import RealtimeTasksView from "./views/RealtimeTasksView.vue";
+import TaskRunsView from "./views/TaskRunsView.vue";
+import MemoryView from "./views/MemoryView.vue";
+import TopicsView from "./views/TopicsView.vue";
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -19,10 +25,16 @@ export const router = createRouter({
     { path: "/sectors", name: "sectors", component: SectorsView },
     { path: "/pool", name: "pool", component: PoolView },
     { path: "/watch", name: "watch", component: WatchView },
+    { path: "/topics", name: "topics", component: TopicsView },
     { path: "/news", name: "news", component: MarketNewsView },
+    { path: "/structure", name: "structure", component: StructureView },
     { path: "/futures", name: "futures", component: FuturesView },
     { path: "/tasks", name: "tasks", component: TasksView },
-    { path: "/task-runs", name: "task-runs", component: () => import("./views/TaskRunsView.vue") },
+    { path: "/realtime-tasks", name: "realtime-tasks", component: RealtimeTasksView },
+    { path: "/task-runs", name: "task-runs", component: TaskRunsView },
+    { path: "/experiences", name: "experiences", component: MemoryView },
+    // 旧入口兼容：记忆管理已更名为经验管理
+    { path: "/memory", redirect: "/experiences" },
     { path: "/manage", name: "manage", component: ManagementView },
     { path: "/:pathMatch(.*)*", redirect: "/" },
   ],

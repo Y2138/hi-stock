@@ -139,7 +139,7 @@ func (w *Workbench) pipelineExpectationCandidates(ctx context.Context, filter ex
 		if !asBool(recap["formal"]) {
 			continue
 		}
-		forDate := asString(recap["for_date"])
+		forDate := firstNonEmpty(asString(recap["for_date"]), target.String)
 		if filter.forDate != "" && forDate != filter.forDate {
 			continue
 		}
@@ -151,7 +151,7 @@ func (w *Workbench) pipelineExpectationCandidates(ctx context.Context, filter ex
 			"target_date":  target.String, "plan_date": target.String,
 			"for_date": nilIfEmpty(forDate), "rules_version": "expectation-rules-v2",
 			"generator": "model", "scenarios": []any{},
-			"indices":    w.decodeJSONText(indicesRaw.String),
+			"indices":    defaultEmptySlice(w.decodeJSONText(indicesRaw.String)),
 			"commentary": w.decodeJSONText(commentaryRaw.String),
 			"gaps":       w.decodeJSONText(gapsRaw.String),
 			"headline":   w.decodeJSONText(headlineRaw.String),
@@ -268,6 +268,11 @@ func (w *Workbench) generateExpectation(r *http.Request, kind string) (int, any,
 	date := strings.TrimSpace(body.Date)
 	if !validDate(date) {
 		return 0, nil, httpserver.BadRequest("date 必须是 YYYY-MM-DD")
+	}
+	if kind != "preopen" {
+		if err := w.validateMarketTrigger(r.Context(), w.now(), date, false); err != nil {
+			return 0, nil, err
+		}
 	}
 	triggerKind := "expectation." + kind
 	if result, called, err := w.callTrigger(r.Context(), triggerKind, map[string]any{"date": date, "kind": kind}); err != nil {

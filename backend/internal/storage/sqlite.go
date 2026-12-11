@@ -45,6 +45,14 @@ func openSQLite(ctx context.Context, dataDir string) (*SQLiteStore, error) {
 		_ = writer.Close()
 		return nil, fmt.Errorf("apply sqlite schema: %w", err)
 	}
+	if err := SeedResearchTopics(ctx, store); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("seed research topics: %w", err)
+	}
+	if err := SeedResearchAgents(ctx, store); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("seed research agents: %w", err)
+	}
 
 	reader, err := sql.Open(sqliteDriverName, sqliteDSN(path, true))
 	if err != nil {

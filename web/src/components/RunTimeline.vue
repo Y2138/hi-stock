@@ -76,14 +76,31 @@ watch([branch,attempt],()=>read(),{immediate:true});
   </section>
 </template>
 <style scoped>
+/* Token 用量与执行时间线：颜色全部走 --hs-* 语义令牌，明暗双主题同一套样式（DESIGN.md §2） */
 .timeline { display:grid;gap:8px;min-width:0;overflow-wrap:anywhere }
 .timeline h3,.timeline p,.timeline .card-head { margin:0 }
 .timeline h3 { font-size:15px }
+/* Token 网格：内嵌槽底色 + 细线，数字等宽右对齐，扫描六项用量不抖动 */
 .token-grid { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px }
-.token-grid>div { display:grid;background:var(--bg);border-radius:6px;padding:6px 8px }
-.timeline small,.timeline time,.timeline li p { color:var(--ink-2) }
+.token-grid>div {
+  display:grid;gap:2px;min-width:0;padding:7px 9px;
+  background:var(--hs-bg-inset);border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-inset);
+}
+.timeline small,.timeline time,.timeline li p { color:var(--hs-text-secondary) }
+.timeline small { font-size:11px;letter-spacing:.04em;color:var(--hs-text-muted) }
+.timeline .token-grid strong { font-size:13px;font-weight:600;color:var(--hs-text-primary);font-variant-numeric:tabular-nums }
+/* 时间线事件：左缘细线代替卡片，事件时间等宽，状态徽标不换行 */
 .timeline ol { list-style:none;margin:0;padding:0 }
-.timeline li { font-size:13px;border-inline-start:2px solid var(--line);padding:4px 10px;margin:6px 0 }
-.timeline summary { cursor:pointer }
+.timeline li {
+  font-size:13px;line-height:1.6;padding:5px 10px;margin:6px 0;
+  border-inline-start:2px solid var(--hs-border-subtle);color:var(--hs-text-primary);
+}
+.timeline li time { font-variant-numeric:tabular-nums;color:var(--hs-text-muted) }
+.timeline summary { cursor:pointer;color:var(--hs-accent-text);font-size:13px }
+.timeline summary:focus-visible { outline:2px solid var(--hs-accent);outline-offset:2px }
+.timeline .inline-hint { font-size:12px;color:var(--hs-text-muted) }
 .timeline .btn { justify-self:start }
+@media (max-width:520px) {
+  .token-grid { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
 </style>

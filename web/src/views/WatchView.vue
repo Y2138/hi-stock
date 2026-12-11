@@ -5,13 +5,13 @@ import { apiClient } from '../api/client';
 import type { InstanceInfo } from '../api/types';
 import { instrumentName, namedText, resolveNames } from '../utils/instrument-names';
 import { openMarketDrawer } from '../utils/market-drawer';
+import { openTaskRunDrawer } from '../utils/task-run-drawer';
 import UiInstrumentSearch, {type InstrumentChoice} from '../components/forms/UiInstrumentSearch.vue';
 import UiConfirmAction from '../components/forms/UiConfirmAction.vue';
 import {useRoute} from 'vue-router';
 import {linkedDay} from '../utils/briefing';
 import UiCheckbox from '../components/forms/UiCheckbox.vue';
 import UiSelect from '../components/forms/UiSelect.vue';
-import RunTimeline from '../components/RunTimeline.vue';
 import UiInput from '../components/forms/UiInput.vue';
 import UiDatePicker from '../components/forms/UiDatePicker.vue';
 import SideDrawer from '../components/SideDrawer.vue';
@@ -36,7 +36,7 @@ const available=computed(()=>agents.value.filter(a=>a.run_ready&&!a.is_main));
 const history=ref<Run[]>([]), runId=ref(''), agentId=ref('');
 const run=computed(()=>history.value.find(r=>r.run_id===runId.value));
 const branch=computed(()=>run.value?.branches?.find(b=>b.agent_id===agentId.value));
-const submitted=ref<Run|null>(null), flowRunId=ref('');
+const submitted=ref<Run|null>(null);
 const agentNames=computed(()=>Object.fromEntries(agents.value.map(a=>[a.id,a.name])));
 const picker=ref<InstanceType<typeof UiInstrumentSearch>|null>(null), reading=ref(false);
 const busy=ref(false), listLoading=ref(true), listError=ref(''), historyBusy=ref(false), historyError=ref(''), notice=ref(''), error=ref('');
@@ -152,19 +152,24 @@ onMounted(async()=>{await load();const id=route.query.item,requested=route.query
           <p v-for="gap in run.gaps" :key="gap" class="hs-note">缺项 · {{ namedText(gap) }}</p></template>
       </section>
       <section v-if="run" class="hs-tier"><h3 class="hs-tier-title">运行与分支</h3>
-        <p v-if="history[0] && run && history[0].run_id!==run.run_id" class="latest-status">最近一次运行 #{{ history[0].run_id }} · {{ status(history[0].status) }} <button class="btn small" @click="chooseRun(history[0].run_id)">查看该次运行</button></p>
-        <div class="form-actions run-line"><UiSelect v-if="history.length>1" aria-label="研究批次" :model-value="runId" :options="history.map(r=>({value:r.run_id,label:`${r.date} · #${r.run_id} · ${status(r.status)}`}))" @update:model-value="chooseRun" /><span v-else class="num">{{ run.date }} · #{{ run.run_id }}</span><small class="muted">{{ trigger(run.trigger) }} · {{ status(run.status) }}</small></div>
+        <p v-if="history[0] && run && history[0].run_id!==run.run_id" class="latest-status">最近一次运行 <button type="button" class="run-link" data-testid="watch-latest-run"
+          @click="openTaskRunDrawer({ runId: history[0].run_id, kind: 'agent', agentNames })">#{{ history[0].run_id }}</button> · {{ status(history[0].status) }} <button class="btn small" @click="chooseRun(history[0].run_id)">查看该次运行</button></p>
+        <div class="form-actions run-line"><UiSelect v-if="history.length>1" aria-label="研究批次" :model-value="runId" :options="history.map(r=>({value:r.run_id,label:`${r.date} · #${r.run_id} · ${status(r.status)}`}))" @update:model-value="chooseRun" /><span v-else class="num">{{ run.date }} · <button type="button" class="run-link" data-testid="watch-run"
+          :aria-label="`查看运行 #${run.run_id} 的执行详情`"
+          @click="openTaskRunDrawer({ runId: run.run_id, kind: 'agent', agentNames })">#{{ run.run_id }}</button></span><small class="muted">{{ trigger(run.trigger) }} · {{ status(run.status) }}</small></div>
         <div v-if="(run.branches?.length||0)>1" class="branch-line"><UiSelect v-model="agentId" aria-label="研究分支" :options="run.branches!.map(b=>({value:b.agent_id,label:`${agentName(b.agent_id)} · ${status(b.status)}`}))" /></div>
         <p v-if="branch" class="hs-body-text branch-meta"><strong>{{ agentName(branch.agent_id) }}</strong> · v{{ branch.version_no }} · {{ status(branch.status) }}</p>
         <p v-if="current.active&&run.branches?.some(b=>b.status==='failed')" class="form-actions"><button class="btn small" :disabled="busy||!canWrite||inFlight(run.status)" @click="execute(run)">只重试失败分支</button></p>
-        <div class="timeline"><button type="button" class="btn small" :aria-expanded="flowRunId === run.run_id" @click="flowRunId = flowRunId === run.run_id ? '' : run.run_id">{{ flowRunId === run.run_id ? '收起执行记录' : '查看执行记录与 Token' }}</button></div>
-        <RunTimeline v-if="flowRunId === run.run_id" :key="run.run_id" :run-id="run.run_id" :agent-names="agentNames" />
+        <!-- 执行记录与 Token 统一进全站执行详情抽屉：窄抽屉里不再嵌一长串事件列表 -->
+        <div class="timeline"><button type="button" class="btn small" data-testid="watch-run-timeline"
+          @click="openTaskRunDrawer({ runId: run.run_id, kind: 'agent', agentNames })">查看执行记录与 Token</button></div>
       </section>
       <section v-if="run" class="hs-tier"><h3 class="hs-tier-title">证据与出处</h3>
         <details class="evi"><summary>研究问题 · 原始证据 · 运行信息</summary>
           <dl class="hs-facts"><dt>研究问题</dt><dd>{{ run.question?namedText(run.question):'当次未记录问题' }}</dd>
             <dt>原始证据</dt><dd class="hs-evidence">{{ branch?.output?.evidence?.join(' · ') || '当次未记录' }}</dd>
-            <dt>运行号</dt><dd class="num">#{{ run.run_id }}</dd>
+            <dt>运行号</dt><dd class="num"><button type="button" class="run-link" data-testid="watch-run-evidence"
+              @click="openTaskRunDrawer({ runId: run.run_id, kind: 'agent', agentNames })">#{{ run.run_id }}</button></dd>
             <dt>研究日</dt><dd class="num">{{ run.date }}</dd>
             <dt>触发方式</dt><dd>{{ trigger(run.trigger) }} · {{ status(run.status) }}</dd></dl></details>
       </section>
@@ -208,6 +213,14 @@ onMounted(async()=>{await load();const id=route.query.item,requested=route.query
 .branch-line { margin:6px 0 }
 .branch-meta { margin:6px 0 }
 .timeline { margin-top:10px }
+/* 运行号入口：行内可点，直开全站执行详情抽屉（§4.6） */
+.run-link {
+  padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--hs-accent-text);
+  cursor:pointer;border-radius:4px;font-variant-numeric:tabular-nums;
+  text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--hs-accent-border);
+}
+.run-link:hover { text-decoration-color:currentColor }
+.run-link:focus-visible { outline:2px solid var(--hs-accent);outline-offset:2px }
 /* 抽屉底部：就地配置面板在上，动作行在下；主要动作靠左，移出靠右 */
 .drawer-foot { display:flex;flex-direction:column;gap:10px;width:100% }
 .foot-row { display:flex;align-items:center;gap:10px;flex-wrap:wrap }

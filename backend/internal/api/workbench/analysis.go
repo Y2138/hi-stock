@@ -57,8 +57,14 @@ func (w *Workbench) analysisTrigger(_ http.ResponseWriter, r *http.Request) (int
 	if targetDate != "" && !validDate(targetDate) {
 		return 0, nil, httpserver.BadRequest("target_date 必须是 YYYY-MM-DD")
 	}
+	now := w.now()
 	if targetDate == "" {
-		targetDate = beijingDate(w.now())
+		targetDate = beijingDate(now)
+	}
+	if domain == "market" {
+		if err := w.validateMarketTrigger(r.Context(), now, targetDate, mode == "intraday"); err != nil {
+			return 0, nil, err
+		}
 	}
 	sessionPhase := "postclose"
 	if mode == "intraday" {
@@ -101,6 +107,26 @@ func (w *Workbench) analysisTrigger(_ http.ResponseWriter, r *http.Request) (int
 	}, nil
 }
 
+func (w *Workbench) validateMarketTrigger(ctx context.Context, now time.Time, date string, intraday bool) error {
+	local := now.In(beijingLocation())
+	today := local.Format(time.DateOnly)
+	minute := 60*local.Hour() + local.Minute()
+	if intraday && (date != today || minute < 9*60+30 || minute >= 15*60) {
+		return &httpserver.APIError{HTTPStatus: http.StatusBadRequest, Code: "OUTSIDE_INTRADAY_WINDOW", Message: "盘中实时分析仅支持当天 09:30 至 15:00 前，午休按 11:30 分析"}
+	}
+	if !intraday && (date > today || date == today && minute < 15*60) {
+		return &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "DAY_NOT_CLOSED", Message: "目标交易日尚未收盘，当天请使用盘中实时分析"}
+	}
+	open, err := w.duckTradingDayOpen(ctx, date)
+	if err != nil {
+		return err
+	}
+	if open == nil || !*open {
+		return &httpserver.APIError{HTTPStatus: http.StatusBadRequest, Code: "NON_TRADING_DAY", Message: "目标日没有已确认的开市日历"}
+	}
+	return nil
+}
+
 func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, any, error) {
 	if err := w.requireWrite(); err != nil {
 		return 0, nil, err
@@ -114,6 +140,9 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 		return 0, nil, httpserver.BadRequest("runId 必须是数字")
 	}
 	codes := reviewDomains[domain]
+	if domain == "market" {
+		codes = append(append([]string{}, codes...), "market_news_preopen")
+	}
 	run, err := w.loadRunByID(ctxFrom(r), runID, codes)
 	if err != nil {
 		return 0, nil, err
@@ -121,7 +150,9 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 	if run == nil {
 		return 0, nil, httpserver.NotFound(fmt.Sprintf("运行 %d 不属于 %s", runID, domain))
 	}
-	if run.PipelineProtocol == "" {
+	// The scheduler can recognize current Go snapshots from cron claims made
+	// before the protocol was recorded. Legacy migrated analyses remain read-only.
+	if run.PipelineProtocol == "" && !(domain == "market" && run.TriggerKind == "cron" && w.trigger != nil && run.SnapshotID != nil) {
 		return 0, nil, &httpserver.APIError{
 			HTTPStatus: http.StatusConflict, Code: "LEGACY_RUN",
 			Message: "旧协议运行不支持分支级重试", Extra: map[string]any{"run_id": strconvFormat(runID)},
@@ -131,12 +162,6 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 		return 0, nil, &httpserver.APIError{
 			HTTPStatus: http.StatusConflict, Code: "SNAPSHOT_MISSING",
 			Message: "这次运行没有冻结快照，不能按分支重试",
-		}
-	}
-	if domain == "market" && (run.TriggerKind != "manual" || run.SideEffectPolicy != "none" || run.Formal) {
-		return 0, nil, &httpserver.APIError{
-			HTTPStatus: http.StatusConflict, Code: "RETRY_REQUIRES_MANUAL",
-			Message: "大盘只允许沿原快照重试手工、零副作用、非正式的运行",
 		}
 	}
 	if run.Status != "partial" && run.Status != "failed" {
@@ -161,13 +186,16 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 			},
 		}
 	}
-	params := map[string]any{"domain": domain, "run_id": strconvFormat(runID), "scope_key": run.ScopeKey}
+	params := map[string]any{"domain": domain, "run_id": strconvFormat(runID), "scope_key": run.ScopeKey, "job_code": run.Code}
 	if result, called, err := w.callTrigger(r.Context(), "analysis.retry", params); err != nil {
 		return 0, nil, err
 	} else if called {
 		if value := triggerMap(result); value != nil {
 			return http.StatusAccepted, value, nil
 		}
+	}
+	if domain == "market" && run.PipelineProtocol != evidenceSchema {
+		return 0, nil, &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "LEGACY_RUN", Message: "旧协议运行不支持证据回放"}
 	}
 	now := nowISO(w.now())
 	res, err := w.store.OLTP.Writer.ExecContext(r.Context(), `UPDATE job_run SET
@@ -223,6 +251,9 @@ func (w *Workbench) analysisTimelineRoute(_ http.ResponseWriter, r *http.Request
 
 func (w *Workbench) analysisTimeline(ctx context.Context, domain, date, scopeKey string) (map[string]any, error) {
 	codes := reviewDomains[domain]
+	if domain == "market" {
+		codes = []string{"market_postclose_expectation", "market_preopen_adjust"}
+	}
 	args := make([]any, 0, len(codes)+3)
 	for _, code := range codes {
 		args = append(args, code)

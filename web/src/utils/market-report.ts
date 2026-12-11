@@ -181,13 +181,13 @@ export function factOfDetail(
   return detail?.conclusion?.index_values?.find((row) => row.code === code);
 }
 
-/** 失败/取消/失约是终态失败；queued/running 等属于在途，没有报告时单独显示。 */
+/** 失败/取消/失约是终态失败；prechecking/running 等属于在途，没有报告时单独显示。 */
 export function isTerminalFailure(status: string): boolean {
   return ['failed', 'cancelled', 'missed'].includes(status);
 }
 
 export function isInProgress(status: string): boolean {
-  return ['queued', 'acquiring', 'running', 'committing'].includes(status);
+  return ['prechecking', 'acquiring', 'running', 'committing'].includes(status);
 }
 
 /** partial 有报告，必须展示内容并标部分成功，不能当失败隐藏，也不能当完整完成。 */

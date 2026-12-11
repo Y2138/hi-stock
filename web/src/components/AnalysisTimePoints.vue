@@ -117,7 +117,7 @@ function scrollActivePointIntoView(): void {
 function pillClass(status: string): string {
   if (status === "success") return "ok";
   if (status === "failed") return "bad";
-  if (status === "partial" || status === "queued" || status === "acquiring" || status === "running" || status === "committing") {
+  if (status === "partial" || status === "prechecking" || status === "acquiring" || status === "running" || status === "committing") {
     return "warn";
   }
   return "";
@@ -376,10 +376,6 @@ defineExpose({ reload: load, current: () => detail.value });
               :disabled="!canWrite || !isIntradayWindow" :title="intradayDisabledReason"
               :aria-disabled="!canWrite || !isIntradayWindow" data-testid="trigger-intraday"
               @click="trigger('intraday')">盘中实时分析</button>
-      <button type="button" class="btn" :class="{ primary: !isIntradayWindow }"
-              :disabled="!canWrite || !canPostcloseRerun" :title="postcloseDisabledReason"
-              :aria-disabled="!canWrite || !canPostcloseRerun"
-              @click="trigger('postclose_rerun')">当日盘后补跑</button>
       <button v-if="snapshotAvailable" ref="snapshotBtnRef" type="button" class="btn ghost"
               :aria-expanded="openSnapshot" @click="toggleSnapshotDrawer(!openSnapshot)">
         查看冻结数据（{{ detail?.snapshot?.parts.length ?? 0 }} 段）
@@ -391,7 +387,7 @@ defineExpose({ reload: load, current: () => detail.value });
       </label>
     </div>
     <p v-if="!isIntradayWindow && canWrite && isTodaySelected" class="muted phase-hint">
-      当前已收盘（仅交易日 09:30–15:00 支持盘中实时分析），如需重算请使用「当日盘后补跑」。
+      当前已收盘（仅交易日 09:30–15:00 支持盘中实时分析），如需重算盘后任务请前往「定时任务」触发。
     </p>
     <p v-if="notice" class="muted" role="status">{{ notice }}</p>
     <p v-if="followNote" class="muted" role="status" data-testid="follow-note">{{ followNote }}</p>

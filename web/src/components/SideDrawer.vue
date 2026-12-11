@@ -9,50 +9,43 @@ defineProps<{
   title: string;
   /** 标题右侧的等宽副标，如标的代码。 */
   subtitle?: string;
+  /**
+   * 叠层抽屉：在关注池 / 自选研究等已有抽屉之上再打开时置 true。
+   * 遮罩 z-index 抬到 55（普通抽屉 50、行情弹窗 60），保证叠在上面而不是被压住。
+   */
+  elevated?: boolean;
 }>();
 const emit = defineEmits<{ close: [] }>();
 
 const titleId = useId();
 const dialogEl = ref<HTMLElement | null>(null);
 const headingEl = ref<HTMLElement | null>(null);
+const backdropEl = ref<HTMLElement | null>(null);
 let previousFocus: HTMLElement | null = null;
 let previousOverflow = '';
 /** 离场进行中：期间忽略重复的关闭请求，动画不被截断，也不重复通知使用方。 */
 const leaving = ref(false);
-/** 离场时长，与样式里面板滑出的 200ms 保持一致；transitionend 没来时按它兜底。 */
-const LEAVE_MS = 200;
-let leaveTimer: ReturnType<typeof setTimeout> | null = null;
 let disposed = false;
 
 /**
  * 关闭：先播离场动画，动画结束才通知使用方卸载。
  * 使用方仍以 v-if 控制，所以动画期间组件还在，抽屉里的内容保持完整，不会先变空白再消失。
+ * 离场走 <Transition> 的 hs-drawer-leave 类；reduced-motion 下直接关闭。
  */
 function requestClose(): void {
   if (leaving.value || disposed) return;
-  const panel = dialogEl.value;
-  // 读不到面板，或系统要求减少动效（全局规则会把过渡时长压到零）：不做动画，直接关闭
-  if (!panel || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  if (!backdropEl.value || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     emit('close');
     return;
   }
   leaving.value = true;
-  const finish = (): void => {
-    if (leaveTimer !== null) {
-      clearTimeout(leaveTimer);
-      leaveTimer = null;
-    }
-    panel.removeEventListener('transitionend', onEnd);
-    if (disposed || !leaving.value) return;
-    leaving.value = false;
-    emit('close');
-  };
-  // 只认面板自己的位移结束；按钮等子元素的过渡冒泡上来不算
-  const onEnd = (event: TransitionEvent): void => {
-    if (event.target === panel && event.propertyName === 'transform') finish();
-  };
-  panel.addEventListener('transitionend', onEnd);
-  leaveTimer = setTimeout(finish, LEAVE_MS + 80);
+}
+
+/** 离场过渡播完（after-leave）才通知使用方卸载。 */
+function onAfterLeave(): void {
+  if (disposed) return;
+  leaving.value = false;
+  emit('close');
 }
 
 /** 供使用方在代码里关闭（例如移除成功后）：与点关闭按钮走同一段离场动画。 */
@@ -85,7 +78,8 @@ function onKeydown(event: KeyboardEvent): void {
 function unlock(): void {
   document.removeEventListener('keydown', onDocumentKeydown, true);
   // 只在抽屉自己关闭时恢复；叠层（行情弹窗）关闭时清掉的 overflow 不在这里被误当成初值。
-  document.body.style.overflow = previousOverflow;
+  // 上面还压着没关的叠层抽屉时不要解锁，否则底层遮罩下的页面会重新滚动。
+  if (Number(document.documentElement.dataset.sdDepth ?? 0) <= 0) document.body.style.overflow = previousOverflow;
   if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
 }
 
@@ -94,24 +88,31 @@ onMounted(async () => {
   previousOverflow = document.body.style.overflow;
   document.body.style.overflow = 'hidden';
   document.addEventListener('keydown', onDocumentKeydown, true);
+  // 本层已挂载：下层的滚动锁不再算数（下层卸载时据此跳过恢复）
+  document.documentElement.dataset.sdDepth = String(Number(document.documentElement.dataset.sdDepth ?? 0) + 1);
   await nextTick();
   headingEl.value?.focus({ preventScroll: true });
 });
 
 onBeforeUnmount(() => {
-  // 使用方自行卸载（例如路由切换）时离场动画可能还在途中：停掉计时器，不再回传 close
+  // 使用方自行卸载（例如路由切换）时离场动画可能还在途中：标记已释放，不再回传 close
   disposed = true;
-  if (leaveTimer !== null) clearTimeout(leaveTimer);
+  const depth = Number(document.documentElement.dataset.sdDepth ?? 0) - 1;
+  document.documentElement.dataset.sdDepth = String(Math.max(depth, 0));
   unlock();
 });
 </script>
 
 <template>
+  <!-- 开合动效：遮罩淡入与面板自右侧 24px 滑入同步 240ms（DESIGN.md §6.3）。
+       离场走 hs-drawer-leave 类，过渡结束 after-leave 才通知使用方卸载，抽屉内容不会先变空白。 -->
   <Teleport to="body">
-    <Transition name="sd" appear>
+    <Transition name="hs-drawer" appear @after-leave="onAfterLeave">
       <div
+        v-if="!leaving"
+        ref="backdropEl"
         class="sd-backdrop"
-        :class="{ 'is-leaving': leaving }"
+        :class="{ 'is-elevated': elevated }"
         @click.self="requestClose"
         @wheel.self.prevent
         @touchmove.self.prevent
@@ -152,8 +153,9 @@ onBeforeUnmount(() => {
   background: var(--hs-scrim);
   display: flex;
   justify-content: flex-end;
-  transition: background-color 180ms ease;
 }
+/* 叠层抽屉：高于普通抽屉（50），低于行情弹窗与二次确认（60/61）、下拉与日历（100） */
+.sd-backdrop.is-elevated { z-index: 55; }
 .sd {
   width: min(560px, 92vw);
   height: 100%;
@@ -163,18 +165,21 @@ onBeforeUnmount(() => {
   background: var(--hs-bg-surface);
   border-left: 1px solid var(--hs-border-strong);
   box-shadow: var(--hs-shadow);
-  transition:
-    transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    opacity 180ms ease;
 }
-/* 离场：抽屉整块向右滑出屏幕（加速离开），遮罩淡出；面板不淡出，避免文字与背景叠影。
-   卸载由组件在动画结束后触发。 */
-.sd-backdrop.is-leaving { background-color: transparent; }
-.sd-backdrop.is-leaving .sd { transform: translateX(100%); transition: transform 200ms cubic-bezier(0.4, 0, 1, 1); }
-/* 入场（v-if 挂载时的 appear）：抽屉自右侧 24px 处滑入并淡入，遮罩淡入。
-   全局 reduced-motion 规则会把时长压到零，组件据此直接关闭。 */
-.sd-enter-from { background-color: transparent; }
-.sd-enter-from .sd { transform: translateX(24px); opacity: 0; }
+/* 入场：遮罩淡入 + 面板自右侧 24px 处滑入，240ms 同步完成（DESIGN.md §6.3）。
+   离场：同一段过渡反向收放，面板不整块滑出屏幕，避免文字与背景叠影。 */
+.hs-drawer-enter-active,
+.hs-drawer-leave-active {
+  transition: opacity var(--hs-dur-panel) var(--hs-ease-out), background-color var(--hs-dur-panel) var(--hs-ease-out);
+}
+.hs-drawer-enter-active .sd,
+.hs-drawer-leave-active .sd {
+  transition: transform var(--hs-dur-panel) var(--hs-ease-out), opacity var(--hs-dur-panel) var(--hs-ease-out);
+}
+.hs-drawer-enter-from,
+.hs-drawer-leave-to { background-color: transparent; opacity: 0; }
+.hs-drawer-enter-from .sd,
+.hs-drawer-leave-to .sd { transform: translateX(24px); opacity: 0; }
 .sd-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto;

@@ -43,6 +43,69 @@ port_pid() { lsof -nP -iTCP:8899 -sTCP:LISTEN -t 2>/dev/null | head -1; }
 
 static_asset() { grep -oE 'index-[A-Za-z0-9_-]+\.js' "$APP_DIR/index.html" 2>/dev/null | head -1; }
 
+active_runs() {
+  [ -n "$(port_pid)" ] || return 0
+  node -e '
+    async function fetchList(url) {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : []);
+      } catch { return []; }
+    }
+    (async () => {
+      const [agents, datas] = await Promise.all([
+        fetchList("http://127.0.0.1:8899/api/job-runs?limit=50"),
+        fetchList("http://127.0.0.1:8899/api/data-job-runs?limit=50"),
+      ]);
+      const active = [];
+      for (const r of agents) {
+        if (r.status === "running" || r.status === "prechecking") {
+          active.push(`agent#${r.id}(${r.task_code || r.job_code || "unknown"}:${r.status})`);
+        }
+      }
+      for (const r of datas) {
+        if (r.status === "running" || r.status === "prechecking") {
+          active.push(`data#${r.id}(${r.task_code || r.job_code || "unknown"}:${r.status})`);
+        }
+      }
+      if (active.length) console.log(active.join(", "));
+    })();
+  ' 2>/dev/null || true
+}
+
+guard_active_runs() {
+  local mode="${1:-guard}"
+  local running
+  running="$(active_runs)"
+  [ -n "$running" ] || return 0
+  case "$mode" in
+    force)
+      echo "[warn] 检测到在途任务（$running），已指定 --force，继续强制重启"
+      return 0
+      ;;
+    wait)
+      echo "[wait] 检测到在途任务（$running），等待全部完成后自动切换..."
+      while :; do
+        sleep 5
+        running="$(active_runs)"
+        if [ -z "$running" ]; then
+          echo "[wait] 所有在途任务已结束，开始重启切换"
+          return 0
+        fi
+      done
+      ;;
+    *)
+      echo "[abort] 检测到在途任务，已阻止重启以避免中断：$running"
+      echo "  - 仅改了前端：使用 npm run reload:web（零停机，不中断任务）"
+      echo "  - 需重启后端并等待任务完成：使用 npm run reload:wait"
+      echo "  - 确认要强行中断任务并重启：使用 npm run reload:force"
+      return 1
+      ;;
+  esac
+}
+
 build_go_bin() {
   setup_go_env
   mkdir -p "$BACKEND_DIR/bin"
@@ -67,7 +130,7 @@ stop_app() {
   printf '[app] 停止 pid=%s，等待安全退出\n' "$pid"
   kill -TERM "$pid" || return 1
   local deadline=$(( $(date +%s) + 60 ))
-  while [ -n "$(port_pid)" ]; do
+  while kill -0 "$pid" 2>/dev/null || [ -n "$(port_pid)" ]; do
     if [ "$(date +%s)" -ge "$deadline" ]; then echo "[fail] 应用 60s 内未退出"; return 1; fi
     sleep 1
   done
@@ -106,7 +169,38 @@ start_app() {
   done
 }
 
+reload_web() (
+  load_env
+  local next backup=""
+  mkdir -p "$RUN_DIR" "$(dirname "$APP_DIR")" || exit 1
+  mkdir "$RUN_DIR/reload.lock" 2>/dev/null || { echo '[fail] 已有工作台更新在执行'; exit 1; }
+  next="$(mktemp -d "$RUN_DIR/web-next.XXXXXX")" || { rmdir "$RUN_DIR/reload.lock"; exit 1; }
+  trap '[ ! -d "$next" ] || rm -rf -- "$next"; rmdir "$RUN_DIR/reload.lock"' EXIT
+  trap 'exit 130' HUP INT TERM
+
+  npm run web:build -- --outDir "$next" --emptyOutDir || exit 1
+  if [ -d "$APP_DIR" ]; then backup="$(mktemp -d "$RUN_DIR/web-backup.XXXXXX")" || exit 1; fi
+  if [ -n "$backup" ]; then
+    mv "$APP_DIR" "$backup/app" || exit 1
+    printf '[web] 上一构建备份：%s\n' "$backup/app"
+  fi
+  if ! mv "$next" "$APP_DIR"; then
+    if [ -n "$backup" ]; then
+      mv "$backup/app" "$APP_DIR" || exit 1
+    fi
+    exit 1
+  fi
+  printf '[reload-web] 完成（未重启后端进程，在途任务不受影响），静态文件 %s\n' "$(static_asset)"
+)
+
 reload() (
+  local mode="guard"
+  case "${1:-}" in
+    --wait) mode="wait" ;;
+    --force) mode="force" ;;
+    "") ;;
+    *) echo "未知参数：$1（支持 --wait | --force）"; exit 2 ;;
+  esac
   load_env
   local old_pid next backup=""
   mkdir -p "$RUN_DIR" "$(dirname "$APP_DIR")" || exit 1
@@ -118,6 +212,8 @@ reload() (
   build_go_bin || exit 1
   npm run web:build -- --outDir "$next" --emptyOutDir || exit 1
   "$BIN_PATH" -check -data "$DATA_DIR" -static "$next" || exit 1
+
+  guard_active_runs "$mode" || exit 1
 
   old_pid="$(port_pid)"
   if [ -d "$APP_DIR" ]; then backup="$(mktemp -d "$RUN_DIR/web-backup.XXXXXX")" || exit 1; fi
@@ -178,9 +274,10 @@ watch() {
 }
 
 case "${1:-status}" in
-  reload) reload ;;
+  reload) reload "${2:-}" ;;
+  reload-web) reload_web ;;
   check) check ;;
   watch) watch ;;
   status) status ;;
-  *) echo "用法：$0 [reload|check|watch|status]"; exit 2 ;;
+  *) echo "用法：$0 [reload [--wait|--force]|reload-web|check|watch|status]"; exit 2 ;;
 esac

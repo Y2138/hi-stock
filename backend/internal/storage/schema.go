@@ -20,6 +20,7 @@ var DuckDBTables = []string{
 	"market_corporate_action",
 	"market_dragon_tiger_entry",
 	"market_factor_observation",
+	"market_fund_daily",
 	"market_futures_daily_detail",
 	"market_instrument",
 	"market_limit_event",

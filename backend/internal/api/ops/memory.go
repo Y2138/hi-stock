@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +49,7 @@ type memoryView struct {
 	UpdatedAt            string         `json:"updated_at"`
 }
 
-type memoryPolicy struct {
+type MemoryPolicy struct {
 	ValidityDays        int64 `json:"validity_days"`
 	StaleDays           int64 `json:"stale_days"`
 	InjectLimit         int64 `json:"inject_limit"`
@@ -207,100 +209,151 @@ func (a *API) memoryArchiveCandidates(_ http.ResponseWriter, r *http.Request) (a
 	if err != nil {
 		return nil, err
 	}
-	policy, err := a.readMemoryPolicy(context.Background())
+	policy, err := a.readMemoryPolicy(r.Context())
 	if err != nil {
 		return nil, err
 	}
-	cutoff := time.Now().Add(-time.Duration(policy.StaleDays) * 24 * time.Hour)
-	rows, err := a.store.OLTP.Reader.QueryContext(context.Background(),
+	suggestions, _, err := a.memoryRecommendations(r.Context(), policy, time.Now(), limit, 0)
+	return suggestions, err
+}
+
+// MemoryCleanupRecommendations reads the same policy and archive rules as the
+// Memory API and adds the legacy task's independent reverify reminders.
+func MemoryCleanupRecommendations(ctx context.Context, store *storage.Store, now time.Time) (MemoryPolicy, []map[string]any, []map[string]any, error) {
+	a := API{store: store}
+	policy, err := a.readMemoryPolicy(ctx)
+	if err != nil {
+		return policy, nil, nil, err
+	}
+	suggestions, reverify, err := a.memoryRecommendations(ctx, policy, now, 100, 50)
+	return policy, suggestions, reverify, err
+}
+
+func (a *API) memoryRecommendations(ctx context.Context, policy MemoryPolicy, now time.Time, archiveLimit, reverifyLimit int) ([]map[string]any, []map[string]any, error) {
+	rows, err := a.store.OLTP.Reader.QueryContext(ctx,
 		`SELECT id, title, status, review_ref, refuted_by_ref, refutation_pending_ref,
 		        last_verified_at, updated_at, content
 		   FROM agent_memory_artifact
-		  WHERE status IN ('active', 'review_required')
-		  ORDER BY last_verified_at ASC, id ASC LIMIT ?`, limit,
+		  WHERE status IN ('active', 'review_required')`,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	type candidate struct {
-		id           string
-		title        string
-		status       string
-		reviewRef    any
-		refutedByRef any
-		pendingRef   any
-		lastVerified string
-		updatedAt    string
-		contentHash  string
+		id                                  int64
+		title, status, verified, updatedAt  string
+		reviewRef, refutedByRef, pendingRef sql.NullString
+		lastVerified                        time.Time
+		contentHash                         string
 	}
-	candidates := make([]candidate, 0)
+	var candidates []candidate
 	hashCounts := map[string]int{}
 	for rows.Next() {
-		var id int64
-		var title, status, lastVerified, updatedAt, content string
-		var reviewRef, refutedByRef, pendingRef sql.NullString
-		if err := rows.Scan(&id, &title, &status, &reviewRef, &refutedByRef, &pendingRef, &lastVerified, &updatedAt, &content); err != nil {
-			return nil, err
+		var item candidate
+		var content string
+		if err := rows.Scan(&item.id, &item.title, &item.status, &item.reviewRef, &item.refutedByRef,
+			&item.pendingRef, &item.verified, &item.updatedAt, &content); err != nil {
+			return nil, nil, err
 		}
-		title, err := a.resolveRequiredText(title)
+		item.lastVerified, err = parseTime(item.verified)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		resolved, err := a.resolveRequiredText(content)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		contentHash := hashText(resolved)
-		hashCounts[contentHash]++
-		reviewValue, err := a.resolveText(reviewRef)
-		if err != nil {
-			return nil, err
-		}
-		refutedValue, err := a.resolveText(refutedByRef)
-		if err != nil {
-			return nil, err
-		}
-		pendingValue, err := a.resolveText(pendingRef)
-		if err != nil {
-			return nil, err
-		}
-		candidates = append(candidates, candidate{
-			id: idString(id), title: title, status: status,
-			reviewRef: reviewValue, refutedByRef: refutedValue,
-			pendingRef: pendingValue, lastVerified: lastVerified,
-			updatedAt: updatedAt, contentHash: contentHash,
-		})
+		item.contentHash = hashText(resolved)
+		hashCounts[item.contentHash]++
+		candidates = append(candidates, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]map[string]any, 0)
-	for _, item := range candidates {
-		reasons := make([]string, 0, 4)
-		if item.status == "review_required" {
-			if verified, err := parseTime(item.lastVerified); err == nil && verified.Before(cutoff) {
-				reasons = append(reasons, fmt.Sprintf("待核：超过 %d 天未补证", policy.StaleDays))
+	// SQLite stores timestamps as text; order by their instants like PostgreSQL.
+	sort.Slice(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.lastVerified.Equal(b.lastVerified) {
+			return a.id < b.id
+		}
+		return a.lastVerified.Before(b.lastVerified)
+	})
+	const legacyTimestamp = "2006-01-02T15:04:05.000000Z"
+	const day = 24 * time.Hour
+	staleBefore := now.Add(-time.Duration(policy.StaleDays) * day)
+	reverifyBefore := now.Add(-time.Duration(policy.ValidityDays) * day)
+	suggestions := make([]map[string]any, 0)
+	reverify := make([]map[string]any, 0)
+	for i, item := range candidates {
+		// Legacy archive caps the ordered live rows before filtering reasons.
+		// Reverify instead filters by active + due before applying its own limit.
+		due := len(reverify) < reverifyLimit && item.status == "active" && item.lastVerified.Before(reverifyBefore)
+		if i >= archiveLimit && !due {
+			continue
+		}
+		title, err := a.resolveRequiredText(item.title)
+		if err != nil {
+			return nil, nil, err
+		}
+		lastVerified := item.lastVerified.UTC().Format(legacyTimestamp)
+		if due {
+			elapsedSeconds := now.Unix() - item.lastVerified.Unix()
+			if now.Nanosecond() < item.lastVerified.Nanosecond() {
+				elapsedSeconds--
 			}
+			reverify = append(reverify, map[string]any{
+				"id": idString(item.id), "title": title, "last_verified_at": lastVerified,
+				"days_since_verified": elapsedSeconds / 86400,
+			})
+		}
+		if i >= archiveLimit {
+			continue
+		}
+		reasons := make([]string, 0, 3)
+		if item.status == "review_required" && item.lastVerified.Before(staleBefore) {
+			reasons = append(reasons, fmt.Sprintf("待核：超过 %d 天未补证", policy.StaleDays))
 		}
 		if hashCounts[item.contentHash] > 1 {
 			reasons = append(reasons, "重复：与另一条正文完全相同")
 		}
-		if item.refutedByRef != nil {
-			reasons = append(reasons, fmt.Sprintf("反例已核实、已暂停引用，待你归档：%v", item.refutedByRef))
-		} else if item.pendingRef != nil {
-			reasons = append(reasons, fmt.Sprintf("反例待核（未核实，仍在引用）：%v", item.pendingRef))
+		if item.refutedByRef.Valid {
+			ref, err := a.resolveRequiredText(item.refutedByRef.String)
+			if err != nil {
+				return nil, nil, err
+			}
+			reasons = append(reasons, "反例已核实、已暂停引用，待你归档："+ref)
+		} else if item.pendingRef.Valid {
+			ref, err := a.resolveRequiredText(item.pendingRef.String)
+			if err != nil {
+				return nil, nil, err
+			}
+			reasons = append(reasons, "反例待核（未核实，仍在引用）："+ref)
 		}
 		if len(reasons) == 0 {
 			continue
 		}
-		out = append(out, map[string]any{
-			"id": item.id, "title": item.title, "status": item.status,
-			"review_ref": item.reviewRef, "last_verified_at": item.lastVerified,
-			"updated_at": item.updatedAt, "reasons": reasons,
+		reviewRef, err := a.resolveText(item.reviewRef)
+		if err != nil {
+			return nil, nil, err
+		}
+		updatedAt := item.updatedAt
+		if reverifyLimit == 0 {
+			// The HTTP API returns the stored optimistic-lock baseline unchanged.
+			lastVerified = item.verified
+		} else {
+			instant, err := parseTime(updatedAt)
+			if err != nil {
+				return nil, nil, err
+			}
+			updatedAt = instant.UTC().Format(legacyTimestamp)
+		}
+		suggestions = append(suggestions, map[string]any{
+			"id": idString(item.id), "title": title, "status": item.status, "review_ref": reviewRef,
+			"last_verified_at": lastVerified, "updated_at": updatedAt, "reasons": reasons,
 		})
 	}
-	return out, nil
+	return suggestions, reverify, nil
 }
 
 func (a *API) memoryArchive(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -398,8 +451,8 @@ func archiveFailure(id string, status any, message string) map[string]any {
 	return map[string]any{"id": id, "ok": false, "status": status, "error": message}
 }
 
-func (a *API) readMemoryPolicy(ctx context.Context) (memoryPolicy, error) {
-	policy := memoryPolicy{ValidityDays: 90, StaleDays: 30, InjectLimit: 6}
+func (a *API) readMemoryPolicy(ctx context.Context) (MemoryPolicy, error) {
+	policy := MemoryPolicy{ValidityDays: 90, StaleDays: 30, InjectLimit: 6}
 	var raw sql.NullString
 	err := a.store.OLTP.Reader.QueryRowContext(ctx,
 		"SELECT memory_policy FROM system_setting WHERE singleton = 1",
@@ -413,8 +466,8 @@ func (a *API) readMemoryPolicy(ctx context.Context) (memoryPolicy, error) {
 	return normalizeMemoryPolicy(raw), nil
 }
 
-func normalizeMemoryPolicy(raw sql.NullString) memoryPolicy {
-	policy := memoryPolicy{ValidityDays: 90, StaleDays: 30, InjectLimit: 6}
+func normalizeMemoryPolicy(raw sql.NullString) MemoryPolicy {
+	policy := MemoryPolicy{ValidityDays: 90, StaleDays: 30, InjectLimit: 6}
 	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
 		return policy
 	}
@@ -422,22 +475,44 @@ func normalizeMemoryPolicy(raw sql.NullString) memoryPolicy {
 	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
 		return policy
 	}
-	if len(stored) == 0 {
-		return policy
-	}
-	if value, ok := numericValue(stored["validity_days"]); ok {
-		policy.ValidityDays = clampInt(value, 1, 3650)
-	}
-	if value, ok := numericValue(stored["stale_days"]); ok {
-		policy.StaleDays = clampInt(value, 1, 3650)
-	}
-	if value, ok := numericValue(stored["inject_limit"]); ok {
-		policy.InjectLimit = clampInt(value, 1, 20)
-	}
-	if value, ok := stored["pending_confirmation"].(bool); ok {
-		policy.PendingConfirmation = value
-	}
+	policy.ValidityDays = storedMemoryDays(stored, "validity_days", policy.ValidityDays, 3650)
+	policy.StaleDays = storedMemoryDays(stored, "stale_days", policy.StaleDays, 3650)
+	policy.InjectLimit = storedMemoryDays(stored, "inject_limit", policy.InjectLimit, 20)
+	policy.PendingConfirmation, _ = stored["pending_confirmation"].(bool)
 	return policy
+}
+
+// Legacy normalization clamps finite stored values (even zero or negative);
+// the HTTP save path still requires positive values.
+func storedMemoryDays(stored map[string]any, key string, fallback, max int64) int64 {
+	raw, exists := stored[key]
+	if !exists {
+		return fallback
+	}
+	var n float64
+	switch value := raw.(type) {
+	case float64:
+		n = value
+	case string:
+		if str := strings.TrimSpace(value); str != "" {
+			var err error
+			n, err = strconv.ParseFloat(str, 64)
+			if err != nil {
+				return fallback
+			}
+		}
+	case bool:
+		if value {
+			n = 1
+		}
+	case nil:
+	default:
+		return fallback
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return fallback
+	}
+	return int64(math.Min(math.Max(math.Round(n), 1), float64(max)))
 }
 
 func numericValue(raw any) (int64, bool) {

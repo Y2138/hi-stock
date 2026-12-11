@@ -4,9 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/llm"
 )
 
 var llmProviderKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
@@ -839,50 +838,23 @@ func (a *API) probeLLMModel(w http.ResponseWriter, r *http.Request) (int, any, e
 		result["elapsed_ms"] = time.Since(started).Milliseconds()
 		return http.StatusOK, result, nil
 	}
-	status := probeHTTP(r.Context(), baseURL.String, protocol.String, apiKey.String)
-	result["status"] = status
-	result["ok"] = status == "ok"
-	result["elapsed_ms"] = time.Since(started).Milliseconds()
+	cfg := &llm.ModelConfig{
+		ProviderKey: providerKey.String,
+		APIProtocol: protocol.String,
+		BaseURL:     baseURL.String,
+		APIKey:      strings.TrimSpace(apiKey.String),
+		ModelKey:    modelKey.String,
+	}
+	probeRes := llm.ProbeConfig(r.Context(), nil, cfg, 15*time.Second)
+	result["status"] = probeRes.Status
+	result["ok"] = probeRes.OK
+	result["elapsed_ms"] = probeRes.ElapsedMs
+	result["checked_at"] = probeRes.CheckedAt
+	if probeRes.HTTPStatus > 0 {
+		result["http_status"] = probeRes.HTTPStatus
+	}
+	if probeRes.Detail != "" {
+		result["detail"] = probeRes.Detail
+	}
 	return http.StatusOK, result, nil
-}
-
-func probeHTTP(ctx context.Context, baseURL, protocol, apiKey string) string {
-	if strings.TrimSpace(baseURL) == "" {
-		return "unsupported"
-	}
-	timeoutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(timeoutCtx, http.MethodGet, baseURL, nil)
-	if err != nil {
-		return "unsupported"
-	}
-	if protocol == "anthropic-messages" {
-		request.Header.Set("x-api-key", apiKey)
-		request.Header.Set("anthropic-version", "2023-06-01")
-	} else {
-		request.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return "timeout"
-		}
-		return "error"
-	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-	switch {
-	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
-		return "auth"
-	case response.StatusCode == http.StatusTooManyRequests:
-		return "rate_limited"
-	case response.StatusCode == http.StatusNotFound:
-		return "unsupported"
-	case response.StatusCode >= 200 && response.StatusCode < 400:
-		return "ok"
-	case response.StatusCode == http.StatusBadRequest:
-		return "unsupported"
-	default:
-		return "error"
-	}
 }

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/httpserver"
 	"hi-stock/backend/internal/indicators"
 )
@@ -135,12 +136,9 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) (int, any, error) {
 
 func (a *API) instruments(r *http.Request) (any, error) {
 	q := queryMap(r)
-	kind := ""
-	if _, exists := q["kind"]; exists {
-		kind = strings.TrimSpace(firstQuery(q, "kind"))
-		if !containsString(instrumentKinds, kind) {
-			return nil, httpserver.BadRequest("kind 必须是 stock/etf/index/board/fund/futures")
-		}
+	kind := strings.TrimSpace(firstQuery(q, "kind"))
+	if kind != "" && !containsString(instrumentKinds, kind) {
+		return nil, httpserver.BadRequest("kind 必须是 stock/etf/index/board/fund/futures")
 	}
 	limit, err := parseQueryInt(firstQuery(q, "limit"), 50, 1, 200, "limit")
 	if err != nil {
@@ -156,12 +154,9 @@ func (a *API) instruments(r *http.Request) (any, error) {
 
 func (a *API) instrumentSearch(r *http.Request) (any, error) {
 	q := queryMap(r)
-	kind := ""
-	if _, exists := q["kind"]; exists {
-		kind = strings.TrimSpace(firstQuery(q, "kind"))
-		if !containsString(instrumentKinds, kind) {
-			return nil, httpserver.BadRequest("kind 必须是 stock/etf/index/board/fund/futures")
-		}
+	kind := strings.TrimSpace(firstQuery(q, "kind"))
+	if kind != "" && !containsString(instrumentKinds, kind) {
+		return nil, httpserver.BadRequest("kind 必须是 stock/etf/index/board/fund/futures")
 	}
 	query := strings.TrimSpace(firstQuery(q, "q"))
 	if query == "" {
@@ -572,13 +567,24 @@ func (a *API) marketBars(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	var rows []rawBar
+	if instrument != nil {
+		rows, err = a.loadBars(r.Context(), instrument.ID, freq, start, end)
+		if err != nil {
+			return nil, err
+		}
+	}
+	source := "stored"
+	if !storedOnly && freq == "day" && remoteTickerCode(code) &&
+		(len(rows) == 0 || (start != "" && rows[len(rows)-1].BarDate < start)) {
+		instrument, rows, err = a.onDemandDailyBars(r.Context(), instrument, code, start, end)
+		if err != nil {
+			return nil, err
+		}
+		source = "remote_on_demand"
+	}
 	if instrument == nil {
 		return nil, httpserver.NotFound("未知标的代码：" + code)
-	}
-
-	rows, err := a.loadBars(r.Context(), instrument.ID, freq, start, end)
-	if err != nil {
-		return nil, err
 	}
 	closes := make([]float64, len(rows))
 	for index, row := range rows {
@@ -622,7 +628,7 @@ func (a *API) marketBars(r *http.Request) (any, error) {
 	return map[string]any{
 		"instrument":  instrument,
 		"bars":        output,
-		"data_source": "stored",
+		"data_source": source,
 		"indicators": map[string]any{
 			"requested":           include,
 			"source":              "on_demand",
@@ -633,6 +639,68 @@ func (a *API) marketBars(r *http.Request) (any, error) {
 			"gaps":                []any{},
 		},
 	}, nil
+}
+
+func (a *API) onDemandDailyBars(ctx context.Context, instrument *instrumentRow, code, start, end string) (*instrumentRow, []rawBar, error) {
+	upstream := func() error {
+		return &httpserver.APIError{HTTPStatus: http.StatusBadGateway, Code: "MARKET_UPSTREAM_UNAVAILABLE", Message: "第三方日线暂不可用，请检查数据源凭据、交易日与标的状态"}
+	}
+	if instrument == nil {
+		hits, err := a.remoteInstrumentSearch(ctx, code)
+		if err != nil {
+			return nil, nil, upstream()
+		}
+		for _, hit := range hits {
+			if hit.Code == code {
+				instrument = &instrumentRow{Code: code, Name: hit.Name, Kind: hit.Kind, Ticker: hit.Ticker, Exchange: hit.Exchange, SourceAssetType: hit.SourceAssetType, LifecycleStatus: hit.LifecycleStatus, Capabilities: hit.Capabilities}
+				break
+			}
+		}
+		if instrument == nil {
+			return nil, nil, httpserver.NotFound("未知标的代码：" + code)
+		}
+	}
+	client, err := datasource.NewHithinkClientFromStore(ctx, a.store)
+	if err != nil {
+		return nil, nil, upstream()
+	}
+	loc := time.FixedZone("CST", 8*3600)
+	last := time.Now().In(loc)
+	if end != "" {
+		last, _ = time.ParseInLocation("2006-01-02", end, loc)
+	}
+	lookbackYears := 6
+	if instrument.Kind == "etf" || instrument.Kind == "fund" {
+		lookbackYears = 5
+	}
+	first := last.AddDate(-lookbackYears, 0, 0)
+	if start != "" {
+		first, _ = time.ParseInLocation("2006-01-02", start, loc)
+	}
+	if first.After(last) || last.After(first.AddDate(10, 0, 0)) {
+		return nil, nil, httpserver.BadRequest("远程日线日期范围无效或超过 10 年")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var rows []rawBar
+	for cursor := first; !cursor.After(last); {
+		until := cursor.AddDate(3, 0, -1)
+		if until.After(last) {
+			until = last
+		}
+		bars, err := client.FetchKline(ctx, code, cursor.Format("2006-01-02"), until.Format("2006-01-02"), "forward")
+		if err != nil && !errors.Is(err, datasource.ErrNoKline) {
+			return nil, nil, upstream()
+		}
+		for _, bar := range bars {
+			rows = append(rows, rawBar{BarDate: bar.BarDate, BarTime: bar.BarTime, Open: bar.Open, High: bar.High, Low: bar.Low, Close: bar.Close, Volume: bar.Volume, Turnover: bar.Turnover, Adjustment: &bar.Adjustment, Channel: bar.Channel})
+		}
+		cursor = until.AddDate(0, 0, 1)
+	}
+	if len(rows) == 0 {
+		return nil, nil, upstream()
+	}
+	return instrument, rows, nil
 }
 
 func parseIncludes(raw string) ([]string, error) {

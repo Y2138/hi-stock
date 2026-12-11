@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/storage"
 )
 
@@ -269,7 +270,7 @@ func TestInstanceHomeReadinessCoverage(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("coverage items = %d", len(items))
 	}
-	if _, err := (&Workbench{store: h.store}).buildHomeIndexBoard(context.Background(), "2025-01-02"); err != nil {
+	if _, err := (&Workbench{store: h.store}).buildHomeIndexBoard(context.Background(), "2025-01-02", false); err != nil {
 		t.Fatalf("buildHomeIndexBoard: %v", err)
 	}
 
@@ -505,6 +506,25 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 	if got := mapValue(t, retried, "retried"); got != true {
 		t.Fatalf("retry response = %#v", retried)
 	}
+	// A formal cron preopen failure must reach the original executor, including
+	// a Go claim from before the evidence protocol was registered.
+	marketID, _, err := w.insertRun(ctx, insertRunInput{
+		JobCode: "market_preopen_adjust", JobName: "盘前调整", JobType: "analysis",
+		TargetDate: "2025-01-02", TriggerKind: "cron", Status: "failed",
+		SessionPhase: "preopen", ScopeKey: "market_preopen_adjust", Formal: true,
+		SideEffectPolicy: "full", SnapshotID: &snapshotID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.mux = http.NewServeMux()
+	Register(h.mux, h.store, func(_ context.Context, action string, params map[string]any) (any, error) {
+		if action != "analysis.retry" || params["job_code"] != "market_preopen_adjust" || params["run_id"] != strconvFormat(marketID) {
+			t.Fatalf("unexpected retry dispatch: %q %#v", action, params)
+		}
+		return map[string]any{"run_id": params["run_id"], "status": "running"}, nil
+	})
+	h.post(t, "/api/workbench/analysis/market/runs/"+strconvFormat(marketID)+"/retry", nil, http.StatusAccepted)
 }
 
 func TestAnalysisIntradayAdoptCandidate(t *testing.T) {
@@ -761,6 +781,10 @@ func TestSectorsRadarMembersAnalyzeAndRuns(t *testing.T) {
 		(id, snapshot_id, member_instrument_id) VALUES (1, 1, 10)`); err != nil {
 		t.Fatalf("insert concept member: %v", err)
 	}
+	if _, err := h.store.OLAP.DB.ExecContext(ctx, `INSERT INTO market_dragon_tiger_entry
+		(id, trade_date, dataset_type, instrument_id) VALUES (1, '2025-01-02', 'all', 10), (2, '2025-01-02', 'hot_money', NULL)`); err != nil {
+		t.Fatalf("insert dragon tiger entries: %v", err)
+	}
 	coverage := h.get(t, "/api/workbench/sectors?date=2025-01-02")
 	if got := mapValue(t, coverage, "summary", "total"); int(got.(float64)) < 1 {
 		t.Fatalf("sector coverage summary = %v", got)
@@ -794,6 +818,9 @@ func TestSectorsRadarMembersAnalyzeAndRuns(t *testing.T) {
 	}
 
 	w := &Workbench{store: h.store}
+	if ids, err := w.sectorDragonSet(ctx, "2025-01-02"); err != nil || len(ids) != 1 || !ids[10] {
+		t.Fatalf("stock-linked dragon tiger entries = %v, err %v", ids, err)
+	}
 	if _, err := h.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO agent_version
 		(id, agent_id, version_no, tools, created_at) VALUES (301, 201, 1, '["submit_sector_selection"]', ?)`,
 		nowISO(time.Now())); err != nil {
@@ -805,7 +832,6 @@ func TestSectorsRadarMembersAnalyzeAndRuns(t *testing.T) {
 		nowISO(time.Now()), nowISO(time.Now())); err != nil {
 		t.Fatalf("insert sector job definition: %v", err)
 	}
-	_ = w
 	analyze := h.post(t, "/api/workbench/sectors/analyze", map[string]any{"date": "2025-01-02"}, http.StatusCreated)
 	if got := mapValue(t, analyze, "date"); got != "2025-01-02" {
 		t.Fatalf("analyze date = %v", got)
@@ -1039,6 +1065,9 @@ func TestTriggerFuncHook(t *testing.T) {
 		t.Fatalf("storage.Open: %v", err)
 	}
 	defer store.Close()
+	if _, err := store.OLAP.DB.ExecContext(ctx, `INSERT INTO market_trading_day (trade_date,is_open) VALUES ('2025-01-02',true)`); err != nil {
+		t.Fatal(err)
+	}
 	var gotKind string
 	mux := http.NewServeMux()
 	Register(mux, store, func(_ context.Context, kind string, params map[string]any) (any, error) {
@@ -1046,7 +1075,7 @@ func TestTriggerFuncHook(t *testing.T) {
 		return map[string]any{"run_id": "99", "status": "queued", "params": params}, nil
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/workbench/analysis/market/trigger",
-		strings.NewReader(`{"mode":"intraday","target_date":"2025-01-02"}`))
+		strings.NewReader(`{"mode":"postclose_rerun","target_date":"2025-01-02"}`))
 	req.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
 	mux.ServeHTTP(recorder, req)
@@ -1074,4 +1103,197 @@ func TestSQLiteHelpers(t *testing.T) {
 	if err := h.store.OLAP.DB.QueryRow("SELECT 1").Scan(&one); err != nil || one != 1 {
 		t.Fatalf("duckdb query: %v", err)
 	}
+}
+
+func TestWorkbenchParityFixes(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	w := &Workbench{store: h.store}
+
+	// 1. WORKBENCH_SCHEDULER=off reflected in /api/workbench/instance
+	t.Setenv("WORKBENCH_SCHEDULER", "off")
+	inst := h.get(t, "/api/workbench/instance")
+	if got := mapValue(t, inst, "scheduler", "running"); got != false {
+		t.Fatalf("scheduler.running with WORKBENCH_SCHEDULER=off = %v, want false", got)
+	}
+	if got := mapValue(t, inst, "scheduler", "declared"); got != "off" {
+		t.Fatalf("scheduler.declared = %v, want off", got)
+	}
+
+	// 2. Empty sector_today returns structured unpublished object & pool_review includes counts:nil
+	briefing := h.get(t, "/api/workbench/home/briefing?date=2025-01-02")
+	if got := mapValue(t, briefing, "sector_today", "status"); got != "unpublished" {
+		t.Fatalf("empty sector_today.status = %v, want unpublished", got)
+	}
+	if got := mapValue(t, briefing, "sector_today", "reason"); got != "no_run" {
+		t.Fatalf("empty sector_today.reason = %v, want no_run", got)
+	}
+	poolReview := mapValue(t, briefing, "daily_results", "pool_review").(map[string]any)
+	if counts, exists := poolReview["counts"]; !exists || counts != nil {
+		t.Fatalf("missing pool_review counts = (%v, %v), want (nil, true)", counts, exists)
+	}
+
+	// 3. sector_today deduplicates candidates by code and caps unique boards at 3
+	_, _, err := w.insertRun(ctx, insertRunInput{
+		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
+		TargetDate: "2025-01-02", TriggerKind: "manual", Status: "success",
+		Formal: true,
+		Artifacts: []any{map[string]any{
+			"kind": branchArtifactKind, "business_key": "sector:parity",
+			"slots": map[string]any{
+				"1": map[string]any{
+					"status": "success",
+					"output": map[string]any{
+						"instruments": []any{
+							map[string]any{"code": "600000.SH"},
+							map[string]any{"code": "000001.SZ"},
+						},
+						"sectors": []any{
+							map[string]any{"board_code": "881001.SH", "board_name": "银行"},
+							map[string]any{"board_code": "881002.SH", "board_name": "证券"},
+						},
+					},
+				},
+				"2": map[string]any{
+					"status": "success",
+					"output": map[string]any{
+						"instruments": []any{
+							map[string]any{"code": "600000.SH"}, // duplicate across branches
+						},
+						"sectors": []any{
+							map[string]any{"board_code": "881001.SH", "board_name": "银行"}, // duplicate
+							map[string]any{"board_code": "881003.SH", "board_name": "保险"},
+							map[string]any{"board_code": "881004.SH", "board_name": "多元金融"},
+						},
+					},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("insert sector run: %v", err)
+	}
+	briefing = h.get(t, "/api/workbench/home/briefing?date=2025-01-02")
+	if got := int(mapValue(t, briefing, "sector_today", "candidates").(float64)); got != 2 {
+		t.Fatalf("sector_today.candidates = %d, want 2 (deduped)", got)
+	}
+	boards := arrayValue(t, mapValue(t, briefing, "sector_today", "boards"))
+	if len(boards) != 3 {
+		t.Fatalf("sector_today.boards len = %d, want 3 (capped & deduped)", len(boards))
+	}
+}
+
+func TestHomeIndicesRelayPostCloseAndFallback(t *testing.T) {
+	h := newHarness(t)
+
+	// Seeded market has daily bars up to 2025-01-02 (prev close 3000 for 000001.SH) and trading day 2025-01-03.
+	// Simulate 2025-01-03 15:30 Beijing time (after close, no 2025-01-03 daily bar in DuckDB).
+	origNow := homeNowFunc
+	origRelay := relayIndexQuotesFn
+	t.Cleanup(func() {
+		homeNowFunc = origNow
+		relayIndexQuotesFn = origRelay
+	})
+
+	postClose := time.Date(2025, 1, 3, 15, 30, 0, 0, beijingLocation())
+	homeNowFunc = func() time.Time { return postClose }
+
+	t.Run("post-close missing today bar triggers relay and overlays without writing DuckDB", func(t *testing.T) {
+		var called int
+		var gotForce bool
+		snapAt := time.Date(2025, 1, 3, 15, 0, 0, 0, beijingLocation())
+		prevCloseSH := 3000.0
+		relayIndexQuotesFn = func(_ context.Context, _ *storage.Store, codes []string, forceRefresh bool) datasource.RelayResult[string, datasource.SnapshotQuote] {
+			called++
+			gotForce = forceRefresh
+			return datasource.RelayResult[string, datasource.SnapshotQuote]{
+				Items: map[string]datasource.SnapshotQuote{
+					"000001.SH": {
+						Code:           "000001.SH",
+						TradeDate:      "2025-01-03",
+						Close:          3060.0,
+						PrevClose:      &prevCloseSH,
+						TimestampMs:    snapAt.UnixMilli(),
+						TimestampKnown: true,
+					},
+				},
+				Meta: datasource.RelayMeta{
+					Source:    "hithink",
+					AsOf:      snapAt.Format(time.RFC3339),
+					FetchedAt: postClose.Format(time.RFC3339),
+					Freshness: datasource.FreshnessLive,
+				},
+			}
+		}
+
+		resp := h.get(t, "/api/workbench/home/indices?refresh=1")
+		if called != 1 {
+			t.Fatalf("relay called = %d, want 1", called)
+		}
+		if !gotForce {
+			t.Fatalf("forceRefresh = false, want true")
+		}
+		indices := arrayValue(t, mapValue(t, resp, "indices"))
+		if len(indices) == 0 {
+			t.Fatalf("expected non-empty indices")
+		}
+		first := asMap(indices[0])
+		if got := asString(first["bar_date"]); got != "2025-01-03" {
+			t.Fatalf("bar_date = %q, want 2025-01-03", got)
+		}
+		if got := first["price"].(float64); got != 3060.0 {
+			t.Fatalf("price = %v, want 3060.0", got)
+		}
+		if first["change_pct"] == nil || first["change_pct"].(float64) != 2.0 {
+			t.Fatalf("change_pct = %v, want 2.0", first["change_pct"])
+		}
+		if got := asString(first["price_source"]); got != "close" {
+			t.Fatalf("price_source = %q, want close", got)
+		}
+		if got := asString(first["gap"]); !strings.Contains(got, "实时中转") {
+			t.Fatalf("gap = %q, want source note containing 实时中转", got)
+		}
+		if got := asString(mapValue(t, resp, "status", "state")); got != "ok" {
+			t.Fatalf("status.state = %q, want ok", got)
+		}
+
+		// Verify DuckDB was NOT written with 2025-01-03 bar.
+		var cnt int
+		if err := h.store.OLAP.DB.QueryRow(`SELECT COUNT(*) FROM market_bar WHERE bar_date = CAST('2025-01-03' AS DATE)`).Scan(&cnt); err != nil {
+			t.Fatalf("query market_bar: %v", err)
+		}
+		if cnt != 0 {
+			t.Fatalf("market_bar 2025-01-03 count = %d, want 0 (relay must not write DuckDB)", cnt)
+		}
+	})
+
+	t.Run("relay fallback degrades smoothly to latest local close without breaking briefing", func(t *testing.T) {
+		relayIndexQuotesFn = func(_ context.Context, _ *storage.Store, _ []string, _ bool) datasource.RelayResult[string, datasource.SnapshotQuote] {
+			return datasource.RelayResult[string, datasource.SnapshotQuote]{
+				Items: map[string]datasource.SnapshotQuote{},
+				Meta: datasource.RelayMeta{
+					Source:    "hithink",
+					Freshness: datasource.FreshnessFallback,
+					Warning:   "upstream timeout",
+				},
+			}
+		}
+
+		briefing := h.get(t, "/api/workbench/home/briefing")
+		if got := asString(mapValue(t, briefing, "blocks", "indices", "state")); got != "ok" {
+			t.Fatalf("blocks.indices.state = %q, want ok", got)
+		}
+		msg := asString(mapValue(t, briefing, "blocks", "indices", "message"))
+		if !strings.Contains(msg, "2025-01-02") || !strings.Contains(msg, "upstream timeout") {
+			t.Fatalf("blocks.indices.message = %q, want fallback notice with local date and warning", msg)
+		}
+		indices := arrayValue(t, mapValue(t, briefing, "indices"))
+		first := asMap(indices[0])
+		if got := asString(first["bar_date"]); got != "2025-01-02" {
+			t.Fatalf("fallback bar_date = %q, want 2025-01-02", got)
+		}
+		if got := first["price"].(float64); got != 3000.0 {
+			t.Fatalf("fallback price = %v, want 3000.0", got)
+		}
+	})
 }

@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "start": "bash scripts/workbench-8899.sh reload",
+    "reload:web": "bash scripts/workbench-8899.sh reload-web",
+    "reload:wait": "bash scripts/workbench-8899.sh reload --wait",
+    "reload:force": "bash scripts/workbench-8899.sh reload --force",
     "test": "vitest run",
     "typecheck": "vue-tsc --noEmit -p web/tsconfig.json",
     "web:dev": "vite --config web/vite.config.ts",

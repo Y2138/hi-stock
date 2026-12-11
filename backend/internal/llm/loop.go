@@ -4,13 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
-// ToolHandler executes a registered read-only domain tool.
+// ToolHandler executes a registered domain tool.
 type ToolHandler func(ctx context.Context, args json.RawMessage) (any, error)
 
+// ToolKind classifies how a tool interacts with middleware such as EvidenceHook.
+type ToolKind string
+
+const (
+	// ToolKindEvidence (default when empty) is a read-only fact tool returning EvidenceResult.
+	ToolKindEvidence ToolKind = "evidence"
+	// ToolKindAction is a domain read/write helper (e.g. search_experiences, propose_*)
+	// that returns a plain JSON payload and is audited without evidence-blob replay.
+	ToolKindAction ToolKind = "action"
+	// ToolKindSubmit is a terminal submission tool.
+	ToolKindSubmit ToolKind = "submit"
+)
+
 type RegisteredTool struct {
+	Version string
+	Kind    ToolKind
 	Spec    ToolSpec
 	Handler ToolHandler
 }
@@ -38,14 +54,50 @@ func RunAgentLoop(
 	tools []RegisteredTool,
 	maxSteps int,
 ) (*LoopResult, error) {
+	return RunAgentLoopWithOptions(ctx, client, cfg, systemPrompt, userPrompt, tools, LoopOptions{MaxSteps: maxSteps})
+}
+
+type LoopOptions struct {
+	MaxSteps           int
+	TokenBudget        int
+	Timeout            time.Duration
+	ModelTurnTimeout   time.Duration // Bounds the provider request, excluding quota wait.
+	ForceRequiredTool  bool
+	ModelOutputLimit   int // Optional per-turn output cap below the configured model limit.
+	OnModelTurn        func(step int, elapsed time.Duration, usage Usage, err error)
+	OnToolCall         func(step int, call ToolCall, elapsed time.Duration, resultBytes int, err error)
+	RequiredSubmission string
+	SubmissionComplete func() bool               // Optional completion predicate for multi-stage submissions.
+	PlanSubmission     func() (ToolSpec, string) // Next incomplete stage and its scoped prompt.
+	BeforeModel        func(context.Context) (release func(), err error)
+	Invoke             func(context.Context, RegisteredTool, json.RawMessage) (any, error)
+}
+
+func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConfig, systemPrompt, userPrompt string, tools []RegisteredTool, opts LoopOptions) (*LoopResult, error) {
+	if client == nil || cfg == nil {
+		return nil, fmt.Errorf("agent model is not configured")
+	}
+	maxSteps := opts.MaxSteps
+	if opts.Timeout <= 0 {
+		opts.Timeout = 60 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
+	if opts.TokenBudget <= 0 {
+		opts.TokenBudget = 2000000
+	}
 	if maxSteps <= 0 {
-		maxSteps = 8
+		maxSteps = 200
 	}
 	specs := make([]ToolSpec, 0, len(tools))
-	handlers := make(map[string]ToolHandler, len(tools))
+	handlers := make(map[string]RegisteredTool, len(tools))
 	for _, t := range tools {
 		specs = append(specs, t.Spec)
-		handlers[t.Spec.Name] = t.Handler
+		handlers[t.Spec.Name] = t
+	}
+
+	if opts.RequiredSubmission != "" && handlers[opts.RequiredSubmission].Handler == nil {
+		return nil, fmt.Errorf("required submission tool is not registered")
 	}
 
 	messages := make([]Message, 0, 16)
@@ -55,15 +107,93 @@ func RunAgentLoop(
 	messages = append(messages, Message{Role: "user", Content: userPrompt})
 
 	result := &LoopResult{}
+	var lastFeedback string
+	consecutiveFail := map[string]int{}
+	tripped := map[string]bool{}
 	for step := 1; step <= maxSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		t0 := time.Now()
-		resp, err := client.Chat(ctx, cfg, messages, specs)
+		remaining := opts.TokenBudget - result.Usage.TotalTokens
+		if remaining <= 0 {
+			return result, fmt.Errorf("agent token budget exhausted")
+		}
+		turnSpecs := specs
+		required := opts.RequiredSubmission
+		nearBudget := opts.TokenBudget > 0 && result.Usage.TotalTokens >= opts.TokenBudget*80/100
+		if opts.PlanSubmission != nil {
+			spec, prompt := opts.PlanSubmission()
+			if handlers[spec.Name].Handler == nil {
+				return result, fmt.Errorf("planned submission tool is not registered")
+			}
+			required, turnSpecs = spec.Name, []ToolSpec{spec}
+			messages = messages[:0]
+			if systemPrompt != "" {
+				messages = append(messages, Message{Role: "system", Content: systemPrompt})
+			}
+			messages = append(messages, Message{Role: "user", Content: prompt + lastFeedback})
+		} else if required != "" && (step == maxSteps || nearBudget) {
+			// Force the required submission tool on the final turn or when
+			// approaching the token budget so the run lands cleanly instead of
+			// crashing mid-read.
+			turnSpecs = []ToolSpec{handlers[required].Spec}
+			messages = append(messages, Message{Role: "user", Content: "现在仅能调用指定的提交工具。请用已有证据完成结构化提交，明确写出缺项。"})
+		} else if step > 2 {
+			compactStaleToolMessages(messages, 2)
+		}
+		// A provider's reported usage is authoritative. Bound the next request
+		// against a conservative input estimate as well as the known output cap.
+		if opts.PlanSubmission != nil {
+			input, _ := json.Marshal(messages)
+			toolInput, _ := json.Marshal(turnSpecs)
+			inputEstimate := (len(input)+len(toolInput))/2 + 256
+			remaining -= inputEstimate
+			if cfg.ContextWindow > 0 {
+				remaining = min(remaining, cfg.ContextWindow-inputEstimate)
+			}
+			if remaining <= 0 {
+				return result, fmt.Errorf("agent token budget has no room for planned submission context and output")
+			}
+		}
+		resp, err := func() (*ChatResponse, error) {
+			if opts.BeforeModel != nil {
+				release, err := opts.BeforeModel(ctx)
+				if err != nil {
+					return nil, err
+				}
+				defer release()
+			}
+			turnCtx := ctx
+			if opts.ModelTurnTimeout > 0 {
+				var cancel context.CancelFunc
+				turnCtx, cancel = context.WithTimeout(ctx, opts.ModelTurnTimeout)
+				defer cancel()
+			}
+			limit := min(remaining, resolveMaxTokens(cfg, ChatOptions{}))
+			if opts.ModelOutputLimit > 0 {
+				limit = min(limit, opts.ModelOutputLimit)
+			}
+			chat := ChatOptions{MaxTokens: limit}
+			if opts.ForceRequiredTool && len(turnSpecs) == 1 && turnSpecs[0].Name == required {
+				chat.ForceTool = required
+			}
+			return client.ChatWithOptions(turnCtx, cfg, messages, turnSpecs, chat)
+		}()
+		if opts.OnModelTurn != nil {
+			var usage Usage
+			if resp != nil {
+				usage = resp.Usage
+			}
+			opts.OnModelTurn(step, time.Since(t0), usage, err)
+		}
 		if err != nil {
 			return result, fmt.Errorf("agent loop step %d: %w", step, err)
 		}
 		result.Usage.PromptTokens += resp.Usage.PromptTokens
 		result.Usage.CompletionTokens += resp.Usage.CompletionTokens
-		result.Usage.TotalTokens += resp.Usage.TotalTokens
+		result.Usage.TotalTokens += max(resp.Usage.TotalTokens, resp.Usage.PromptTokens+resp.Usage.CompletionTokens)
+		overBudget := result.Usage.TotalTokens > opts.TokenBudget
 		result.Steps = append(result.Steps, StepTrace{
 			Step:       step,
 			DurationMs: time.Since(t0).Milliseconds(),
@@ -72,8 +202,25 @@ func RunAgentLoop(
 		})
 
 		if len(resp.ToolCalls) == 0 {
-			result.FinalText = resp.Content
-			return result, nil
+			if resp.FinishReason == "error" || resp.FinishReason == "failed" || resp.FinishReason == "aborted" {
+				return result, fmt.Errorf("agent loop step %d: provider returned finish_reason=%s", step, resp.FinishReason)
+			}
+			if overBudget {
+				return result, fmt.Errorf("agent token budget exceeded")
+			}
+			if required == "" {
+				if strings.TrimSpace(resp.Content) == "" {
+					return result, fmt.Errorf("model returned no final answer")
+				}
+				result.FinalText = resp.Content
+				return result, nil
+			}
+			lastFeedback = "\n上一轮未收到有效调用。直接提交，不输出分析正文。"
+			if opts.PlanSubmission == nil {
+				messages = append(messages, Message{Role: "assistant", Content: resp.Content})
+			}
+			messages = append(messages, Message{Role: "user", Content: "尚未收到有效提交，请调用 " + required})
+			continue
 		}
 
 		messages = append(messages, Message{
@@ -82,32 +229,178 @@ func RunAgentLoop(
 			ToolCalls: resp.ToolCalls,
 		})
 
+		if len(resp.ToolCalls) > 24 {
+			return result, fmt.Errorf("too many tool calls in one turn")
+		}
+		lastFeedback = ""
 		for _, tc := range resp.ToolCalls {
-			var toolOutput string
-			h, ok := handlers[tc.Name]
-			if !ok {
-				toolOutput = fmt.Sprintf(`{"error":"unknown tool %s"}`, tc.Name)
-			} else {
-				out, err := h(ctx, json.RawMessage(tc.Arguments))
-				if err != nil {
-					b, _ := json.Marshal(map[string]any{"error": err.Error()})
-					toolOutput = string(b)
-				} else {
-					b, err := json.Marshal(out)
-					if err != nil {
-						toolOutput = fmt.Sprintf(`{"error":"marshal tool result: %v"}`, err)
-					} else {
-						toolOutput = string(b)
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			toolStart := time.Now()
+			tool, ok := handlers[tc.Name]
+			var out any
+			var callErr error
+			args := json.RawMessage(tc.Arguments)
+			switch {
+			case tripped[tc.Name] && tc.Name != required:
+				callErr = fmt.Errorf("TOOL_CIRCUIT_OPEN: tool %s tripped after repeated failures", tc.Name)
+			case !ok || tool.Handler == nil || ((opts.PlanSubmission != nil || step == maxSteps || overBudget) && required != "" && tc.Name != required):
+				callErr = fmt.Errorf("tool unavailable")
+			case overBudget && tc.Name != required:
+				callErr = fmt.Errorf("agent token budget exceeded")
+			case len(args) > 65536 || !json.Valid(args) || !strings.HasPrefix(strings.TrimSpace(string(args)), "{"):
+				callErr = fmt.Errorf("tool arguments must be a JSON object within 64 KiB")
+			case opts.Invoke != nil:
+				out, callErr = opts.Invoke(ctx, tool, args)
+			default:
+				out, callErr = tool.Handler(ctx, args)
+			}
+			if callErr != nil {
+				env := classifyToolError(tc.Name, callErr)
+				if tc.Name != required {
+					consecutiveFail[tc.Name]++
+					if (!env.Retryable && consecutiveFail[tc.Name] >= 2) || consecutiveFail[tc.Name] >= 4 {
+						tripped[tc.Name] = true
 					}
 				}
+				out = env
+				lastFeedback = "\n上一轮提交失败：" + callErr.Error() + "。请修正并直接提交。"
+			} else {
+				consecutiveFail[tc.Name] = 0
 			}
-			messages = append(messages, Message{
-				Role:       "tool",
-				ToolCallID: tc.ID,
-				Content:    toolOutput,
-			})
+			payload, err := json.Marshal(out)
+			if err != nil || len(payload) > 256<<10 {
+				payload = []byte(`{"error":"tool response invalid or too large; narrow the request"}`)
+			}
+			if opts.OnToolCall != nil {
+				opts.OnToolCall(step, tc, time.Since(toolStart), len(payload), callErr)
+			}
+			if err == nil && len(payload) <= 256<<10 && callErr == nil && tc.Name == required && (opts.SubmissionComplete == nil || opts.SubmissionComplete()) {
+				result.FinalText = string(payload)
+				return result, nil
+			}
+			messages = append(messages, Message{Role: "tool", ToolCallID: tc.ID, Content: string(payload)})
+			if callErr == nil && opts.PlanSubmission != nil {
+				// Once the planned receipt exists, the next turn targets the next missing stage.
+				break
+			}
+		}
+		if overBudget {
+			return result, fmt.Errorf("agent token budget exceeded")
 		}
 	}
 
 	return result, fmt.Errorf("agent loop reached max steps (%d) without final answer", maxSteps)
+}
+
+type toolErrorEnvelope struct {
+	Error     string `json:"error"`
+	Code      string `json:"code"`
+	Retryable bool   `json:"retryable"`
+	Hint      string `json:"hint"`
+}
+
+func classifyToolError(toolName string, err error) toolErrorEnvelope {
+	msg := err.Error()
+	switch {
+	case strings.HasPrefix(msg, "TOOL_CIRCUIT_OPEN"):
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      "TOOL_CIRCUIT_OPEN",
+			Retryable: false,
+			Hint:      "该工具已连续多次失败并熔断，禁止继续调用或试探，请基于已有信息完成任务。",
+		}
+	case strings.HasPrefix(msg, "EVIDENCE_PROVENANCE_REQUIRED"),
+		strings.HasPrefix(msg, "EVIDENCE_SCOPE_INVALID"),
+		strings.HasPrefix(msg, "EVIDENCE_PERSIST_FAILED"),
+		strings.HasPrefix(msg, "EVIDENCE_READ_FAILED"):
+		code := strings.SplitN(msg, ":", 2)[0]
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      code,
+			Retryable: false,
+			Hint:      "系统内部工具契约或存储异常，请勿重复试探调用此工具；请改用其他可用工具或在缺数说明中如实标注。",
+		}
+	case strings.HasPrefix(msg, "EVIDENCE_NOT_FOUND"):
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      "EVIDENCE_NOT_FOUND",
+			Retryable: false,
+			Hint:      "回放模式下无该条证据记录，请勿重复调用相同参数。",
+		}
+	case strings.HasPrefix(msg, "SUBMISSION_REJECTED"), strings.HasPrefix(msg, "TOOL_ACTION_FAILED"):
+		code := strings.SplitN(msg, ":", 2)[0]
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      code,
+			Retryable: true,
+			Hint:      "参数或业务校验未通过，请根据 error 中的具体原因修正后重试；若提示重复或超限则勿重复提交。",
+		}
+	case strings.Contains(msg, "tool arguments must be a JSON object"):
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      "INVALID_ARGS",
+			Retryable: true,
+			Hint:      "请传入合法的 JSON 对象作为工具参数。",
+		}
+	case msg == "tool unavailable" || msg == "agent token budget exceeded":
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      "TOOL_UNAVAILABLE",
+			Retryable: false,
+			Hint:      "当前阶段该工具不可用，请直接调用最终提交工具收口。",
+		}
+	default:
+		return toolErrorEnvelope{
+			Error:     msg,
+			Code:      "TOOL_ERROR",
+			Retryable: true,
+			Hint:      "工具执行失败，可调整参数重试一次；若连续失败请改用其他工具或如实说明缺数，切勿发送测试载荷。",
+		}
+	}
+}
+
+// compactStaleToolMessages shrinks large tool responses from older turns once
+// the conversation grows past 80 KiB, preventing O(N^2) prompt token growth
+// while keeping the most recent turns verbatim.
+func compactStaleToolMessages(messages []Message, keepRecentTurns int) {
+	totalChars := 0
+	for _, m := range messages {
+		totalChars += len(m.Content)
+	}
+	if totalChars <= 80000 {
+		return
+	}
+	// Find the boundary index of the last `keepRecentTurns` assistant turns.
+	cutoff := 0
+	turnsSeen := 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "assistant" {
+			turnsSeen++
+			if turnsSeen >= keepRecentTurns {
+				cutoff = i
+				break
+			}
+		}
+	}
+	for i := 0; i < cutoff; i++ {
+		if messages[i].Role != "tool" || len(messages[i].Content) <= 2000 {
+			continue
+		}
+		orig := len(messages[i].Content)
+		preview := messages[i].Content
+		if len(preview) > 400 {
+			preview = preview[:400]
+		}
+		stub, err := json.Marshal(map[string]any{
+			"compacted":      true,
+			"original_bytes": orig,
+			"note":           "older tool output compacted to preserve token budget; facts already seen in prior turn",
+			"preview":        preview,
+		})
+		if err == nil {
+			messages[i].Content = string(stub)
+		}
+	}
 }

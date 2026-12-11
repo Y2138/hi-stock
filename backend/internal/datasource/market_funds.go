@@ -1,0 +1,183 @@
+package datasource
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type MarketFundFact struct {
+	Metric, Series, Unit, SourceURL string
+	Value                           float64
+	FetchedAt                       time.Time
+}
+
+func FetchMarketFunds(ctx context.Context, date string) ([]MarketFundFact, []string) {
+	compact := strings.ReplaceAll(date, "-", "")
+	const sse = "https://www.sse.com.cn/"
+	const szse = "https://www.szse.cn/"
+	const szfund = "https://fund.szse.cn/"
+	const hkex = "https://www.hkex.com.hk/"
+	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	request := func(endpoint, referer string, params url.Values, dest any) error {
+		if len(params) > 0 {
+			endpoint += "?" + params.Encode()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Referer", referer)
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		res, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return fmt.Errorf("HTTP %d", res.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(endpoint, hkex) {
+			var ok bool
+			_, body, ok = bytes.Cut(body, []byte("="))
+			if !ok {
+				return errors.New("港交所响应无效")
+			}
+		}
+		return json.Unmarshal(bytes.TrimSuffix(bytes.TrimSpace(body), []byte(";")), dest)
+	}
+	parse := func(s string) (float64, bool) {
+		v, e := strconv.ParseFloat(strings.ReplaceAll(s, ",", ""), 64)
+		return v, e == nil && v >= 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
+	out := []MarketFundFact{}
+	gaps := []string{}
+	add := func(metric, series, unit, source string, value float64) {
+		out = append(out, MarketFundFact{metric, series, unit, source, value, time.Now().UTC()})
+	}
+	var shMargin struct {
+		Result []struct {
+			Date    string      `json:"opDate"`
+			Balance json.Number `json:"rzye"`
+			Code    *string     `json:"stockCode"`
+		}
+	}
+	if err := request("https://query.sse.com.cn/marketdata/tradedata/queryMargin.do", sse, url.Values{"beginDate": {compact}, "endDate": {compact}, "tabType": {""}, "stockCode": {""}, "isPagination": {"true"}}, &shMargin); err == nil && len(shMargin.Result) == 1 && shMargin.Result[0].Date == compact && shMargin.Result[0].Code == nil {
+		if v, ok := parse(shMargin.Result[0].Balance.String()); ok {
+			add("margin_balance", "SH", "CNY", sse+"market/othersdata/margin/sum/", v)
+		}
+	}
+	if len(out) == 0 {
+		gaps = append(gaps, "上交所融资余额缺失")
+	}
+	var szMargin []struct {
+		Metadata struct{ Subname string }
+		Data     []struct {
+			Balance string `json:"jrrzye"`
+		}
+	}
+	before := len(out)
+	if err := request(szse+"api/report/ShowReport/data", szse, url.Values{"SHOWTYPE": {"JSON"}, "CATALOGID": {"1837_xxpl"}, "TABKEY": {"tab1"}, "txtDate": {date}}, &szMargin); err == nil && len(szMargin) > 0 && szMargin[0].Metadata.Subname == date && len(szMargin[0].Data) == 1 {
+		if v, ok := parse(szMargin[0].Data[0].Balance); ok {
+			add("margin_balance", "SZ", "CNY", szse+"disclosure/margin/margin/index.html", v*1e8)
+		}
+	}
+	if len(out) == before {
+		gaps = append(gaps, "深交所融资余额缺失")
+	}
+	var stockConnect []struct {
+		Date, Market string
+		TradingDay   int
+		Content      []struct {
+			Table struct {
+				Schema [][]string
+				Tr     []struct{ Td [][]string }
+			}
+		}
+	}
+	hkURL := hkex + "eng/csm/DailyStat/data_tab_daily_" + compact + "e.js"
+	_ = request(hkURL, hkex, nil, &stockConnect)
+	for _, market := range []struct{ name, code string }{{"SSE Northbound", "SH"}, {"SZSE Northbound", "SZ"}} {
+		before = len(out)
+		for _, tab := range stockConnect {
+			if tab.Date != date || tab.Market != market.name || tab.TradingDay != 1 || len(tab.Content) == 0 {
+				continue
+			}
+			tbl := tab.Content[0].Table
+			if len(tbl.Schema) == 0 || len(tbl.Schema[0]) == 0 || tbl.Schema[0][0] != "Total Turnover" || len(tbl.Tr) == 0 || len(tbl.Tr[0].Td) != 1 || len(tbl.Tr[0].Td[0]) != 1 {
+				continue
+			}
+			if v, ok := parse(tbl.Tr[0].Td[0][0]); ok {
+				add("northbound_turnover", market.code, "CNY", hkURL, v*1e6)
+				break
+			}
+		}
+		if len(out) == before {
+			gaps = append(gaps, market.code+" 北向总成交额缺失")
+		}
+	}
+	var shETF struct {
+		PageHelp struct {
+			Total int
+			Data  []struct {
+				Date   string `json:"STAT_DATE"`
+				Code   string `json:"SEC_CODE"`
+				Shares string `json:"TOT_VOL"`
+			}
+		}
+	}
+	before = len(out)
+	if err := request("https://query.sse.com.cn/commonQuery.do", sse, url.Values{"isPagination": {"true"}, "sqlId": {"COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L"}, "STAT_DATE": {date}, "pageHelp.pageSize": {"3000"}, "pageHelp.pageNo": {"1"}, "pageHelp.beginPage": {"1"}, "pageHelp.endPage": {"1"}}, &shETF); err == nil {
+		seen := map[string]bool{}
+		for _, row := range shETF.PageHelp.Data {
+			if row.Date != date || len(row.Code) != 6 || strings.Trim(row.Code, "0123456789") != "" || seen[row.Code] {
+				continue
+			}
+			if v, ok := parse(row.Shares); ok {
+				add("etf_shares", row.Code+".SH", "shares", sse+"assortment/fund/etf/list/scale/", v*1e4)
+				seen[row.Code] = true
+			}
+		}
+	}
+	if len(out) == before || len(out)-before < shETF.PageHelp.Total {
+		gaps = append(gaps, "上交所 ETF 份额覆盖不足")
+	}
+	// The exchange's point-in-time history is per fund. Sample representative broad-market Shenzhen ETFs.
+	for _, code := range []string{"159915", "159919", "159922", "159949", "159967"} {
+		var szETF []struct {
+			Data []struct {
+				Date   string `json:"size_date"`
+				Code   string `json:"fund_code"`
+				Shares string `json:"current_size"`
+			}
+		}
+		before = len(out)
+		if err := request(szfund+"api/report/ShowReport/data", szfund+"marketdata/fundslist/index.html", url.Values{"SHOWTYPE": {"JSON"}, "CATALOGID": {"fund_jjgm"}, "TABKEY": {"tab1"}, "loading": {"first"}, "txtDm": {code}}, &szETF); err == nil && len(szETF) > 0 {
+			for _, row := range szETF[0].Data {
+				if row.Code == code && row.Date == date {
+					if v, ok := parse(row.Shares); ok {
+						add("etf_shares", code+".SZ", "shares", szfund+"marketdata/fundslist/index.html", v*1e4)
+						break
+					}
+				}
+			}
+		}
+		if len(out) == before {
+			gaps = append(gaps, code+".SZ ETF 份额缺失")
+		}
+	}
+	return out, gaps
+}

@@ -8,9 +8,11 @@ export const PHASE_LABELS: Record<string, string> = {
   recap: "复盘",
 };
 
+// 状态口径与 utils/task-status.ts 一致：queued（排队中）已随调度器重做移除，
+// prechecking（前置检查中）是 Agent 任务在等待前置数据时的在途状态。
 export const STATUS_LABELS: Record<string, string> = {
   planned: "待执行",
-  queued: "排队中",
+  prechecking: "前置检查中",
   acquiring: "取数与处理中",
   running: "分析中",
   committing: "发布中",

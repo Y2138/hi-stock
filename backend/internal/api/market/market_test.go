@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/storage"
 )
 
@@ -976,5 +977,241 @@ func TestCrossEngineMembershipDoesNotRequireMirroredInstruments(t *testing.T) {
 	}
 	if !foundDay {
 		t.Fatalf("coverage fallback missing day: %v", coverage)
+	}
+}
+
+func TestParityFixesEmptyKindAndFuturesReceiptsDateFilter(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Empty kind query param should be treated as no filter, matching Node.js.
+	listResp := env.do(t, http.MethodGet, "/api/instruments?kind=", nil)
+	requireStatus(t, listResp, http.StatusOK)
+	if len(decodeArray(t, listResp)) == 0 {
+		t.Fatalf("expected instruments for empty kind")
+	}
+	searchResp := env.do(t, http.MethodGet, "/api/instruments/search?q=平安&kind=", nil)
+	requireStatus(t, searchResp, http.StatusOK)
+	if len(decodeMap(t, searchResp)["local"].([]any)) == 0 {
+		t.Fatalf("expected search hits for empty kind")
+	}
+
+	// Futures receipts date filter runs on SQLite and must filter ISO dates without DuckDB CAST.
+	_, err := env.store.OLTP.Exec(context.Background(), `
+		INSERT OR REPLACE INTO futures_receipt_observation
+		  (product_code, report_date, external_code, amount, amount_change, equivalent_lots, source, unit, published_at, fetched_at)
+		VALUES
+		  ('CU', '2026-12-01', 'cu_w', 1000, 10, 200, 'shfe', '吨', '2026-12-01T08:00:00Z', '2026-12-01T09:00:00Z'),
+		  ('CU', '2026-12-08', 'cu_w', 1200, 200, 240, 'shfe', '吨', '2026-12-08T08:00:00Z', '2026-12-08T09:00:00Z')`)
+	if err != nil {
+		t.Fatalf("seed futures_receipt_observation: %v", err)
+	}
+	tabResp := env.do(t, http.MethodGet,
+		"/api/futures/CU2612.SH?view=tab&start=2026-12-05&end=2026-12-10", nil)
+	requireStatus(t, tabResp, http.StatusOK)
+	tabPayload := decodeMap(t, tabResp)
+	receipts := tabPayload["product_receipts"].(map[string]any)
+	items := receipts["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("unexpected filtered product_receipts count: %v", receipts)
+	}
+	for _, raw := range items {
+		if raw.(map[string]any)["report_date"] != "2026-12-08" {
+			t.Fatalf("expected only 2026-12-08 receipts, got: %v", receipts)
+		}
+	}
+}
+
+func TestFuturesLiveRelayOverlayAndFallback(t *testing.T) {
+	env := newTestEnv(t)
+	origRelay := relayFuturesSnapshots
+	t.Cleanup(func() { relayFuturesSnapshots = origRelay })
+
+	var lastForceRefresh bool
+	var lastCodes []string
+	prevSettle := 70200.0
+	vol := 12345.0
+	oi := 54321.0
+	chg := 600.0
+	chgPct := 0.8547
+
+	relayFuturesSnapshots = func(
+		_ context.Context, _ *storage.Store, codes []string, forceRefresh bool,
+	) datasource.RelayResult[string, datasource.FuturesLiveSnapshot] {
+		lastForceRefresh = forceRefresh
+		lastCodes = append([]string(nil), codes...)
+		return datasource.RelayResult[string, datasource.FuturesLiveSnapshot]{
+			Items: map[string]datasource.FuturesLiveSnapshot{
+				"CU2612.SH": {
+					Code:         "CU2612.SH",
+					Name:         "沪铜2612",
+					LastPrice:    70800,
+					PrevSettle:   &prevSettle,
+					Open:         70300,
+					High:         71000,
+					Low:          70100,
+					Change:       &chg,
+					ChangePct:    &chgPct,
+					Volume:       &vol,
+					OpenInterest: &oi,
+					TradeDate:    "2026-12-09",
+					AsOf:         "2026-12-09T14:30:00+08:00",
+					TimestampMs:  1796797800000,
+					Source:       "hithink_futures",
+				},
+			},
+			Meta: datasource.RelayMeta{
+				Source:    "hithink_futures",
+				AsOf:      "2026-12-09T14:30:00+08:00",
+				FetchedAt: "2026-12-09T14:30:01+08:00",
+				Freshness: datasource.FreshnessLive,
+			},
+		}
+	}
+
+	// 1. /api/futures?refresh=1 overlays live_quote and passes forceRefresh=true
+	listResp := env.do(t, http.MethodGet, "/api/futures?refresh=1", nil)
+	requireStatus(t, listResp, http.StatusOK)
+	if !lastForceRefresh || len(lastCodes) != 1 || lastCodes[0] != "CU2612.SH" {
+		t.Fatalf("unexpected relay call args: forceRefresh=%v codes=%v", lastForceRefresh, lastCodes)
+	}
+	list := decodeMap(t, listResp)
+	relayMeta := list["live_relay"].(map[string]any)
+	if relayMeta["freshness"] != datasource.FreshnessLive || relayMeta["source"] != "hithink_futures" {
+		t.Fatalf("unexpected list live_relay: %v", relayMeta)
+	}
+	firstContract := list["contracts"].([]any)[0].(map[string]any)
+	liveQuote := firstContract["live_quote"].(map[string]any)
+	if liveQuote["last_price"].(float64) != 70800 {
+		t.Fatalf("expected live_quote last_price=70800, got: %v", liveQuote)
+	}
+
+	// 2. /api/futures/{code} overlays live bar onto DESC bars and does not persist to DuckDB
+	var beforeCount int64
+	if err := env.store.OLAP.DB.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM market_bar WHERE instrument_id = 6 AND freq = 'futures_day'`).Scan(&beforeCount); err != nil {
+		t.Fatalf("count before: %v", err)
+	}
+	detailResp := env.do(t, http.MethodGet, "/api/futures/CU2612.SH?limit=10", nil)
+	requireStatus(t, detailResp, http.StatusOK)
+	if lastForceRefresh {
+		t.Fatalf("expected forceRefresh=false without refresh param")
+	}
+	detail := decodeMap(t, detailResp)
+	detailBars := detail["bars"].([]any)
+	if len(detailBars) != 6 {
+		t.Fatalf("expected 5 local + 1 live bar, got %d", len(detailBars))
+	}
+	latestBar := detailBars[0].(map[string]any)
+	if latestBar["bar_date"] != "2026-12-09" || latestBar["close"].(float64) != 70800 || latestBar["is_live"] != true {
+		t.Fatalf("unexpected latest detail bar: %v", latestBar)
+	}
+
+	// 3. /api/futures/{code}?view=tab overlays live bar onto ASC bars when in range
+	tabResp := env.do(t, http.MethodGet, "/api/futures/CU2612.SH?view=tab&start=2026-12-01&end=2026-12-09&limit=10&refresh=1", nil)
+	requireStatus(t, tabResp, http.StatusOK)
+	if !lastForceRefresh {
+		t.Fatalf("expected forceRefresh=true on tab refresh=1")
+	}
+	tab := decodeMap(t, tabResp)
+	tabItems := tab["bars"].(map[string]any)["items"].([]any)
+	if len(tabItems) != 6 {
+		t.Fatalf("expected 6 tab bars, got %d", len(tabItems))
+	}
+	lastTabBar := tabItems[len(tabItems)-1].(map[string]any)
+	if lastTabBar["bar_date"] != "2026-12-09" || lastTabBar["close"].(float64) != 70800 {
+		t.Fatalf("unexpected last tab bar: %v", lastTabBar)
+	}
+	var afterCount int64
+	if err := env.store.OLAP.DB.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM market_bar WHERE instrument_id = 6 AND freq = 'futures_day'`).Scan(&afterCount); err != nil {
+		t.Fatalf("count after: %v", err)
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("live snapshot must not write to DuckDB: before=%d after=%d", beforeCount, afterCount)
+	}
+
+	// 4. Fallback behavior: upstream fails, returns 200 with local bars and explicit warning
+	relayFuturesSnapshots = func(
+		_ context.Context, _ *storage.Store, _ []string, _ bool,
+	) datasource.RelayResult[string, datasource.FuturesLiveSnapshot] {
+		return datasource.RelayResult[string, datasource.FuturesLiveSnapshot]{
+			Items: map[string]datasource.FuturesLiveSnapshot{},
+			Meta: datasource.RelayMeta{
+				Source:    "hithink_futures",
+				FetchedAt: "2026-12-09T14:31:00+08:00",
+				Freshness: datasource.FreshnessFallback,
+				Warning:   "实时行情暂不可用，已降级为本地日线",
+			},
+		}
+	}
+
+	fbListResp := env.do(t, http.MethodGet, "/api/futures", nil)
+	requireStatus(t, fbListResp, http.StatusOK)
+	fbList := decodeMap(t, fbListResp)
+	fbMeta := fbList["live_relay"].(map[string]any)
+	if fbMeta["freshness"] != datasource.FreshnessFallback || fbMeta["warning"] == "" {
+		t.Fatalf("expected fallback warning on list, got: %v", fbMeta)
+	}
+	if _, hasLive := fbList["contracts"].([]any)[0].(map[string]any)["live_quote"]; hasLive {
+		t.Fatalf("expected no live_quote on fallback")
+	}
+
+	fbTabResp := env.do(t, http.MethodGet, "/api/futures/CU2612.SH?view=tab&start=2026-12-01&end=2026-12-09&limit=10", nil)
+	requireStatus(t, fbTabResp, http.StatusOK)
+	fbTab := decodeMap(t, fbTabResp)
+	fbTabItems := fbTab["bars"].(map[string]any)["items"].([]any)
+	if len(fbTabItems) != 5 {
+		t.Fatalf("expected 5 local bars preserved on fallback, got %d", len(fbTabItems))
+	}
+	fbTabMeta := fbTab["live_relay"].(map[string]any)
+	if fbTabMeta["freshness"] != datasource.FreshnessFallback || fbTabMeta["warning"] == "" {
+		t.Fatalf("expected fallback warning on tab, got: %v", fbTabMeta)
+	}
+}
+
+func TestMarketStructureDefaultDate(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Without date: auto-resolves to latest date with structure data (2026-12-08)
+	resp := env.do(t, http.MethodGet, "/api/market/structure?dataset=limit_up&page=1&size=50", nil)
+	requireStatus(t, resp, http.StatusOK)
+	payload := decodeMap(t, resp)
+	if payload["date"] != "2026-12-08" {
+		t.Fatalf("expected default date 2026-12-08, got %v", payload["date"])
+	}
+	items, ok := payload["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("expected 1 limit_up item, got %v", payload["items"])
+	}
+	counts, ok := payload["counts"].(map[string]any)
+	if !ok || counts["limit_up"] != float64(1) || counts["limit_ladder"] != float64(1) {
+		t.Fatalf("unexpected counts: %v", payload["counts"])
+	}
+
+	// 2. Empty database without date: falls back to current Beijing date and returns 200
+	ctx := context.Background()
+	emptyStore, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("open empty storage: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = emptyStore.Close()
+	})
+	emptyEnv := &testEnv{store: emptyStore, mux: http.NewServeMux()}
+	Register(emptyEnv.mux, emptyStore)
+
+	emptyResp := emptyEnv.do(t, http.MethodGet, "/api/market/structure?dataset=limit_up", nil)
+	requireStatus(t, emptyResp, http.StatusOK)
+	emptyPayload := decodeMap(t, emptyResp)
+	expectedToday := time.Now().In(time.FixedZone("CST", 8*3600)).Format(time.DateOnly)
+	if emptyPayload["date"] != expectedToday {
+		t.Fatalf("expected fallback date %s on empty db, got %v", expectedToday, emptyPayload["date"])
+	}
+	if emptyPayload["status"] != "missing" {
+		t.Fatalf("expected status missing on empty db, got %v", emptyPayload["status"])
+	}
+	emptyItems, ok := emptyPayload["items"].([]any)
+	if !ok || len(emptyItems) != 0 {
+		t.Fatalf("expected empty items on empty db, got %v", emptyPayload["items"])
 	}
 }

@@ -9,7 +9,7 @@
 | `backend/cmd/server/` | Go 主服务入口（HTTP API、SPA 静态托管、内置 Cron 调度与 `-check` 预检） |
 | `backend/cmd/migrate-pg/` | 历史 PostgreSQL → DuckDB / SQLite / Zstd 一次性离线迁移工具 |
 | `backend/cmd/verify-parity/` | 接口回归与延迟对照验证工具 |
-| `backend/internal/storage/` | 双引擎存储层（DuckDB 13 表、SQLite WAL 78 表、Zstd 内容寻址块存储） |
+| `backend/internal/storage/` | 双引擎存储层（DuckDB 14 表、SQLite WAL 79 表、Zstd 内容寻址块存储） |
 | `backend/internal/indicators/` | 向量化技术指标（MA / MACD / RSI14）与五维股性现算引擎 |
 | `backend/internal/api/` | `market`、`workbench`、`ops` 全部领域 HTTP 路由 |
 | `backend/internal/datasource/` | 扶摇 / 金十行情与消息采集 |
@@ -51,12 +51,15 @@ npm test                 # 前端 Vitest 单元测试
 
 | 命令 | 用途 |
 | --- | --- |
-| `npm start` | 编译 Go 二进制、构建前端、执行 `-check` 预检并平滑重启 8899 |
+| `npm start` | 全量编译前后端、预检并平滑重启 8899；**若有在途任务（`running`/`prechecking`）默认阻止重启**，避免误杀 |
+| `npm run reload:web` | **仅热更新前端静态产物**（不重启 Go 进程，零停机、不中断在途任务） |
+| `npm run reload:wait` | 全量编译后，等待所有在途任务自然结束再自动重启 8899 |
+| `npm run reload:force` | 强制中断在途任务并立即重启 8899（仅紧急排查时使用） |
 | `npm run workbench:status` | 查看监听 PID、健康状态、引擎版本、静态产物与数据体积 |
 | `npm run workbench:preflight` | 只读预检数据目录与前端产物（不启动服务） |
 | `npm run workbench:watch` | 监听 `backend/` 与 `web/src/` 变化并自动热更新 |
 
-`npm start` 由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动：先编译新二进制与候选前端并执行只读预检，再安全停止旧进程、替换 `backend/public/app/` 并拉起新进程。运行日志与上一份前端产物备份保存在 `.build/workbench-8899/`。详见[启动预检](docs/ops/工作台启动预检.md)与[配置与运行口径](docs/ops/配置与运行口径.md)。
+`npm start` 由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动：先编译新二进制与候选前端并执行只读预检，在停旧进程前会检查 8899 是否存在 `running` / `prechecking` 任务；改前端样式或页面时优先使用 `npm run reload:web`，改后端且有任务在跑时使用 `npm run reload:wait`。运行日志与上一份前端产物备份保存在 `.build/workbench-8899/`。详见[启动预检](docs/ops/工作台启动预检.md)与[配置与运行口径](docs/ops/配置与运行口径.md)。
 
 ### 独立单二进制部署（无源码 / 无 Node 运行时）
 
@@ -89,5 +92,11 @@ docker compose up -d app
   cd backend && go build -o bin/migrate-pg ./cmd/migrate-pg
   ./bin/migrate-pg -env ../.env.local -out ./data -skip-bench
   ```
-- 冷备份与迁移：先停服务，将整个 `backend/data/`（`market.duckdb`、`oltp.db`、`blobs/` 必须成套保存）打包备份；热备份可通过系统内置卷快照接口触发。
+- 冷备份与迁移：先停服务，将整个 `backend/data/`（`market.duckdb`、`oltp.db`、`blobs/` 必须成套保存）打包备份；热备份可通过系统内置卷快照接口触发。也可用脚本完成打包、校验与还原：
+  ```bash
+  scripts/duckdb-snapshot.sh backup                      # 停服后打包到 private-backups/duckdb-snapshots/
+  scripts/duckdb-snapshot.sh verify <包路径>              # 校验 sha256 与三件套完整性
+  scripts/duckdb-snapshot.sh restore <包路径>             # 还原（覆盖，需确认）
+  ```
+- 反向迁移：仓库只提供 PG → DuckDB 单向工具，没有 DuckDB 写回 PG 的程序。pg 历史现场保留在 `private-backups/唯一备份/`，DuckDB 反向迁移以 `backend/data/` 整包为源。完整口径见[反向迁移与备份](docs/ops/反向迁移与备份.md)。
 - 安全与 Git 边界：服务无认证，宿主机默认强制仅允许监听 `127.0.0.1`。不要把 `.env.local`、`backend/data/`、`backend/bin/`、`backend/public/app/`、私有备份或运行日志提交到 Git。详见[维护规范](AGENTS.md)。

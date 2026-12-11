@@ -194,3 +194,14 @@ CREATE TABLE IF NOT EXISTS "market_stock_character_latest" (
   "profile_json" VARCHAR,
   "updated_at" TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS market_fund_daily (
+  trade_date DATE NOT NULL,
+  metric VARCHAR NOT NULL,
+  series VARCHAR NOT NULL,
+  value DOUBLE NOT NULL,
+  unit VARCHAR NOT NULL,
+  source_url VARCHAR NOT NULL,
+  fetched_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (trade_date, metric, series, fetched_at)
+);

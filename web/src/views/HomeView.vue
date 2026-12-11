@@ -6,6 +6,7 @@ import { today } from "@internationalized/date";
 import { apiClient } from "../api/client";
 import UiDatePicker from "../components/forms/UiDatePicker.vue";
 import { linkedDay } from "../utils/briefing";
+import { openTaskRunDrawer } from "../utils/task-run-drawer";
 
 interface Point { at: string; price: number }
 interface Coverage { bars: number; first_at: string; last_at: string; breaks: number }
@@ -195,6 +196,11 @@ const reportLink = computed(() => report.value
 const FAILURE_JOB_CODE = "market_postclose_expectation";
 const failureLink = computed(() => failure.value
   ? `/tasks?code=${FAILURE_JOB_CODE}&run=${failure.value.run_id}` : null);
+
+/** 首页所有批次号 / 运行号：点击直接打开全站执行详情抽屉，不再跳页。 */
+function openRun(runId: string | number | null | undefined): void {
+  openTaskRunDrawer({ runId: String(runId ?? ""), kind: "agent" });
+}
 const formalLabel = computed(() => {
   const item = report.value;
   if (!item) return "";
@@ -442,7 +448,40 @@ function statusTone(status: string): string {
       </div>
     </div>
 
-    <p v-if="loading" class="muted" role="status">正在读取首页…</p>
+    <!-- 首屏加载：按真实驾驶舱骨架（主分时 / 四指矩阵 / 解析 / 缺项 / 磁贴）占位，不跳版（DESIGN.md §6.2） -->
+    <div v-if="loading" class="skeleton-home" role="status" aria-label="正在读取驾驶舱" data-testid="home-skeleton">
+      <div class="stage">
+        <div class="card sk-focus">
+          <span class="hs-skeleton sk-line head"></span>
+          <span class="hs-skeleton sk-chart"></span>
+          <div class="sk-slots">
+            <span v-for="slot in 3" :key="slot" class="hs-skeleton sk-slot"></span>
+          </div>
+        </div>
+        <div class="matrix">
+          <div v-for="card in 4" :key="card" class="sk-index">
+            <span class="hs-skeleton sk-line"></span>
+            <span class="hs-skeleton sk-line head"></span>
+            <span class="hs-skeleton sk-mini"></span>
+          </div>
+        </div>
+      </div>
+      <div class="stage">
+        <div v-for="block in 2" :key="block" class="card sk-block">
+          <span class="hs-skeleton sk-line head"></span>
+          <span class="hs-skeleton sk-line"></span>
+          <span class="hs-skeleton sk-line"></span>
+          <span class="hs-skeleton sk-line short"></span>
+        </div>
+      </div>
+      <div class="tiles">
+        <div v-for="tile in 4" :key="tile" class="sk-tile">
+          <span class="hs-skeleton sk-line"></span>
+          <span class="hs-skeleton sk-line short"></span>
+        </div>
+      </div>
+      <span class="sk-note muted">正在读取驾驶舱…</span>
+    </div>
     <div v-else-if="error" class="card error-card" role="alert" data-testid="home-error">
       <strong>首页读面读取失败</strong>
       <p class="muted">{{ error }}</p>
@@ -453,7 +492,8 @@ function statusTone(status: string): string {
       <p v-if="failure" class="card failure-card" role="status" data-testid="home-failure">
         <strong>{{ failure.label }}</strong>
         <span class="num">
-          运行 #{{ failure.run_id }}
+          <button type="button" class="run-link" :aria-label="`查看运行 #${failure.run_id} 的执行详情`"
+                  data-testid="home-failure-run" @click="openRun(failure.run_id)">运行 #{{ failure.run_id }}</button>
           <template v-if="failure.target_date"> · 分析日 {{ failure.target_date }}</template>
           · {{ failure.code ?? "未记录错误码" }} · 结束于 {{ clockFull(failure.finished_at) }}
         </span>
@@ -461,7 +501,7 @@ function statusTone(status: string): string {
       </p>
 
       <div class="stage">
-        <section class="card focus" data-testid="home-chart"
+        <section class="card focus hoverable" data-testid="home-chart"
                  :data-state="blocks?.indices.state">
           <div class="card-head">
             <h2>{{ mainIndex?.name ?? "指数" }} 主分时</h2>
@@ -536,9 +576,11 @@ function statusTone(status: string): string {
       </div>
 
       <div class="stage">
-        <section class="card report" data-testid="home-report" :data-state="blocks?.market.state">
+        <section class="card report hoverable" data-testid="home-report" :data-state="blocks?.market.state">
           <div class="card-head">
-            <h2>大盘核心解析<template v-if="report"> · 批次 #{{ report.run_id }}</template></h2>
+            <h2>大盘核心解析<template v-if="report"> ·
+              <button type="button" class="run-link num" data-testid="home-report-run"
+                      @click="openRun(report.run_id)">批次 #{{ report.run_id }}</button></template></h2>
             <a v-if="reportLink" class="head-link" :href="reportLink" data-testid="home-report-link">查看完整大盘结论 →</a>
           </div>
           <div v-if="marketError" class="block-error" data-testid="home-market-error">
@@ -547,7 +589,8 @@ function statusTone(status: string): string {
           </div>
           <template v-else-if="report">
             <p class="report-meta num">
-              <strong>运行 #{{ report.run_id }}</strong>
+              <button type="button" class="run-link num" data-testid="home-report-run-meta"
+                      @click="openRun(report.run_id)">运行 #{{ report.run_id }}</button>
               <span class="pill" :class="statusTone(report.status)">{{ report.status_label }}</span>
               <span>{{ formalLabel }}</span>
               <span v-if="phaseLabel">{{ phaseLabel }}</span>
@@ -571,7 +614,7 @@ function statusTone(status: string): string {
           </p>
         </section>
 
-        <section class="card gaps" data-testid="home-gaps">
+        <section class="card gaps hoverable" data-testid="home-gaps">
           <div class="card-head">
             <h2>影响判断的缺项<template v-if="report">（{{ report.material_gaps.length }}）</template></h2>
           </div>
@@ -591,10 +634,12 @@ function statusTone(status: string): string {
       </div>
 
       <div class="stage">
-        <section class="card sector" data-testid="home-sector" :data-state="blocks?.sector_today.state"
+        <section class="card sector hoverable" data-testid="home-sector" :data-state="blocks?.sector_today.state"
                  :data-status="sector?.status ?? ''">
           <div class="card-head">
-            <h2>{{ selectedDay ? '当日关注板块' : '今日关注板块' }}<template v-if="sector?.run_id && sector.branches_done !== null"> · 批次 #{{ sector.run_id }}</template></h2>
+            <h2>{{ selectedDay ? '当日关注板块' : '今日关注板块' }}<template v-if="sector?.run_id && sector.branches_done !== null"> ·
+              <button type="button" class="run-link num" data-testid="home-sector-run"
+                      @click="openRun(sector.run_id)">批次 #{{ sector.run_id }}</button></template></h2>
             <a v-if="sector?.link" class="head-link" :href="sector.link" data-testid="home-sector-link">
               {{ sector.branches_done !== null ? "查看原批次" : "查看该次运行" }} →
             </a>
@@ -628,13 +673,15 @@ function statusTone(status: string): string {
               <span class="muted">{{ sector.message }}</span>
             </p>
             <p v-if="sector.later_failure" class="later-failure num" data-testid="home-sector-later-failure">
-              更晚的运行 #{{ sector.later_failure.run_id }} 失败<template v-if="sector.later_failure.finished_at">（结束于 {{ clockFull(sector.later_failure.finished_at) }}）</template>，不影响上面的批次。
+              <button type="button" class="run-link" data-testid="home-sector-later-run"
+                      @click="openRun(sector.later_failure.run_id)">更晚的运行 #{{ sector.later_failure.run_id }}</button>
+              失败<template v-if="sector.later_failure.finished_at">（结束于 {{ clockFull(sector.later_failure.finished_at) }}）</template>，不影响上面的批次。
               <a :href="sector.later_failure.link">查看该次运行</a>
             </p>
           </template>
         </section>
 
-        <section class="card daily" aria-label="其他当日结论" data-testid="home-daily">
+        <section class="card daily hoverable" aria-label="其他当日结论" data-testid="home-daily">
           <div class="card-head">
             <h2>其他当日结论</h2>
             <span class="muted small num">{{ todayLabel }}</span>
@@ -705,11 +752,15 @@ function statusTone(status: string): string {
   border-radius:var(--hs-radius-panel); padding:14px 16px; box-shadow:var(--hs-shadow);
 }
 .card-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px }
-.card-head h2 { margin:0; font-size:15px }
+.card-head h2 { margin:0; font-size:15px; font-weight:600; letter-spacing:-0.01em }
+/* KPI / 大盘 / 板块 / 池子卡片：悬停只提亮 1px 边框，不做位移、不加阴影（DESIGN.md §4.5、§6.3） */
+.hoverable { transition:border-color var(--hs-dur-fast) var(--hs-ease-out) }
+.hoverable:hover { border-color:var(--hs-border-strong) }
 .head-link { margin-left:auto; font-size:13px; color:var(--hs-accent-text) }
-.code { font-size:12px; color:var(--hs-text-muted) }
-.price { font-size:30px; font-weight:600; line-height:1.1 }
-.pct { font-size:13px }
+.code { font-size:12px; color:var(--hs-text-muted); font-variant-numeric:tabular-nums; letter-spacing:0.04em }
+/* Hero Price：30px / 1.10 / 700 / -0.02em（DESIGN.md §3.2），数字全部等宽 */
+.price { font-size:30px; font-weight:700; line-height:1.1; letter-spacing:-0.02em; font-variant-numeric:tabular-nums }
+.pct { font-size:13px; font-weight:600; font-variant-numeric:tabular-nums }
 .pct.up { color:var(--hs-market-up) }
 .pct.down { color:var(--hs-market-down) }
 .chart-meta { margin:0 }
@@ -730,7 +781,7 @@ function statusTone(status: string): string {
   border-radius:var(--hs-radius-panel); padding:10px 12px; color:inherit;
   transition:background-color 160ms ease, border-color 160ms ease;
 }
-.index-card:hover { background:var(--hs-bg-surface-hover) }
+.index-card:hover { background:var(--hs-bg-surface-hover); border-color:var(--hs-border-strong) }
 .index-card.active {
   border-color:var(--hs-accent); box-shadow:inset 0 0 0 1px var(--hs-accent-border);
   background:var(--hs-bg-surface-hover);
@@ -738,15 +789,16 @@ function statusTone(status: string): string {
 .index-top { display:flex; align-items:baseline; justify-content:space-between; gap:6px }
 .index-top .name { font-size:13px; color:var(--hs-text-secondary) }
 .index-mid { display:flex; align-items:baseline; gap:8px }
-.index-mid .price { font-size:19px }
+.index-mid .price { font-size:19px; line-height:1.2; letter-spacing:-0.015em }
 .mini { width:100%; height:44px; color:var(--hs-accent); opacity:.85 }
 .mini-empty { font-size:11px; line-height:44px }
-.asof { font-size:11px }
+.asof { font-size:11px; font-variant-numeric:tabular-nums }
 .stage { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(0,1fr); gap:14px; align-items:start }
-.report-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 0; font-size:13px }
-.report-times { display:flex; flex-wrap:wrap; gap:14px; margin:4px 0 0 }
-.headline { margin:10px 0 0; font-size:16px; font-weight:600 }
-.commentary { margin:6px 0 0; font-size:13px; color:var(--hs-text-secondary) }
+.report-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 0; font-size:13px; font-variant-numeric:tabular-nums }
+.report-times { display:flex; flex-wrap:wrap; gap:14px; margin:6px 0 0 }
+/* Lead Conclusion 14px / 1.50 / 600，主标题再大一级；正文 13px / 1.62，拉开阅读呼吸感 */
+.headline { margin:12px 0 0; font-size:15px; font-weight:600; line-height:1.5; letter-spacing:-0.005em }
+.commentary { margin:6px 0 0; font-size:13px; line-height:1.62; color:var(--hs-text-secondary) }
 .findings { margin:8px 0 0; padding-left:18px; font-size:13px; color:var(--hs-text-secondary) }
 .findings li + li { margin-top:2px }
 .gap-text { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
@@ -778,15 +830,49 @@ function statusTone(status: string): string {
   display:flex; flex-direction:column; gap:6px; padding:12px 14px; min-height:82px;
   border-radius:var(--hs-radius-panel); border:1px solid var(--hs-border-subtle);
   background:var(--hs-bg-surface); color:inherit; text-decoration:none;
-  transition:border-color 160ms ease, background-color 160ms ease;
+  transition:border-color var(--hs-dur-fast) var(--hs-ease-out), background-color var(--hs-dur-fast) var(--hs-ease-out);
 }
 .tile:hover { border-color:var(--hs-accent-border); background:var(--hs-bg-surface-hover) }
 .tile-name { font-size:14px; font-weight:600 }
 .tile-hint { font-size:12px }
+/* 批次号 / 运行号入口：行内链接样式按钮，点击开抽屉而不是跳页（§4.6 幽灵按钮） */
+.run-link {
+  display:inline; padding:0; border:0; background:none; font:inherit; font-weight:600;
+  color:var(--hs-accent-text); cursor:pointer; border-radius:4px;
+  font-variant-numeric:tabular-nums; text-decoration:underline; text-underline-offset:3px;
+  text-decoration-color:var(--hs-accent-border);
+}
+.run-link:hover { text-decoration-color:currentColor; }
+.run-link:focus-visible { outline:2px solid var(--hs-accent); outline-offset:2px; }
+.later-failure .run-link { color:var(--hs-status-danger); text-decoration-color:currentColor; }
 .failure-card, .error-card { display:flex; flex-wrap:wrap; align-items:center; gap:10px; font-size:13px }
 .failure-card { border-color:var(--hs-status-warn) }
 .error-card { border-color:var(--hs-status-danger) }
 .muted { color:var(--hs-text-muted) }
+/* 首屏骨架：结构与真实驾驶舱一致，卡片等高，读取完成后位置不跳（DESIGN.md §6.2） */
+.skeleton-home { display:flex; flex-direction:column; gap:14px }
+.sk-focus, .sk-block, .sk-index, .sk-tile {
+  background:var(--hs-bg-surface); border:1px solid var(--hs-border-subtle); border-radius:var(--hs-radius-panel);
+}
+.sk-focus { padding:14px 16px; display:flex; flex-direction:column; gap:10px }
+.sk-chart { height:136px; width:100%; border-radius:var(--hs-radius-inset) }
+.sk-slots { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:8px }
+.sk-slot { height:44px; border-radius:var(--hs-radius-inset) }
+.sk-index { padding:10px 12px; display:flex; flex-direction:column; gap:8px }
+.sk-mini { height:44px; border-radius:var(--hs-radius-inset) }
+.sk-block { padding:14px 16px; display:flex; flex-direction:column; gap:10px }
+.sk-tile { padding:12px 14px; min-height:82px; display:flex; flex-direction:column; gap:8px }
+.sk-line { height:12px; width:100%; display:block }
+.sk-line.head { height:15px; width:42% }
+.sk-line.short { width:58% }
+.sk-note { font-size:12px; margin-top:-4px }
+@media (max-width: 1023px) {
+  .skeleton-home .tiles { grid-template-columns:repeat(2, minmax(0,1fr)) }
+}
+@media (max-width: 767px) {
+  .sk-slots { grid-template-columns:minmax(0,1fr) }
+  .sk-tile { min-height:96px }
+}
 @media (max-width: 1279px) {
   .stage { grid-template-columns:minmax(0,1.35fr) minmax(0,1fr) }
 }

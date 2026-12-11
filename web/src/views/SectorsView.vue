@@ -11,6 +11,7 @@ import { apiClient } from "../api/client";
 import { linkedDay } from "../utils/briefing";
 import { instrumentName, namedText, resolveNames } from "../utils/instrument-names";
 import { openMarketDrawer } from "../utils/market-drawer";
+import { openTaskRunDrawer } from "../utils/task-run-drawer";
 import {
   PHASE_LABELS,
   STATUS_LABELS,
@@ -110,7 +111,7 @@ let verifyReturnFocus: HTMLElement | null = null;
 
 const phaseLabels = PHASE_LABELS;
 const statusLabels = STATUS_LABELS;
-const ACTIVE = ["queued", "acquiring", "running", "committing"];
+const ACTIVE = ["prechecking", "acquiring", "running", "committing"];
 const branch = computed(() => detail.value?.branches.find((item) => item.branch_id === branchId.value) ?? null);
 const parsedSnapshotGaps = computed(() => (detail.value?.snapshot?.gaps ?? []).map(parseGapItem));
 const branchErrorInfo = computed(() => friendlyBranchError(branch.value?.error ?? null));
@@ -162,7 +163,7 @@ const branchLabel = (item: BranchView) => item.agent_name ?? `Agent #${item.agen
 /** 板块名优先用分支里带出来的名称，查不到就显示代码，不写「名称待核」。 */
 function boardLabel(code: string | null): string {
   if (!code) return "板块未记录";
-  const found = detail.value?.branches.flatMap((item) => item.boards).find((item) => item.board_code === code);
+  const found = detail.value?.branches?.flatMap((item) => item.boards ?? []).find((item) => item?.board_code === code);
   return found?.name || code;
 }
 function open(code: string, name: string | null, kind: string) {
@@ -293,7 +294,7 @@ async function confirmAdopt(): Promise<void> {
   const res = await apiClient.post<Receipt>(`/api/workbench/analysis/runs/${id}/adopt`, {
     action: "add_to_pool",
     instrument_code: target.candidate.instrument_code,
-    board_code: target.candidate.board_code ?? target.branch.boards[0]?.board_code ?? "",
+    board_code: target.candidate.board_code ?? target.branch.boards?.[0]?.board_code ?? "",
     branch_id: target.branch.branch_id,
     submission_id: target.candidate.submission_id,
   });
@@ -446,7 +447,9 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
 
       <template v-else-if="runId && (detail || legacy) && !error">
         <div class="run-meta" data-testid="run-meta">
-          <strong>运行 #{{ runId }}</strong>
+          <button type="button" class="run-link" data-testid="sectors-run"
+                  :aria-label="`查看运行 #${runId} 的执行详情`"
+                  @click="openTaskRunDrawer({ runId, kind: 'agent' })">运行 #{{ runId }}</button>
           <span v-if="detail">· {{ phaseLabels[detail.run.session_phase ?? ""] ?? "分析" }} · {{ statusLabels[detail.run.status] ?? detail.run.status }}
             <template v-if="detail.run.formal"> · 正式</template></span>
           <span v-if="detail">· 分析时点 {{ clockFull(detail.run.analysis_at) }}</span>
@@ -482,27 +485,27 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
             <template v-if="b.output">
               <p v-if="b.output.sectors?.length" class="muted">板块：{{ b.output.sectors.map((sector) => sector.board_name || sector.board_code).join("、") }}</p>
               <ul class="list">
-                <li v-for="pick in b.output.instruments" :key="pick.code">
+                <li v-for="pick in b.output.instruments || []" :key="pick.code">
                   <button type="button" class="link-code" @click="open(pick.code, pick.name, 'stock')">{{ instrumentName(pick.code, pick.name) }}</button>
                   <span class="muted"> · {{ pick.reason }}</span>
                 </li>
               </ul>
-              <p v-if="!b.output.instruments.length" class="muted">空名单：{{ b.output.empty_reason || "当次未记录原因" }}</p>
+              <p v-if="!b.output.instruments?.length" class="muted">空名单：{{ b.output.empty_reason || "当次未记录原因" }}</p>
             </template>
           </article>
         </section>
 
         <template v-else-if="detail">
           <div class="branches" role="group" aria-label="冻结分支">
-            <button v-for="b in detail.branches" :key="b.branch_id" type="button" class="btn small branch-tab"
+            <button v-for="b in detail.branches || []" :key="b.branch_id" type="button" class="btn small branch-tab"
               :class="{ primary: b.branch_id === branchId }" :aria-pressed="b.branch_id === branchId"
               data-testid="branch-tab" @click="selectBranch(b.branch_id)">
               <span>{{ branchLabel(b) }}</span>
-              <span v-if="b.status === 'success'" class="tab-count">{{ b.candidates.length }} 只</span>
+              <span v-if="b.status === 'success'" class="tab-count">{{ b.candidates?.length ?? 0 }} 只</span>
               <span v-else class="pill" :class="b.status === 'failed' ? 'bad' : 'warn'">{{ statusLabels[b.status] ?? b.status }}</span>
             </button>
           </div>
-          <p v-if="detail.branches.length === 0" class="muted">本次运行没有冻结分支。</p>
+          <p v-if="(detail.branches?.length ?? 0) === 0" class="muted">本次运行没有冻结分支。</p>
 
           <section v-if="branch" class="branch-block" data-testid="branch-panel">
             <div class="card-head">
@@ -521,13 +524,13 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
                 <code>{{ branchErrorInfo.technical }}</code>
               </details>
             </div>
-            <div v-if="branch.boards.length" class="boards">
+            <div v-if="branch.boards?.length" class="boards">
               <p v-for="board in branch.boards" :key="board.board_code" class="inline-hint">
                 <button type="button" class="link-code" @click="open(board.board_code, board.name, 'board')">{{ boardLabel(board.board_code) }}</button>
                 <span class="muted"> · {{ namedText(board.reason) }}</span>
               </p>
             </div>
-            <div v-if="branch.candidates.length" class="table-wrap">
+            <div v-if="branch.candidates?.length" class="table-wrap">
               <div class="table-scroll" role="region" aria-label="分支候选" tabindex="0">
                 <table class="table sector-table">
                   <thead>
@@ -605,11 +608,11 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
                   <div class="verify-block">
                     <h4>入选理由与风险</h4>
                     <p class="inline-hint"><strong>入选理由：</strong>{{ namedText(verify.candidate.reason ?? "") || "本次未记录" }}</p>
-                    <p v-if="verify.candidate.counter_evidence.length" class="inline-hint">
+                    <p v-if="verify.candidate.counter_evidence?.length" class="inline-hint">
                       <strong>反证：</strong>{{ namedText(verify.candidate.counter_evidence.join("；")) }}
                     </p>
                     <p v-if="verify.candidate.invalidation" class="inline-hint"><strong>失效条件：</strong>{{ namedText(verify.candidate.invalidation) }}</p>
-                    <ul v-if="verify.candidate.indicators.length" class="list">
+                    <ul v-if="verify.candidate.indicators?.length" class="list">
                       <li v-for="item in verify.candidate.indicators" :key="`${item.name}-${item.value}`">
                         {{ item.name }}：{{ item.value }}{{ item.unit ? ` ${item.unit}` : "" }}
                       </li>
@@ -656,6 +659,14 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
   .mobile-scroll-hint { display:block }
 }
 .run-meta { display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;margin:8px 0;font-size:13px }
+/* 运行号入口：行内可点，直开全站执行详情抽屉（§4.6） */
+.run-link {
+  padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--hs-accent-text);
+  cursor:pointer;border-radius:4px;text-decoration:underline;text-underline-offset:3px;
+  text-decoration-color:var(--hs-accent-border);
+}
+.run-link:hover { text-decoration-color:currentColor }
+.run-link:focus-visible { outline:2px solid var(--hs-accent);outline-offset:2px }
 .gap-banner { margin:8px 0 10px;padding:9px 12px;border-radius:9px;background:var(--hs-accent-soft);border:1px solid var(--hs-accent-border);font-size:13px }
 .gap-banner summary { cursor:pointer;color:var(--hs-status-warn);font-weight:500 }
 .gap-banner ul { margin:8px 0 0;padding-left:18px;display:grid;gap:4px;color:var(--ink);font-size:12px }

@@ -36,6 +36,7 @@
   --hs-scrim: rgba(43, 36, 28, 0.42);
   --hs-radius-panel: 10px;
   --hs-radius-inset: 7px;
+  --hs-skeleton-sheen: rgba(27, 25, 22, 0.05);
   color-scheme: light;
 }
 
@@ -74,7 +75,16 @@
   --hs-scrim: rgba(0, 0, 0, 0.6);
   --hs-radius-panel: 10px;
   --hs-radius-inset: 7px;
+  --hs-skeleton-sheen: rgba(255, 255, 255, 0.07);
   color-scheme: dark;
+}
+
+/* 动效令牌两套主题一致，只声明一次；放在主题块之后，任何 data-theme 都能取到 */
+:root {
+  --hs-dur-fast: 120ms;
+  --hs-dur-base: 180ms;
+  --hs-dur-panel: 240ms;
+  --hs-ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 :root {
@@ -195,6 +205,10 @@ html { background: var(--hs-bg-canvas); }
   border-radius: var(--hs-radius-inset);
   color: var(--hs-text-secondary);
   font-size: 13px;
+  transition:
+    background-color var(--hs-dur-fast) var(--hs-ease-out),
+    border-color var(--hs-dur-fast) var(--hs-ease-out),
+    color var(--hs-dur-fast) var(--hs-ease-out);
 }
 
 .side-link:hover { background: var(--hs-bg-surface-hover); color: var(--hs-text-primary); }
@@ -290,6 +304,11 @@ html { background: var(--hs-bg-canvas); }
 .status-sep { color: var(--hs-text-muted); }
 .status-hint { overflow: hidden; text-overflow: ellipsis; color: var(--hs-text-muted); }
 
+@keyframes hs-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .theme-icon {
   height: 28px;
   padding: 0 10px;
@@ -327,11 +346,18 @@ html { background: var(--hs-bg-canvas); }
     z-index: 40;
     width: 236px;
     transform: translateX(-100%);
-    transition: transform 160ms ease;
+    transition: transform var(--hs-dur-panel) var(--hs-ease-out);
     box-shadow: none;
   }
   .sidebar.open { transform: translateX(0); box-shadow: 0 0 40px rgba(0, 0, 0, 0.28); }
-  .sidebar-overlay { display: block; position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.35); }
+  .sidebar-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    background: var(--hs-scrim);
+    animation: hs-fade-in var(--hs-dur-panel) var(--hs-ease-out) both;
+  }
   .hamburger {
     display: inline-flex;
     flex-direction: column;
@@ -361,7 +387,13 @@ html { background: var(--hs-bg-canvas); }
   padding: 18px 20px;
   margin-bottom: 16px;
   overflow-x: auto;
+  transition: border-color var(--hs-dur-fast) var(--hs-ease-out), background var(--hs-dur-fast) var(--hs-ease-out);
 }
+
+/* 面板内的分组细线：1px 分隔，不用背景块堆层级 */
+.panel > h2 + p,
+.panel > p:first-of-type { margin-top: 0; }
+.panel:focus-within { border-color: var(--hs-border-strong); }
 
 .panel h2 {
   font-size: 15px;
@@ -421,12 +453,24 @@ td {
   text-align: left;
   padding: 8px 6px;
   border-bottom: 1px solid var(--line);
+  transition: background-color var(--hs-dur-fast) var(--hs-ease-out);
 }
 
 th {
   color: var(--ink-2);
   font-weight: 500;
   font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 长表滚动时表头贴住容器顶：只在可滚动的表格容器里生效，不影响普通表 */
+.table-scroll thead th,
+.panel > table thead th,
+.hs-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--hs-bg-inset);
 }
 
 .muted {
@@ -592,6 +636,10 @@ button:focus-visible {
   align-items: center;
 }
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   height: 34px;
   padding: 0 14px;
   border-radius: var(--hs-radius-inset);
@@ -600,10 +648,13 @@ button:focus-visible {
   color: var(--ink);
   font: inherit;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  transition: background var(--hs-dur-fast) var(--hs-ease-out), border-color var(--hs-dur-fast) var(--hs-ease-out), color var(--hs-dur-fast) var(--hs-ease-out), transform var(--hs-dur-fast) var(--hs-ease-out);
   white-space: nowrap;
 }
+/* 按压微反馈：只压 1.5%，禁用态不触发（DESIGN.md §6.3） */
+.btn:active:not(:disabled) { transform: scale(0.985); }
 .btn:hover {
   background: var(--hs-bg-surface-hover);
   border-color: var(--hs-border-strong);
@@ -644,6 +695,14 @@ button:focus-visible {
   padding: 0 10px;
   font-size: 12px;
   border-radius: 8px;
+}
+/* 禁用态也不该被按压缩放 */
+.btn:disabled,
+.btn:active:disabled { transform: none; }
+/* 键盘焦点：真实键盘导航才描边，鼠标点击不画（DESIGN.md §4.6） */
+.btn:focus-visible {
+  outline: 2px solid var(--hs-accent);
+  outline-offset: 2px;
 }
 .btn:disabled {
   opacity: 0.45;
@@ -688,10 +747,34 @@ button:focus-visible {
   background: var(--hs-bg-inset);
   color: var(--ink-2);
   white-space: nowrap;
+  border: 1px solid transparent;
+  transition: background-color var(--hs-dur-fast) var(--hs-ease-out), color var(--hs-dur-fast) var(--hs-ease-out), border-color var(--hs-dur-fast) var(--hs-ease-out);
 }
 .pill.ok { background: var(--hs-ok-soft); color: var(--hs-status-ok); }
 .pill.warn { background: var(--hs-warn-soft); color: var(--hs-status-warn); }
 .pill.bad { background: var(--hs-danger-soft); color: var(--hs-status-danger); }
+/* 在途（前置检查中 / 运行中）用强调令牌，与成功、部分成功、失败区分开 */
+.pill.info { background: var(--hs-accent-soft); color: var(--hs-accent-text); }
+/* 在途呼吸点：6px 语义色圆点，柔和透明度呼吸，不闪烁（DESIGN.md §6.3）。
+   直接放在 .pill 或 .is-running 里，也可单独作为元素使用。 */
+.hs-pulse-dot {
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background: var(--hs-text-muted);
+  animation: hs-pulse-breathe 2.2s ease-in-out infinite;
+}
+.pill.info > .hs-pulse-dot,
+.pill.info.hs-pulse-dot,
+.pill .hs-pulse-dot,
+.is-running .hs-pulse-dot { background: currentColor; }
+@keyframes hs-pulse-breathe {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
 .item {
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -725,6 +808,7 @@ button:focus-visible {
   color: var(--ink-2);
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
+  white-space: nowrap;
 }
 .table td {
   padding: 10px;
@@ -732,7 +816,9 @@ button:focus-visible {
   vertical-align: middle;
 }
 .table tr:last-child td { border-bottom: none; }
-.table tbody tr:hover td { background: var(--hs-bg-surface); }
+.table tbody tr:hover td { background: var(--hs-bg-surface-hover); }
+/* 行即入口：悬停只提一层明度，靠 120ms 过渡显得有手感而非闪动 */
+.table tbody tr { transition: background-color var(--hs-dur-fast) var(--hs-ease-out); }
 .empty-box {
   border: 1px dashed var(--line);
   border-radius: 12px;
@@ -884,11 +970,12 @@ textarea.control {
 .hs-table .num-col { text-align: right; font-variant-numeric: tabular-nums; }
 .hs-table .cell-secondary { color: var(--hs-text-secondary); font-size: 12px; }
 /* 行即入口：tr 上挂点击，首列的按钮提供键盘入口与焦点环 */
-.hs-table tbody tr { cursor: pointer; }
+.hs-table tbody tr { cursor: pointer; transition: background-color var(--hs-dur-fast) var(--hs-ease-out); }
 .hs-table tbody tr:hover td,
 .hs-table tbody tr[aria-selected="true"] td { background: var(--hs-bg-surface-hover); }
 .hs-table tbody tr[aria-selected="true"] td:first-child,
 .hs-table tbody tr:focus-within td:first-child { box-shadow: inset 2px 0 0 var(--hs-accent); }
+.hs-table td { transition: background-color var(--hs-dur-fast) var(--hs-ease-out); }
 .hs-table .row-hit {
   padding: 0;
   border: 0;
@@ -962,3 +1049,72 @@ textarea.control {
 .hs-note { margin: 10px 0 0; font-size: 12px; line-height: 1.5; color: var(--hs-text-muted); }
 .hs-drawer-error { margin: 10px 0 0; color: var(--hs-status-danger); font-size: 12px; line-height: 1.5; }
 .hs-actions-end { margin-inline-start: auto; }
+
+/* ---- §6.3 骨架屏、路由与浮层动效：全站共用的动效工具类 ---- */
+/* 骨架屏：加载态用它替代裸文字「加载中」，基于内嵌槽底色做低对比扫光，明暗主题自然 */
+.hs-skeleton {
+  position: relative;
+  overflow: hidden;
+  min-height: 12px;
+  border-radius: var(--hs-radius-inset);
+  background: var(--hs-bg-inset);
+  border: 1px solid var(--hs-border-subtle);
+  pointer-events: none;
+}
+.hs-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--hs-skeleton-sheen) 50%,
+    transparent 100%
+  );
+  animation: hs-skeleton-sweep 1.6s var(--hs-ease-out) infinite;
+}
+.hs-skeleton.is-block { height: 14px; }
+.hs-skeleton.is-line { height: 10px; margin: 6px 0; }
+.hs-skeleton.is-panel { height: 96px; }
+/* 行内文字骨架：宽度按内容占位，不撑破容器 */
+.hs-skeleton.is-inline { display: inline-block; width: 6em; height: 1em; vertical-align: middle; }
+@keyframes hs-skeleton-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+
+/* 路由切换：纯 CSS 轻淡入上移 4px，避免 Vue Transition mode="out-in" 快速切换卡死 */
+@keyframes hs-route-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.route-stage { animation: hs-route-in 140ms var(--hs-ease-out); }
+
+/* 遮罩与轻量淡入（移动端侧栏遮罩、临时覆盖层）：与面板同时长收放 */
+.hs-fade-enter-active { transition: opacity var(--hs-dur-panel) var(--hs-ease-out); }
+.hs-fade-leave-active { transition: opacity var(--hs-dur-panel) var(--hs-ease-out); }
+.hs-fade-enter-from,
+.hs-fade-leave-to { opacity: 0; }
+
+/* 浮层（消息偏向气泡、下拉面板）：160ms 轻缩放淡入 */
+.hs-pop-enter-active,
+.hs-pop-leave-active { transition: opacity 160ms var(--hs-ease-out), transform 160ms var(--hs-ease-out); }
+.hs-pop-enter-from,
+.hs-pop-leave-to { opacity: 0; transform: translateY(-4px) scale(0.98); }
+
+/* 降级兜底：时长归零，关闭骨架扫光与呼吸点，全站 transition/animation 一并停掉 */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --hs-dur-fast: 0ms;
+    --hs-dur-base: 0ms;
+    --hs-dur-panel: 0ms;
+  }
+  .hs-skeleton::after,
+  .hs-pulse-dot,
+  .route-stage { animation: none; }
+  .hs-pulse-dot { opacity: 1; }
+  .hs-skeleton::after { display: none; }
+  .hs-pop-enter-from,
+  .hs-pop-leave-to { transform: none; }
+}

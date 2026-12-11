@@ -10,12 +10,24 @@ import (
 	"strings"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/httpserver"
 )
 
 var requiredIndexCodes = []string{"000001.SH", "000300.SH", "000852.SH"}
 var auxIndexCodes = []string{"000016.SH", "000688.SH", "000905.SH", "399001.SZ", "399006.SZ"}
 var homeIndexCodes = []string{"000001.SH", "000300.SH", "399006.SZ", "000688.SH"}
+
+// Package-level hooks for deterministic unit testing without altering Workbench's public API.
+var relayIndexQuotesFn = datasource.RelayIndexQuotes
+var homeNowFunc func() time.Time
+
+func (w *Workbench) homeNow() time.Time {
+	if homeNowFunc != nil {
+		return homeNowFunc()
+	}
+	return w.now()
+}
 
 type homeBlockStatus struct {
 	State   string  `json:"state"`
@@ -51,10 +63,11 @@ type homeIndexView struct {
 }
 
 type homeIndexBoardView struct {
-	Indices       []homeIndexView `json:"indices"`
-	MainIndexCode *string         `json:"main_index_code"`
-	Refresh       bool            `json:"refresh_indices"`
-	Status        homeBlockStatus `json:"status"`
+	Indices       []homeIndexView       `json:"indices"`
+	MainIndexCode *string               `json:"main_index_code"`
+	Refresh       bool                  `json:"refresh_indices"`
+	Status        homeBlockStatus       `json:"status"`
+	RelayMeta     *datasource.RelayMeta `json:"relay_meta,omitempty"`
 }
 
 type indexCoverageRow struct {
@@ -120,10 +133,13 @@ func (w *Workbench) instance(_ http.ResponseWriter, _ *http.Request) (any, error
 		mode = "readonly"
 		reason = "工作台处于只读模式"
 	}
-	running := !readOnly
+	declared := strings.ToLower(strings.TrimSpace(getenv("WORKBENCH_SCHEDULER")))
+	running := !readOnly && declared != "off"
 	schedulerReason := "本地调度在运行，按任务目录领取任务"
 	if readOnly {
 		schedulerReason = "只读实例不启动调度器"
+	} else if declared == "off" {
+		schedulerReason = "WORKBENCH_SCHEDULER=off：调度器已关闭"
 	}
 	return map[string]any{
 		"service":            "asset-allocation",
@@ -145,14 +161,14 @@ func (w *Workbench) instance(_ http.ResponseWriter, _ *http.Request) (any, error
 		"read_only":          readOnly,
 		"scheduler": map[string]any{
 			"running":  running,
-			"declared": nil,
+			"declared": nilIfEmpty(declared),
 			"reason":   schedulerReason,
 		},
 	}, nil
 }
 
 func (w *Workbench) homeReadDate(query string) (string, bool, error) {
-	today := beijingDate(w.now())
+	today := beijingDate(w.homeNow())
 	day := strings.TrimSpace(query)
 	if day == "" {
 		return today, false, nil
@@ -163,12 +179,20 @@ func (w *Workbench) homeReadDate(query string) (string, bool, error) {
 	return day, day < today, nil
 }
 
+func isForceRefreshQuery(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	v := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func (w *Workbench) homeIndices(_ http.ResponseWriter, r *http.Request) (any, error) {
 	day, _, err := w.homeReadDate(r.URL.Query().Get("date"))
 	if err != nil {
 		return nil, err
 	}
-	view, err := w.buildHomeIndexBoard(r.Context(), day)
+	view, err := w.buildHomeIndexBoard(r.Context(), day, isForceRefreshQuery(r))
 	if err != nil {
 		return nil, err
 	}
@@ -181,43 +205,45 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 	if err != nil {
 		return nil, err
 	}
-	indexView, err := w.buildHomeIndexBoard(ctx, day)
-	if err != nil {
-		return nil, err
+	indexView, indexErr := w.buildHomeIndexBoard(ctx, day, isForceRefreshQuery(r))
+	if indexErr != nil {
+		names := indexNames(homeIndexCodes)
+		empty := make([]homeIndexView, 0, len(homeIndexCodes))
+		for _, code := range homeIndexCodes {
+			empty = append(empty, emptyHomeIndex(code, names[code], "行情区暂不可用"))
+		}
+		msg := "行情区读取失败，可稍后重试"
+		indexView = homeIndexBoardView{
+			Indices: empty,
+			Refresh: !historical && isIndexRefreshWindow(w.homeNow()),
+			Status:  homeBlockStatus{State: "error", Message: &msg},
+		}
 	}
-	latestMarket, latestFailure, err := w.readLatestMarket(ctx, day, historical)
-	if err != nil {
-		return nil, err
+	latestMarket, latestFailure, marketErr := w.readLatestMarket(ctx, day, historical)
+	newsBias, newsErr := w.readHomeNewsBias(ctx, day, historical)
+	if newsErr != nil {
+		newsBias = map[string]any{
+			"label": "未知", "as_of": nil, "summary": nil, "target_date": nil,
+			"stale": true, "previous": nil,
+		}
 	}
-	newsBias, err := w.readHomeNewsBias(ctx, day, historical)
-	if err != nil {
-		return nil, err
-	}
-	sectorToday, err := w.readHomeSectorToday(ctx, day)
-	if err != nil {
-		return nil, err
-	}
-	recap, err := w.readHomeRecap(ctx, day)
-	if err != nil {
-		return nil, err
-	}
-	poolReview, err := w.readHomePoolReview(ctx, day)
-	if err != nil {
-		return nil, err
-	}
-	watchResearch, err := w.readHomeWatchResearch(ctx, day)
-	if err != nil {
-		return nil, err
-	}
+	sectorToday, sectorErr := w.readHomeSectorToday(ctx, day)
+	recap, recapErr := w.readHomeRecap(ctx, day)
+	poolReview, poolErr := w.readHomePoolReview(ctx, day)
+	watchResearch, watchErr := w.readHomeWatchResearch(ctx, day)
 
+	sectorErrMsg := "今日关注板块读取失败，可稍后重试"
+	if historical {
+		sectorErrMsg = "所选日关注板块读取失败，可稍后重试"
+	}
 	blocks := map[string]homeBlockStatus{
-		"market":         blockState(latestMarket == nil, nil),
+		"market":         blockStateWithMessage(latestMarket == nil, marketErr, "报告区读取失败，可稍后重试"),
 		"indices":        indexView.Status,
-		"news":           blockState(newsBias["as_of"] == nil, nil),
-		"sector_today":   blockState(sectorToday == nil || sectorToday["branches_done"] == nil, nil),
-		"recap":          blockState(recap == nil || asString(recap["status"]) != "published", nil),
-		"pool_review":    blockState(poolReview == nil || poolReview["counts"] == nil, nil),
-		"watch_research": blockState(watchResearch == nil || watchResearch["reports"] == nil, nil),
+		"news":           blockStateWithMessage(newsBias["as_of"] == nil, newsErr, "消息区读取失败，可稍后重试"),
+		"sector_today":   blockStateWithMessage(sectorToday == nil || sectorToday["branches_done"] == nil, sectorErr, sectorErrMsg),
+		"recap":          blockStateWithMessage(recap == nil || asString(recap["status"]) != "published", recapErr, "复盘读取失败，可稍后重试"),
+		"pool_review":    blockStateWithMessage(poolReview == nil || poolReview["counts"] == nil, poolErr, "关注池复核读取失败，可稍后重试"),
+		"watch_research": blockStateWithMessage(watchResearch == nil || watchResearch["reports"] == nil, watchErr, "自选研究读取失败，可稍后重试"),
 	}
 	return map[string]any{
 		"generated_at":    nowISO(w.now()),
@@ -245,8 +271,9 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 	}, nil
 }
 
-func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIndexBoardView, error) {
-	today := beijingDate(w.now())
+func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRefresh bool) (homeIndexBoardView, error) {
+	now := w.homeNow()
+	today := beijingDate(now)
 	historical := day < today
 	names := indexNames(homeIndexCodes)
 	var barDate sql.NullString
@@ -263,7 +290,56 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 	if err != nil {
 		return homeIndexBoardView{}, err
 	}
-	view := homeIndexBoardView{Indices: []homeIndexView{}, Refresh: !historical && isIndexRefreshWindow(w.now())}
+	inRefreshWindow := isIndexRefreshWindow(now)
+	afterClose := !now.Before(beijingInstant(today, "15:00"))
+	view := homeIndexBoardView{Indices: []homeIndexView{}, Refresh: !historical && inRefreshWindow}
+
+	hasTodayDayBar := false
+	if day == today && barDate.Valid && barDate.String == today {
+		var cnt int
+		if qErr := w.store.OLAP.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM market_bar b JOIN market_instrument i ON i.id = b.instrument_id
+			 WHERE i.code IN (`+placeholderList(len(homeIndexCodes))+`) AND b.freq = 'day' AND b.close > 0 AND b.bar_date = CAST(? AS DATE)`,
+			append(anyArgs(homeIndexCodes), today)...).Scan(&cnt); qErr == nil {
+			hasTodayDayBar = cnt > 0
+		}
+	}
+
+	shouldRelay := day == today && (inRefreshWindow || (afterClose && (!barDate.Valid || barDate.String < today || !hasTodayDayBar)))
+	live := map[string]datasource.SnapshotQuote{}
+	var relayMeta *datasource.RelayMeta
+	relayFallback := false
+	if shouldRelay {
+		relayRes := relayIndexQuotesFn(ctx, w.store, homeIndexCodes, forceRefresh)
+		metaCopy := relayRes.Meta
+		relayMeta = &metaCopy
+		openAt := beijingInstant(today, "09:30")
+		for code, q := range relayRes.Items {
+			if q.Close <= 0 {
+				continue
+			}
+			if q.TradeDate != "" && q.TradeDate != today {
+				continue
+			}
+			validToday := q.TradeDate == today
+			if !validToday && q.TimestampKnown && q.TimestampMs > 0 {
+				at := time.UnixMilli(q.TimestampMs)
+				if !at.Before(openAt) && !at.After(now.Add(5*time.Minute)) {
+					validToday = true
+				}
+			}
+			if validToday {
+				live[code] = q
+			}
+		}
+		if len(live) > 0 {
+			barDate = sql.NullString{String: today, Valid: true}
+		} else if relayRes.Meta.Freshness == datasource.FreshnessFallback || relayRes.Meta.Warning != "" || len(relayRes.Items) == 0 {
+			relayFallback = true
+		}
+	}
+	view.RelayMeta = relayMeta
+
 	if historical && barDate.String != day {
 		barDate = sql.NullString{}
 	}
@@ -271,7 +347,15 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 		for _, code := range homeIndexCodes {
 			view.Indices = append(view.Indices, emptyHomeIndex(code, names[code], "暂无可用收盘行情"))
 		}
-		view.Status = homeBlockStatus{State: "empty"}
+		status := homeBlockStatus{State: "empty"}
+		if relayFallback {
+			msg := "实时行情中转暂不可用，且本地暂无可用收盘行情"
+			if relayMeta != nil && relayMeta.Warning != "" {
+				msg = msg + "（" + relayMeta.Warning + "）"
+			}
+			status.Message = &msg
+		}
+		view.Status = status
 		return view, nil
 	}
 	targetDate := barDate.String
@@ -319,7 +403,7 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 	for _, quote := range board.Indices {
 		quoteByCode[quote.Code] = quote
 	}
-	closeReady := historical || !w.now().Before(beijingInstant(targetDate, "15:00"))
+	closeReady := historical || !now.Before(beijingInstant(targetDate, "15:00"))
 	var mainCode string
 	for _, code := range homeIndexCodes {
 		quote := quoteByCode[code]
@@ -343,6 +427,10 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 		if freq != "" {
 			_, _ = fmt.Sscanf(freq, "%dm", &stepMinutes)
 		}
+		if stepMinutes <= 0 {
+			stepMinutes = 5
+		}
+		var firstBarOpen *float64
 		for _, point := range pointRows {
 			if point.Close == nil || *point.Close <= 0 || point.BarTime.IsZero() {
 				continue
@@ -351,11 +439,22 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 			if !inTradingClock(at) || seenClock[at] {
 				continue
 			}
+			if len(points) == 0 && point.Open != nil && *point.Open > 0 {
+				firstBarOpen = point.Open
+			}
 			seenClock[at] = true
 			points = append(points, homeIndexPoint{At: at, Price: *point.Close})
 		}
-		if stepMinutes <= 0 {
-			stepMinutes = 5
+		if len(points) > 0 && !seenClock["09:30"] {
+			if firstMin, ok := clockMinutes(points[0].At); ok && firstMin == 570+stepMinutes {
+				openPrice := firstBarOpen
+				if openPrice == nil && row.Open != nil && *row.Open > 0 {
+					openPrice = row.Open
+				}
+				if openPrice != nil && *openPrice > 0 {
+					points = append([]homeIndexPoint{{At: "09:30", Price: *openPrice}}, points...)
+				}
+			}
 		}
 		segments := splitHomePoints(points, stepMinutes)
 		pc := prevClose[code]
@@ -366,6 +465,8 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 		priceSource := ""
 		var asOf *string
 		var fetchedAt *string
+		liveQuote, hasLive := live[code]
+		usedLive := false
 		switch {
 		case closeReady && quote.Close != nil:
 			price = quote.Close
@@ -375,6 +476,35 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 			if row.FetchedAt != "" {
 				value = row.FetchedAt
 				fetchedAt = &value
+			}
+		case hasLive && (len(pointRows) == 0 || !liveQuote.TimestampKnown || !time.UnixMilli(liveQuote.TimestampMs).Before(pointRows[len(pointRows)-1].BarTime)):
+			usedLive = true
+			p := liveQuote.Close
+			price = &p
+			if liveQuote.TimestampKnown && liveQuote.TimestampMs > 0 {
+				snapAt := time.UnixMilli(liveQuote.TimestampMs).In(beijingLocation())
+				at := snapAt.Format(time.RFC3339)
+				asOf = &at
+				if closeReady && !snapAt.Before(beijingInstant(targetDate, "15:00")) {
+					priceSource = "close"
+				} else {
+					priceSource = "quote"
+				}
+			} else if closeReady {
+				priceSource = "close"
+				at := targetDate + "T15:00:00+08:00"
+				asOf = &at
+			} else {
+				priceSource = "quote"
+				at := now.In(beijingLocation()).Format(time.RFC3339)
+				asOf = &at
+			}
+			if relayMeta != nil && relayMeta.FetchedAt != "" {
+				fa := relayMeta.FetchedAt
+				fetchedAt = &fa
+			}
+			if pc == nil && liveQuote.PrevClose != nil && *liveQuote.PrevClose > 0 {
+				pc = liveQuote.PrevClose
 			}
 		case len(points) > 0:
 			value := points[len(points)-1].Price
@@ -408,6 +538,14 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 		gapText := ""
 		if price == nil {
 			gapText = fmt.Sprintf("无 %s 行情", targetDate)
+		} else if usedLive && len(points) == 0 {
+			if closeReady && priceSource == "close" {
+				gapText = "收盘快照（实时中转）"
+			} else {
+				gapText = "实时快照（实时中转），暂无分时曲线"
+			}
+		} else if len(points) == 0 && priceSource == "intraday" {
+			gapText = "实时快照可用，暂无分时曲线"
 		} else if len(points) == 0 {
 			gapText = "无当日分时，按日线展示"
 		} else if len(segments) > 1 {
@@ -439,6 +577,13 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string) (homeIn
 		view.Status = homeBlockStatus{State: "empty"}
 	} else {
 		view.Status = homeBlockStatus{State: "ok"}
+	}
+	if relayFallback {
+		msg := fmt.Sprintf("实时行情中转不可用，已回退至 %s 本地收盘数据", targetDate)
+		if relayMeta != nil && relayMeta.Warning != "" {
+			msg = msg + "（" + relayMeta.Warning + "）"
+		}
+		view.Status.Message = &msg
 	}
 	return view, nil
 }
@@ -761,24 +906,29 @@ func (w *Workbench) readLatestMarket(ctx context.Context, day string, historical
 			COALESCE(m.recap_json, '{}'), COALESCE(m.gaps_json, '[]'), COALESCE(r.target_date, ''),
 			COALESCE(r.session_phase, ''), COALESCE(r.analysis_at, r.created_at, ''),
 			COALESCE(r.status, ''), COALESCE(r.trigger_kind, ''),
-			COALESCE(i.formal, 0), COALESCE(i.status, ''), COALESCE(i.headline_json, '{}'),
+			COALESCE(r.evidence_anchor_at, ''), COALESCE(r.data_gaps, '[]'),
+			COALESCE(i.formal, 0), COALESCE(i.status, ''), COALESCE(i.for_date, ''),
+			COALESCE(i.headline_json, '{}'),
 			COALESCE(i.published_at, r.finished_at, r.created_at, '')
 		FROM market_analysis_result m
 		JOIN job_run r ON r.id = m.run_id
 		LEFT JOIN analysis_run_index i ON i.run_id = r.id
 		WHERE r.target_date <= ? AND r.status IN ('success', 'partial')
+		  AND m.kind IN ('postclose', 'intraday')
 		ORDER BY COALESCE(i.published_at, r.finished_at, r.created_at) DESC, r.id DESC LIMIT 20`, day)
 	if err != nil {
 		return nil, nil, err
 	}
+	pipelineRunIDs := map[string]bool{}
 	for rowRows.Next() {
 		var runID, formal sql.NullInt64
-		var indexStatus sql.NullString
+		var indexStatus, indexForDate sql.NullString
 		var commentaryRaw, indicesRaw, recapRaw, gapsRaw sql.NullString
-		var target, phase, analysisAt, runStatus, runTrigger, headlineRaw, published sql.NullString
+		var target, phase, analysisAt, runStatus, runTrigger, anchorAt, runGapsRaw, headlineRaw, published sql.NullString
 		if err := rowRows.Scan(&runID, &commentaryRaw, &indicesRaw, &recapRaw, &gapsRaw,
 			&target, &phase, &analysisAt, &runStatus, &runTrigger,
-			&formal, &indexStatus, &headlineRaw, &published); err != nil {
+			&anchorAt, &runGapsRaw,
+			&formal, &indexStatus, &indexForDate, &headlineRaw, &published); err != nil {
 			rowRows.Close()
 			return nil, nil, err
 		}
@@ -798,21 +948,26 @@ func (w *Workbench) readLatestMarket(ctx context.Context, day string, historical
 			continue
 		}
 		recap := jsonMapValue(envelope, "recap")
+		forDateVal := nilIfEmpty(firstNonEmpty(indexForDate.String, asString(recap["for_date"])))
+		marketAsOf := nilIfEmpty(firstNonEmpty(isoOrEmpty(anchorAt.String), asString(recap["as_of"])))
+		runGaps := w.decodeJSONText(runGapsRaw.String)
+		runIDStr := strconvFormat(runID.Int64)
+		pipelineRunIDs[runIDStr] = true
 		report := map[string]any{
-			"run_id":        strconvFormat(runID.Int64),
+			"run_id":        runIDStr,
 			"status":        runStatus.String,
 			"formal":        formal.Int64 == 1,
 			"trigger_kind":  runTrigger.String,
 			"target_date":   target.String,
-			"for_date":      recap["for_date"],
+			"for_date":      forDateVal,
 			"session_phase": nilIfEmpty(phase.String),
 			"analysis_at":   isoOrEmpty(analysisAt.String),
-			"market_as_of":  recap["as_of"],
+			"market_as_of":  marketAsOf,
 			"headline":      jsonMapValue(envelope, "headline")["title"],
 			"commentary":    visibleSummary(envelope["commentary"], envelope["indices"]),
 			"findings":      commentaryFindings(envelope["commentary"]),
 			"status_label":  statusLabel(runStatus.String),
-			"material_gaps": homeGapList(envelope["gaps"]),
+			"material_gaps": homeGapList(runGaps, envelope["gaps"]),
 			"source":        "pipeline",
 		}
 		candidates = append(candidates, candidate{publishedAt: isoOrEmpty(published.String), report: report})
@@ -821,6 +976,16 @@ func (w *Workbench) readLatestMarket(ctx context.Context, day string, historical
 		return nil, nil, err
 	}
 	rowRows.Close()
+	if len(pipelineRunIDs) > 0 {
+		deduped := candidates[:0]
+		for _, item := range candidates {
+			if asString(item.report["source"]) == "legacy" && pipelineRunIDs[asString(item.report["run_id"])] {
+				continue
+			}
+			deduped = append(deduped, item)
+		}
+		candidates = deduped
+	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].publishedAt != candidates[j].publishedAt {
 			return candidates[i].publishedAt > candidates[j].publishedAt
@@ -944,7 +1109,24 @@ func (w *Workbench) readHomeNewsBias(ctx context.Context, day string, historical
 	}, nil
 }
 
+func emptySectorTodayMap(day, reason, message string) map[string]any {
+	return map[string]any{
+		"status": "unpublished", "reason": nilIfEmpty(reason), "message": message,
+		"target_date": day, "produced_date": nil, "run_id": nil, "run_status": nil,
+		"formal": nil, "trigger_kind": nil, "for_date": nil, "for_date_source": nil,
+		"protocol": nil, "branches_total": nil, "branches_done": nil,
+		"candidates": nil, "boards": []map[string]any{}, "link": nil, "later_failure": nil,
+	}
+}
+
 func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[string]any, error) {
+	open, err := w.duckTradingDayOpen(ctx, day)
+	if err != nil {
+		return nil, err
+	}
+	if open != nil && !*open {
+		return emptySectorTodayMap(day, "market_closed", fmt.Sprintf("%s 休市，暂无当日适用的板块结论。", day)), nil
+	}
 	runs, err := w.loadRuns(ctx, "d.code = ? AND r.target_date <= ?", "workbench_sector_analysis", day)
 	if err != nil {
 		return nil, err
@@ -961,27 +1143,41 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 		artifact := findArtifact(run.Artifacts, branchArtifactKind)
 		slots := asMap(artifact["slots"])
 		total, done := 0, 0
-		candidates := 0
-		var boards []map[string]any
+		candidateCodes := map[string]bool{}
+		seenBoards := map[string]bool{}
+		boards := []map[string]any{}
 		for _, slotValue := range slots {
 			slot := asMap(slotValue)
 			total++
-			if asString(slot["status"]) == "success" {
-				done++
+			if asString(slot["status"]) != "success" {
+				continue
 			}
+			done++
 			output := asMap(slot["output"])
-			candidates += len(asSlice(output["instruments"]))
+			for _, pickValue := range asSlice(output["instruments"]) {
+				if code := strings.TrimSpace(asString(asMap(pickValue)["code"])); code != "" {
+					candidateCodes[code] = true
+				}
+			}
 			for _, boardValue := range asSlice(output["sectors"]) {
 				board := asMap(boardValue)
-				boards = append(boards, map[string]any{
-					"board_code": asString(board["board_code"]),
-					"name":       firstNonEmpty(asString(board["board_name"]), asString(board["board_code"])),
-				})
+				code := strings.TrimSpace(asString(board["board_code"]))
+				if code == "" || seenBoards[code] {
+					continue
+				}
+				seenBoards[code] = true
+				if len(boards) < 3 {
+					boards = append(boards, map[string]any{
+						"board_code": code,
+						"name":       firstNonEmpty(asString(board["board_name"]), asString(board["name"]), code),
+					})
+				}
 			}
 		}
 		if total == 0 {
 			continue
 		}
+		candidates := len(candidateCodes)
 		status := "published"
 		message := fmt.Sprintf("已发布 %d 个分支，候选 %d 只。", done, candidates)
 		switch {
@@ -1018,7 +1214,7 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 			"later_failure": nil,
 		}, nil
 	}
-	return nil, nil
+	return emptySectorTodayMap(day, "no_run", fmt.Sprintf("%s 暂无适用的板块结论。", day)), nil
 }
 
 func (w *Workbench) readHomeRecap(ctx context.Context, day string) (map[string]any, error) {
@@ -1088,7 +1284,7 @@ func (w *Workbench) readHomePoolReview(ctx context.Context, day string) (map[str
 		base["counts"] = nil
 		return base, nil
 	}
-	runs, err := w.loadRuns(ctx, "d.code = ? AND r.target_date = ?", "workbench_pool_review", day)
+	runs, err := w.loadRuns(ctx, "d.code = ? AND r.target_date = ? AND COALESCE(r.scope_key, '') = 'global'", "workbench_pool_review", day)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,10 +1336,12 @@ func (w *Workbench) readHomePoolReview(ctx context.Context, day string) (map[str
 			}, nil
 		}
 	}
-	return w.homeMissingDaily(ctx, day, "全池复核", "workbench_pool_review",
+	missing := w.homeMissingDaily(ctx, day, "全池复核", "workbench_pool_review",
 		"今天还没有全池复核。",
 		"全池复核已结束，但没有留下逐来源的复核工件，不能据此说「无待复核」。",
-		"尚未产出逐来源结论。"), nil
+		"尚未产出逐来源结论。")
+	missing["counts"] = nil
+	return missing, nil
 }
 
 func (w *Workbench) readHomeWatchResearch(ctx context.Context, day string) (map[string]any, error) {
@@ -1587,15 +1785,22 @@ func allHomePricesNil(items []homeIndexView) bool {
 	return true
 }
 
-func blockState(empty bool, err error) homeBlockStatus {
+func blockStateWithMessage(empty bool, err error, errMessage string) homeBlockStatus {
 	if err != nil {
-		message := "读取失败，可稍后重试"
-		return homeBlockStatus{State: "error", Message: &message}
+		msg := errMessage
+		if msg == "" {
+			msg = "读取失败，可稍后重试"
+		}
+		return homeBlockStatus{State: "error", Message: &msg}
 	}
 	if empty {
 		return homeBlockStatus{State: "empty"}
 	}
 	return homeBlockStatus{State: "ok"}
+}
+
+func blockState(empty bool, err error) homeBlockStatus {
+	return blockStateWithMessage(empty, err, "读取失败，可稍后重试")
 }
 
 func jsonMapValue(envelope map[string]any, key string) map[string]any {

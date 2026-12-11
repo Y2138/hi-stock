@@ -2,8 +2,9 @@
 // 工作台外壳：hi-stock 2.0 交易席驾驶舱骨架（DESIGN.md · 方向 C）。
 // 左侧 206px 模块化导航 + 顶部状态条 + 流式业务主区；明暗双主题只切 data-theme，不重建组件。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { RouterView, useRoute } from "vue-router";
 import MarketDrawerHost from "./components/MarketDrawerHost.vue";
+import TaskRunDrawerHost from "./components/TaskRunDrawerHost.vue";
 
 type Theme = "dark" | "light";
 
@@ -12,7 +13,7 @@ const menuOpen = ref(false);
 const theme = ref<Theme>("light");
 const today = ref(shanghaiToday());
 
-/** 侧栏三段分组：工作区 / 市场与远期 / 控制面。未接入的模块按设计保留为规划态。 */
+/** 侧栏三段分组：工作区 / 市场数据 / 控制面。未接入的模块按设计保留为规划态。 */
 const groups = [
   {
     title: "工作区",
@@ -22,21 +23,24 @@ const groups = [
       { to: "/sectors", label: "板块分析" },
       { to: "/pool", label: "关注池" },
       { to: "/watch", label: "自选研究" },
-      { to: "/news", label: "市场消息" },
+      { to: "/topics", label: "主题研究" },
     ],
   },
   {
-    title: "市场与远期",
+    title: "市场数据",
     items: [
-      { to: "/futures", label: "期货", tag: "NEW" },
-      { to: "", label: "商品研究", tag: "远期", disabled: true },
+      { to: "/structure", label: "市场结构" },
+      { to: "/futures", label: "期货" },
+      { to: "/news", label: "市场消息" },
     ],
   },
   {
     title: "控制面",
     items: [
-      { to: "/tasks", label: "任务管理" },
-      { to: "/task-runs", label: "任务执行记录" },
+      { to: "/tasks", label: "定时任务" },
+      { to: "/realtime-tasks", label: "实时任务" },
+      { to: "/task-runs", label: "执行记录" },
+      { to: "/experiences", label: "经验管理" },
       { to: "/manage", label: "设置 · Agent" },
     ],
   },
@@ -98,6 +102,8 @@ watch(() => route.path, () => {
 
 <template>
   <MarketDrawerHost />
+  <!-- 全局执行详情抽屉：任何页面的运行号入口都打开同一个抽屉（叠层 z-index 55） -->
+  <TaskRunDrawerHost />
   <div class="shell">
     <aside class="sidebar" :class="{ open: menuOpen }" :aria-label="'工作台侧栏导航'">
       <div class="side-brand">
@@ -108,13 +114,9 @@ watch(() => route.path, () => {
         <div v-for="group in groups" :key="group.title" class="side-group">
           <p class="side-group-title">{{ group.title }}</p>
           <template v-for="item in group.items" :key="item.label">
-            <router-link v-if="!('disabled' in item && item.disabled)" :to="item.to" class="side-link">
+            <router-link :to="item.to" class="side-link">
               <span>{{ item.label }}</span>
             </router-link>
-            <span v-else class="side-link side-link-disabled" aria-disabled="true">
-              <span>{{ item.label }}</span>
-              <span class="side-tag">{{ item.tag }}</span>
-            </span>
           </template>
         </div>
       </nav>
@@ -127,7 +129,10 @@ watch(() => route.path, () => {
       </div>
     </aside>
 
-    <div v-if="menuOpen" class="sidebar-overlay" @click="menuOpen = false"></div>
+    <!-- 移动端抽屉遮罩：随侧栏 240ms 同步淡入淡出（DESIGN.md §6.3） -->
+    <Transition name="hs-fade">
+      <div v-if="menuOpen" class="sidebar-overlay" @click="menuOpen = false"></div>
+    </Transition>
 
     <div class="main">
       <header class="statusbar">
@@ -148,7 +153,14 @@ watch(() => route.path, () => {
           </button>
         </div>
       </header>
-      <main class="content"><router-view /></main>
+      <main class="content">
+        <!-- 路由切换：用纯 CSS 淡入替代 Transition mode="out-in"，避免频繁切换菜单时触发 Vue 3 out-in 过渡卡死白屏 -->
+        <RouterView v-slot="{ Component, route: currentRoute }">
+          <div v-if="Component" :key="currentRoute.path" class="route-stage">
+            <component :is="Component" />
+          </div>
+        </RouterView>
+      </main>
     </div>
   </div>
 </template>

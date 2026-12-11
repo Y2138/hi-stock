@@ -177,7 +177,9 @@ func TestAgentsAndAgentTasks(t *testing.T) {
 
 	var storedPrompt string
 	if err := api.store.OLTP.Reader.QueryRowContext(context.Background(),
-		"SELECT content FROM job_prompt_revision WHERE prompt_id = (SELECT prompt_id FROM agent_version WHERE agent_id = ?) LIMIT 1",
+		`SELECT r.content FROM job_prompt_revision r
+		  JOIN agent_version v ON v.prompt_revision_id = r.id
+		 WHERE v.agent_id = ? ORDER BY v.version_no DESC, r.revision_no DESC LIMIT 1`,
 		agentID,
 	).Scan(&storedPrompt); err != nil {
 		t.Fatalf("read stored prompt: %v", err)
@@ -188,7 +190,8 @@ func TestAgentsAndAgentTasks(t *testing.T) {
 
 	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/agents", nil)
 	requireStatus(t, status, http.StatusOK, raw)
-	if len(asSlice(t, raw)) != 1 {
+	// The list also carries the two built-in topic research agents seeded on open.
+	if len(asSlice(t, raw)) != 1+len(storage.TopicAgentSeeds()) {
 		t.Fatalf("agent list = %v", raw)
 	}
 
@@ -358,14 +361,22 @@ func TestAgentsAndAgentTasks(t *testing.T) {
 
 	hookMux := http.NewServeMux()
 	Register(hookMux, api.store, Hooks{
-		RunAgentTask: func(ctx context.Context, taskID int64) (any, error) {
-			return map[string]any{"run_id": "99", "task_id": idString(taskID), "status": "running"}, nil
+		RunAgentTask: func(ctx context.Context, taskID int64, date string, force bool) (any, error) {
+			return map[string]any{"run_id": "99", "task_id": idString(taskID), "status": "running", "date": date, "force": force}, nil
+		},
+		RetryAgentTask: func(ctx context.Context, id int64) (any, error) {
+			return map[string]any{"run_id": idString(id)}, nil
 		},
 	})
-	status, raw = requestJSON(t, hookMux, http.MethodPost, "/api/agent-tasks/"+taskID+"/run", map[string]any{"date": "2026-12-08"})
+	status, raw = requestJSON(t, hookMux, http.MethodPost, "/api/agent-tasks/"+taskID+"/run", map[string]any{"date": "2026-12-08", "force": true})
 	requireStatus(t, status, http.StatusCreated, raw)
-	if asMap(t, raw)["run_id"] != "99" {
+	if data := asMap(t, raw); data["run_id"] != "99" || data["date"] != "2026-12-08" || data["force"] != true {
 		t.Fatalf("run hook result = %v", raw)
+	}
+	status, raw = requestJSON(t, hookMux, http.MethodPost, fmt.Sprintf("/api/agent-tasks/runs/%d/retry-failed", runID), map[string]any{})
+	requireStatus(t, status, http.StatusOK, raw)
+	if asMap(t, raw)["run_id"] != idString(runID) {
+		t.Fatalf("retry hook result = %v", raw)
 	}
 }
 
@@ -483,8 +494,8 @@ func TestJobsRunsOutputsTimelineAndScheduler(t *testing.T) {
 	status, raw := requestJSON(t, api.mux, http.MethodGet, "/api/jobs", nil)
 	requireStatus(t, status, http.StatusOK, raw)
 	jobs := asSlice(t, raw)
-	if len(jobs) != len(scheduledTasks) {
-		t.Fatalf("jobs = %v", raw)
+	if len(jobs) != len(allTaskSpecs) {
+		t.Fatalf("jobs count = %d, want %d", len(jobs), len(allTaskSpecs))
 	}
 	catalogJob := findByCode(t, jobs, "workbench_sector_analysis")
 	if catalogJob["registered"] != false || catalogJob["enabled"] != false {
@@ -744,15 +755,39 @@ func TestJobsRunsOutputsTimelineAndScheduler(t *testing.T) {
 
 func TestVolumeExportListAndRestoreSafety(t *testing.T) {
 	api := newTestAPI(t, Hooks{})
+	ctx := context.Background()
 	now := nowISO()
+	// Drop the built-in topic research agents before snapshotting, so the
+	// snapshot holds exactly one agent and the post-snapshot insert (plus the
+	// agents every boot re-seeds) is what the restore must remove.
+	for _, seed := range storage.TopicAgentSeeds() {
+		if _, err := api.store.OLTP.Writer.ExecContext(ctx, `DELETE FROM agent WHERE lower(name) = lower(?)`, seed.Name); err != nil {
+			t.Fatalf("remove seeded agent %s: %v", seed.Name, err)
+		}
+	}
 	execSQL(t, api.store,
 		`INSERT INTO agent (name, status, created_at, updated_at, is_main) VALUES ('快照验证', 'enabled', ?, ?, 0)`,
 		now, now,
 	)
-	if _, err := api.store.OLAP.DB.ExecContext(context.Background(),
+	if _, err := api.store.OLAP.DB.ExecContext(ctx,
 		`INSERT INTO market_instrument (id, code, name, kind) VALUES (1, '000001.SZ', '平安银行', 'stock')`,
 	); err != nil {
 		t.Fatalf("insert duckdb row: %v", err)
+	}
+
+	var promptID int64
+	if err := api.store.OLTP.Writer.QueryRowContext(ctx, `
+		INSERT INTO job_prompt (code, name, status, created_at, updated_at)
+		VALUES ('test_restore_prompt', '恢复验证提示词', 'active', ?, ?) RETURNING id`, now, now,
+	).Scan(&promptID); err != nil {
+		t.Fatalf("insert job prompt: %v", err)
+	}
+	if _, err := api.store.OLTP.Writer.ExecContext(ctx, `
+		INSERT INTO job_prompt_revision (prompt_id, revision_no, content, sha256, source, created_at)
+		VALUES (?, 1, '恢复前后的提示词不得被种子改写', ?, 'user', ?)`,
+		promptID, hashText("恢复前后的提示词不得被种子改写"), now,
+	); err != nil {
+		t.Fatalf("insert job prompt revision: %v", err)
 	}
 
 	status, raw := requestJSON(t, api.mux, http.MethodPost, "/api/volume/export", map[string]any{})
@@ -816,8 +851,33 @@ func TestVolumeExportListAndRestoreSafety(t *testing.T) {
 	}
 	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/agents", nil)
 	requireStatus(t, status, http.StatusOK, raw)
-	if len(asSlice(t, raw)) != 1 {
-		t.Fatalf("restored database contains unexpected agents: %v", raw)
+	restoredAgents := map[string]bool{}
+	for _, item := range asSlice(t, raw) {
+		name, _ := asMap(t, item)["name"].(string)
+		restoredAgents[name] = true
+	}
+	if !restoredAgents["快照验证"] {
+		t.Fatalf("restored database lost the snapshot agent: %v", raw)
+	}
+	// Every open re-seeds the built-in topic research agents and their prompts,
+	// so a restored database gets one copy each; none from the discarded state survives.
+	var topicAgents int
+	if err := api.store.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agent WHERE name IN ('主题研究员','主题日报汇总员')`,
+	).Scan(&topicAgents); err != nil {
+		t.Fatalf("count topic agents: %v", err)
+	}
+	if topicAgents != 2 {
+		t.Fatalf("built-in topic agents after restore = %d, want 2", topicAgents)
+	}
+	var promptRevisions int
+	if err := api.store.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM job_prompt_revision WHERE prompt_id = ?`, promptID,
+	).Scan(&promptRevisions); err != nil {
+		t.Fatalf("count restored prompt revisions: %v", err)
+	}
+	if promptRevisions != 1 {
+		t.Fatalf("restored prompt revisions = %d, want the snapshot's single revision", promptRevisions)
 	}
 	var restoredName string
 	if err := api.store.OLAP.DB.QueryRowContext(context.Background(),
@@ -905,7 +965,12 @@ func TestTaskAgentBindingRules(t *testing.T) {
 	sectorBase := findByCode(t, catalog, "workbench_sector_analysis")["updated_at"].(string)
 	marketBase := findByCode(t, catalog, "market_news_preopen")["updated_at"].(string)
 	dataBase := findByCode(t, catalog, "data_market_catalog")["updated_at"].(string)
-	ownerBase := findByCode(t, catalog, "workbench_pool_review")["updated_at"].(string)
+	// workbench_pool_review is now manual-only and never gets a cron definition,
+	// so an owner-resolved task is exercised through workbench_watch_research.
+	if entry := findByCode(t, catalog, "workbench_watch_research"); entry["id"] == nil {
+		t.Fatalf("watch research should be registered, got %v", entry)
+	}
+	ownerBase := findByCode(t, catalog, "workbench_watch_research")["updated_at"].(string)
 
 	status, raw = requestJSON(t, api.mux, http.MethodPatch, "/api/jobs/workbench_sector_analysis/agents", map[string]any{
 		"agent_ids": []string{agentID}, "base_updated_at": sectorBase,
@@ -941,7 +1006,7 @@ func TestTaskAgentBindingRules(t *testing.T) {
 	if errorCode(t, raw) != "AGENT_BINDING_NOT_APPLICABLE" {
 		t.Fatalf("data binding error = %v", raw)
 	}
-	status, raw = requestJSON(t, api.mux, http.MethodPatch, "/api/jobs/workbench_pool_review/agents", map[string]any{
+	status, raw = requestJSON(t, api.mux, http.MethodPatch, "/api/jobs/workbench_watch_research/agents", map[string]any{
 		"agent_ids": []string{agentID}, "base_updated_at": ownerBase,
 	})
 	requireStatus(t, status, http.StatusBadRequest, raw)
@@ -949,14 +1014,15 @@ func TestTaskAgentBindingRules(t *testing.T) {
 		t.Fatalf("owner binding error = %v", raw)
 	}
 
-	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/jobs/workbench_pool_review/prompt?detail=1", nil)
+	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/jobs/workbench_watch_research/prompt?detail=1", nil)
 	requireStatus(t, status, http.StatusOK, raw)
 	promptDetail := asMap(t, raw)
 	if promptDetail["base"] != nil {
 		t.Fatalf("owner task base should be null: %v", promptDetail["base"])
 	}
-	if len(asSlice(t, promptDetail["agents"])) != 2 {
-		t.Fatalf("owner prompt should list all enabled agents: %v", promptDetail["agents"])
+	// Two agents created here plus the built-in topic research agents seeded on open.
+	if want := 2 + len(storage.TopicAgentSeeds()); len(asSlice(t, promptDetail["agents"])) != want {
+		t.Fatalf("owner prompt should list all %d enabled agents: %v", want, promptDetail["agents"])
 	}
 }
 

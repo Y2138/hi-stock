@@ -15,11 +15,11 @@ const emit = defineEmits<{ select: [code: string] }>();
 
 const search = ref("");
 const category = ref("全部");
-const kind = ref("all");
+const kind = ref("main");
 
 const KIND_OPTIONS = [
-  { value: "all", label: "全部合约" },
   { value: "main", label: "主连（现行与历史）" },
+  { value: "all", label: "全部合约" },
   { value: "listed", label: "仅真实合约" },
 ];
 

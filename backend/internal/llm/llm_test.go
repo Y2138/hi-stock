@@ -3,8 +3,10 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,5 +129,72 @@ func TestAnthropicAgentLoop(t *testing.T) {
 	}
 	if res.FinalText != "pong confirmed" || res.Usage.TotalTokens != 152 {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestLoopBoundsModelTurn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	var observed error
+	_, err := RunAgentLoopWithOptions(context.Background(), NewClient(time.Second), &ModelConfig{BaseURL: srv.URL, ModelKey: "fixture"}, "", "ping", nil, LoopOptions{ModelTurnTimeout: 20 * time.Millisecond, OnModelTurn: func(step int, _ time.Duration, _ Usage, err error) {
+		if step == 1 {
+			observed = err
+		}
+	}})
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(observed, context.DeadlineExceeded) {
+		t.Fatalf("loop err=%v observed=%v", err, observed)
+	}
+}
+
+func TestInsufficientBalance402NoRetryAndProbeDetail(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"error":"insufficient_balance"}`))
+	}))
+	defer srv.Close()
+
+	cfg := &ModelConfig{
+		APIProtocol: "openai-completions",
+		BaseURL:     srv.URL,
+		APIKey:      "sk-test-secret",
+		ModelKey:    "glm-test",
+		MaxTokens:   128,
+	}
+	_, err := NewClient(5*time.Second).Chat(context.Background(), cfg, []Message{{Role: "user", Content: "hi"}}, nil)
+	if hits != 1 {
+		t.Fatalf("expected 1 attempt without retry on 402, got %d", hits)
+	}
+	if msg := InsufficientBalanceMessage(err); msg == "" {
+		t.Fatalf("expected insufficient balance message, got err=%v", err)
+	}
+	if err != nil && (err.Error() == "" || strings.Contains(err.Error(), "sk-test-secret")) {
+		t.Fatalf("unexpected error or key leak: %v", err)
+	}
+	probe := ProbeConfig(context.Background(), NewClient(5*time.Second), cfg, 5*time.Second)
+	if probe.OK || probe.HTTPStatus != http.StatusPaymentRequired || probe.Detail == "" {
+		t.Fatalf("unexpected 402 probe result: %+v", probe)
+	}
+}
+
+func TestLoopOnToolCallAndProviderErrorFinishReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "error",
+				"message":       map[string]any{"role": "assistant", "content": ""},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &ModelConfig{APIProtocol: "openai", BaseURL: srv.URL, ModelKey: "test"}
+	_, err := RunAgentLoopWithOptions(context.Background(), NewClient(5*time.Second), cfg, "", "hi", nil, LoopOptions{MaxSteps: 3})
+	if err == nil || !strings.Contains(err.Error(), "finish_reason=error") {
+		t.Fatalf("expected immediate failure on finish_reason=error, got %v", err)
 	}
 }
