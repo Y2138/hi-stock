@@ -6,7 +6,9 @@ import ExpectationView from "./views/ExpectationView.vue";
 import ManagementView from "./views/ManagementView.vue";
 import TasksView from "./views/TasksView.vue";
 import SectorsView from "./views/SectorsView.vue";
+import ValueView from "./views/ValueView.vue";
 import PoolView from "./views/PoolView.vue";
+import EntryView from "./views/EntryView.vue";
 import WatchView from "./views/WatchView.vue";
 import MarketNewsView from "./views/MarketNewsView.vue";
 import FuturesView from "./views/FuturesView.vue";
@@ -23,7 +25,9 @@ export const router = createRouter({
     { path: "/", name:"home", component:HomeView },
     { path: "/expectation", name: "expectation", component: ExpectationView },
     { path: "/sectors", name: "sectors", component: SectorsView },
+    { path: "/value", name: "value", component: ValueView },
     { path: "/pool", name: "pool", component: PoolView },
+    { path: "/entry", name: "entry", component: EntryView },
     { path: "/watch", name: "watch", component: WatchView },
     { path: "/topics", name: "topics", component: TopicsView },
     { path: "/news", name: "news", component: MarketNewsView },

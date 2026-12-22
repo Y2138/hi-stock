@@ -22,6 +22,7 @@ import (
 var ErrExecutorNotWired = errors.New("job executor is not wired")
 
 const EvidenceProtocol = "analysis_pipeline.tool_evidence.v1"
+const ValueResearchJobCode = "workbench_value_research"
 
 const (
 	// maxAgentConcurrency bounds concurrent agent/ops executions.
@@ -68,7 +69,9 @@ var defaultDependencies = map[string][]dependency{
 // Scheduler manages Asia/Shanghai cron jobs and deduplicated single-flight execution per job code.
 type Scheduler struct {
 	store         *storage.Store
+	wrapHandler   func(JobHandler) JobHandler
 	loc           *time.Location
+	now           func() time.Time
 	mu            sync.Mutex
 	handlers      map[string]JobHandler
 	deps          map[string][]dependency
@@ -106,6 +109,7 @@ func New(store *storage.Store) *Scheduler {
 		stopExecution:   stopExecution,
 		store:           store,
 		loc:             loc,
+		now:             time.Now,
 		handlers:        make(map[string]JobHandler),
 		deps:            deps,
 		running:         make(map[string]int64),
@@ -120,9 +124,21 @@ func New(store *storage.Store) *Scheduler {
 }
 
 func (s *Scheduler) Register(code string, h JobHandler) {
+	if s.wrapHandler != nil {
+		h = s.wrapHandler(h)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.handlers[code] = h
+}
+
+func (s *Scheduler) WrapHandler(wrap func(JobHandler) JobHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wrapHandler = wrap
+	for code, h := range s.handlers {
+		s.handlers[code] = wrap(h)
+	}
 }
 
 func (s *Scheduler) SetOnComplete(fn func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any)) {
@@ -263,7 +279,8 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			}
 		}
 		occurrenceKey := occurrence.Format("2006-01-02 15:04")
-		if j.tradingDayOnly && !s.isTradingDay(ctx, today) {
+		// Entry checks and value research require the explicit calendar row at admission.
+		if j.code != EntryCheckJobCode && j.code != ValueResearchJobCode && j.tradingDayOnly && !s.isTradingDay(ctx, today) {
 			continue
 		}
 		lockKey := j.code + "\x00" + defaultScopeKey(j.code)
@@ -277,6 +294,15 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		if !hasHandler {
 			continue
 		}
+		targetDate := today
+		// The morning funds release covers the previous trading session. Keep
+		// the cron claim on its actual occurrence, including after holidays.
+		if j.code == "data_market_funds" && occurrence.Hour() < 15 {
+			if err := s.store.OLTP.Reader.QueryRowContext(ctx, `SELECT trade_date FROM market_trading_day WHERE is_open=1 AND trade_date<? ORDER BY trade_date DESC LIMIT 1`, today).Scan(&targetDate); err != nil {
+				log.Printf("scheduler data_market_funds: previous session before %s unavailable: %v", today, err)
+				continue
+			}
+		}
 		s.mu.Lock()
 		s.lastMin[j.code] = occurrenceKey
 		s.mu.Unlock()
@@ -285,9 +311,9 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 		go func(code string) {
 			if _, err := s.Trigger(ctx, code, map[string]any{
 				"trigger_kind":  "cron",
-				"target_date":   today,
+				"target_date":   targetDate,
 				"scheduled_for": occurrence.UTC().Format(time.RFC3339),
-			}); err != nil && !errors.Is(err, errCronAlreadyClaimed) {
+			}); err != nil && !errors.Is(err, errCronAlreadyClaimed) && !errors.Is(err, ErrValuePlanUnavailable) {
 				log.Printf("scheduler job %s failed: %v", code, err)
 			}
 		}(j.code)
@@ -339,6 +365,9 @@ func (s *Scheduler) isTradingDay(ctx context.Context, ymd string) bool {
 
 // Retry resumes an existing failed run with its persisted inputs and evidence only.
 func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[string]any, error) {
+	if code == ValueResearchJobCode || code == EntryCheckJobCode {
+		return nil, ErrRunNotRetryable
+	}
 	var raw, day, kind, scope, phase, protocol string
 	var account, formal, attempt int64
 	err := s.store.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(r.run_snapshot,''),r.target_date,COALESCE(r.trigger_kind,'manual'),COALESCE(r.scope_key,''),COALESCE(r.session_phase,''),COALESCE(r.pipeline_protocol,''),COALESCE(r.account_id,0),COALESCE(r.formal,0),COALESCE(r.attempt_count,0) FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=? AND r.status IN ('failed','partial')`, runID, code).Scan(&raw, &day, &kind, &scope, &phase, &protocol, &account, &formal, &attempt)
@@ -414,6 +443,7 @@ func marketEvidencePhase(code string) (phase, part string) {
 }
 
 var ErrRunNotRetryable = errors.New("run is not retryable")
+var ErrValuePlanUnavailable = errors.New("当前没有可试跑的到期分支，请刷新研究计划")
 var errCronAlreadyClaimed = errors.New("cron occurrence already claimed")
 
 // Trigger records a job_run in SQLite and executes the registered Go handler.
@@ -426,8 +456,62 @@ func (s *Scheduler) trigger(ctx context.Context, code string, input map[string]a
 	if input == nil {
 		input = map[string]any{}
 	}
-	now := time.Now().UTC()
+	now := s.now().UTC()
 	targetDate := now.In(s.loc).Format("2006-01-02")
+	if code == EntryCheckJobCode {
+		var err error
+		input, err = s.entryCheckInput(ctx, input, now.In(s.loc))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if code == ValueResearchJobCode {
+		// Only a current scheduler occurrence can claim a formal plan.
+		valueInput := map[string]any{
+			"async": boolField(input, "async"), "target_date": targetDate, "domain": "value", "scope_key": "global",
+			"trigger_kind": "manual", "formal": false, "side_effect_policy": "none", "pipeline_protocol": EvidenceProtocol,
+		}
+		cron := input["trigger_kind"] == "cron"
+		if cron {
+			at := now.Truncate(time.Minute).Format(time.RFC3339)
+			if input["scheduled_for"] != at {
+				return nil, ErrValuePlanUnavailable
+			}
+			valueInput["trigger_kind"], valueInput["formal"], valueInput["scheduled_for"] = "cron", true, at
+		}
+		requestedPlan := cron
+		for key, val := range input {
+			if !cron && key == "planned" {
+				planned, ok := val.(bool)
+				if !ok {
+					return nil, ErrValuePlanUnavailable
+				}
+				requestedPlan = planned
+				continue
+			}
+			if !cron && (key == "session_phase" || key == "mode" || key == "force_refresh") {
+				continue // Workbench display hints never override the trial policy.
+			}
+			if expected, ok := valueInput[key]; !ok || expected != val {
+				return nil, errors.New("价值研究运行参数无效")
+			}
+		}
+		valueInput["session_phase"] = "postclose"
+		if requestedPlan {
+			plan, err := ValuePlanForRun(ctx, s.store, now, cron)
+			if err != nil {
+				return nil, err
+			}
+			if !plan.CanRun || plan.Day != targetDate || len(plan.Presets) == 0 {
+				return nil, ErrValuePlanUnavailable
+			}
+			valueInput["value_planned"], valueInput["value_presets"] = true, plan.Presets
+		}
+		if cron || (now.In(s.loc).Hour() < 15 && s.isTradingDay(ctx, targetDate)) {
+			valueInput["session_phase"] = "intraday"
+		}
+		input = valueInput
+	}
 	if td := stringField(input, "target_date"); td != "" {
 		if !isYMD(td) {
 			return nil, errors.New("invalid target_date")
@@ -716,7 +800,7 @@ func (s *Scheduler) executeDataRun(ctx context.Context, h JobHandler, code strin
 		"error":       logMsg,
 		"result_size": len(resultMD),
 	})
-	if onComplete := s.completeHook(); onComplete != nil {
+	if onComplete := s.completeHook(code); onComplete != nil {
 		onComplete(finishCtx, code, runID, targetDate, status, resultMD, execInput)
 	}
 	_ = jobID
@@ -724,7 +808,10 @@ func (s *Scheduler) executeDataRun(ctx context.Context, h JobHandler, code strin
 }
 
 // completeHook returns the configured completion callback under the lock.
-func (s *Scheduler) completeHook() func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any) {
+func (s *Scheduler) completeHook(code string) func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any) {
+	if code == EntryCheckJobCode || code == ValueResearchJobCode {
+		return nil
+	} // No conclusion or failure notifications.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.onComplete
@@ -770,10 +857,17 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	accountID := int64Field(input, "account_id")
 	scopeKey := stringField(input, "scope_key")
 	sectorScheduled := code == "workbench_sector_analysis" && triggerKind == "cron" && stringField(input, "scheduled_for") != ""
+	sectorRerun := sectorScheduled && retryID == 0 && supersedesRunID > 0
 	if scopeKey == "" {
 		scopeKey = defaultScopeKey(code)
 	}
 	lockKey := code + "\x00" + scopeKey
+	if code == ValueResearchJobCode {
+		lockKey += "\x00" + targetDate + "\x00" + triggerKind
+	}
+	if code == EntryCheckJobCode {
+		lockKey += "\x00" + targetDate + "\x00" + stringField(input, "entry_window")
+	}
 
 	// Admission happens while holding the scheduler lock so the active-run table
 	// and the agent slot layer move together: two triggers can never observe a
@@ -783,12 +877,18 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 		s.mu.Unlock()
 		return nil, context.Canceled
 	}
-	slotRunID := pendingAgentRunID(targetDate, attempt)
-	if err := s.acquireAgentSlotLocked(ctx, slotRunID); err != nil {
-		return nil, err
+	// Join an existing run even when all execution slots are occupied.
+	admitted := s.running[lockKey] == 0
+	if admitted {
+		if err := s.acquireAgentSlotLocked(ctx, pendingAgentRunID(targetDate, attempt)); err != nil {
+			return nil, err
+		}
 	}
 	h, hasHandler := s.handlers[code]
 	releaseAdmission := func() {
+		if !admitted {
+			return
+		}
 		select {
 		case <-s.agentSlots:
 		default:
@@ -797,6 +897,9 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	if activeID := s.running[lockKey]; activeID > 0 {
 		releaseAdmission()
 		s.mu.Unlock()
+		if sectorRerun {
+			return nil, ErrSectorRerunUnavailable
+		}
 		if retryID > 0 && retryID != activeID {
 			return nil, ErrRunNotRetryable
 		}
@@ -903,7 +1006,39 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 			return nil
 		}
 		scheduledFor := stringField(input, "scheduled_for")
-		if triggerKind == "cron" && scheduledFor != "" {
+		// Never carry a queued check into another session or a cron past its minute.
+		if code == ValueResearchJobCode && triggerKind == "cron" {
+			if scheduledFor != s.now().UTC().Truncate(time.Minute).Format(time.RFC3339) {
+				return ErrValuePlanUnavailable
+			}
+			var claimed bool
+			if err := tx.QueryRowContext(persistCtx, `SELECT EXISTS(SELECT 1 FROM job_run WHERE job_id=? AND target_date=? AND formal=1)`, jobID, targetDate).Scan(&claimed); err != nil {
+				return err
+			}
+			if claimed {
+				return cronClaimed
+			}
+		}
+		if code == EntryCheckJobCode {
+			now := s.now().In(s.loc)
+			window, err := entryWindow(now)
+			if err != nil {
+				return err
+			}
+			if targetDate != now.Format(time.DateOnly) || input["entry_window"] != window || (triggerKind == "cron" && scheduledFor != now.UTC().Truncate(time.Minute).Format(time.RFC3339)) {
+				return fmt.Errorf("%w：检查时段已变更，请重新发起", ErrEntryCheckUnavailable)
+			}
+		}
+		if sectorRerun {
+			now := time.Now().In(s.loc)
+			sourceID, original, err := SectorRerunSource(persistCtx, tx, now)
+			if err != nil {
+				return err
+			}
+			if sourceID != supersedesRunID || original != scheduledFor || targetDate != now.Format(time.DateOnly) {
+				return ErrSectorRerunUnavailable
+			}
+		} else if triggerKind == "cron" && scheduledFor != "" {
 			var prior int64
 			err := tx.QueryRowContext(persistCtx, `SELECT id FROM job_run WHERE job_id=? AND trigger_kind='cron' AND julianday(scheduled_for)=julianday(?) LIMIT 1`, jobID, scheduledFor).Scan(&prior)
 			if err == nil {
@@ -1018,28 +1153,41 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 		}
 		// A synchronous trigger only waits a short grace period: the run row is
 		// already persisted as prechecking, and the trigger returns so callers
-		// never block on a data pull.
-		quickCtx, cancelQuick := context.WithTimeout(ctx, syncPrecheckGrace)
-		status, _, runErr := s.precheckAndExecute(quickCtx, h, code, jobID, runID, targetDate, gaps, execInput, attempt)
-		cancelQuick()
-		if errors.Is(runErr, ErrPrecheckTimeout) && ctx.Err() == nil {
-			go func() {
-				status, _, runErr := s.precheckAndExecute(context.Background(), h, code, jobID, runID, targetDate, gaps, execInput, attempt)
-				finish(runErr)
-				_ = status
-			}()
+		// never block on a data pull. Run precheckAndExecute once in the
+		// background so the grace timer never cancels precheckCtx and falsely
+		// marks the run failed before handing it off.
+		type precheckOutcome struct {
+			status string
+			err    error
+		}
+		done := make(chan precheckOutcome, 1)
+		go func() {
+			status, _, runErr := s.precheckAndExecute(context.Background(), h, code, jobID, runID, targetDate, gaps, execInput, attempt)
+			finish(runErr)
+			done <- precheckOutcome{status: status, err: runErr}
+		}()
+		grace := syncPrecheckGrace
+		if timeout := s.PrecheckTimeout(); timeout > 0 && timeout/2 < grace {
+			grace = timeout / 2
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case res := <-done:
+			out := resp(res.status, false)
+			if res.err != nil {
+				out["error"] = res.err.Error()
+				if res.status == StatusPartial || res.status == StatusPrechecking {
+					return out, nil
+				}
+				return out, res.err
+			}
+			return out, nil
+		case <-timer.C:
+			return resp(StatusPrechecking, false), nil
+		case <-ctx.Done():
 			return resp(StatusPrechecking, false), nil
 		}
-		finish(runErr)
-		out := resp(status, false)
-		if runErr != nil {
-			out["error"] = runErr.Error()
-			if status == StatusPartial || status == StatusPrechecking {
-				return out, nil
-			}
-			return out, runErr
-		}
-		return out, nil
 	}
 
 	execute := func(execCtx context.Context) (string, string, error) {
@@ -1131,7 +1279,7 @@ func (s *Scheduler) executeAgentRun(ctx context.Context, h JobHandler, code stri
 		"error":       logMsg,
 		"result_size": len(resultMD),
 	})
-	if onComplete := s.completeHook(); onComplete != nil {
+	if onComplete := s.completeHook(code); onComplete != nil {
 		onComplete(finishCtx, code, runID, targetDate, status, resultMD, execInput)
 	}
 	return status, storedMD, runErr

@@ -3,7 +3,9 @@ package executor
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -38,29 +40,14 @@ func acquireMarketIntraday(ctx context.Context, store *storage.Store, run *marke
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	client, clientErr := datasource.NewHithinkClientFromStore(ctx, store)
-	var quotes map[string]datasource.BarRecord
+	var quotes *intradayQuotes
 	var quoteErr error
-	var rotation []marketRotation
-	var rotationGaps []string
 	var structure []marketStructureFact
 	var structureGaps []string
 	batches := make([][]datasource.BarRecord, len(marketFive))
 	var calls sync.WaitGroup
-	if !lunch {
-		calls.Go(func() {
-			if clientErr != nil {
-				quoteErr = clientErr
-				return
-			}
-			quotes, quoteErr = client.FetchIntradayIndexSnapshot(ctx, marketFive, run.date, now)
-		})
-	}
 	calls.Go(func() {
-		if clientErr != nil {
-			rotationGaps = []string{"盘中板块横截面采集失败：" + clientErr.Error()}
-			return
-		}
-		rotation, rotationGaps = acquireIntradayRotation(ctx, store, client, run.date, previousDay, cutoff, now)
+		quotes, quoteErr = loadIntradayQuotes(ctx, store, run.date, run.forceRefresh)
 	})
 	calls.Go(func() {
 		if clientErr != nil {
@@ -70,52 +57,63 @@ func acquireMarketIntraday(ctx context.Context, store *storage.Store, run *marke
 		structure, structureGaps = acquireIntradayStructure(ctx, client, run.date)
 	})
 	for i, code := range marketFive {
-		calls.Go(func() { batches[i], _ = datasource.FetchSina30mBars(ctx, nil, code, 10) })
+		calls.Go(func() { batches[i], _ = datasource.FetchSina30mBars(ctx, nil, code, 2*len(dailySlots)) })
 	}
 	calls.Wait()
-	latestCutoff, reachedLunch, err := marketIntradayWindow(time.Now(), run.date)
+	captured := time.Now()
+	_, reachedLunch, err := marketIntradayWindow(captured, run.date)
 	if err != nil {
 		return err
 	}
 	if reachedLunch != lunch {
 		return fmt.Errorf("取数期间交易时段已切换，请重新发起盘中分析")
 	}
-	if !lunch {
-		cutoff = latestCutoff
-	}
-	run.cutoff, run.evidenceCutoff = cutoff, cutoff
 	if quoteErr != nil {
-		return fmt.Errorf("指数实时快照读取失败：%w", quoteErr)
-	}
-	for i, code := range marketFive {
-		byTime := map[time.Time]marketBar{}
-		for _, b := range facts.Intraday {
-			if b.Code == code && b.Freq == "30m" && !b.At.After(cutoff) {
-				byTime[b.At.UTC()] = b
-			}
+		if !lunch {
+			return fmt.Errorf("指数实时快照读取失败：%w", quoteErr)
 		}
+		quotes = &intradayQuotes{Gaps: []string{"午休快照不可用，采用已完成的指数分时行情"}}
+	}
+	if !lunch {
+		cutoff = quotes.AsOf
+		if !quoteFresh(quotes.oldest, captured, run.date) {
+			return fmt.Errorf("实时行情缺失或已过期，请重新发起盘中分析")
+		}
+	}
+	run.cutoff, run.evidenceCutoff = cutoff, captured
+	facts.AsOf = cutoff
+	facts.Gaps = append(facts.Gaps, quotes.Gaps...)
+	rotation, rotationGaps := intradayRotation(ctx, store, quotes, run.date, previousDay)
+	facts.Breadth = quotes.breadth
+	if facts.Breadth == nil {
+		facts.Gaps = append(facts.Gaps, "全市场涨跌家数缺失，赚钱效应判断受限")
+	}
+	// A request sent before a slot ended may contain an unfinished candle even
+	// when the other parallel requests returned after the boundary.
+	for i, code := range marketFive {
 		for _, row := range batches[i] {
 			at, err := time.Parse(time.RFC3339Nano, row.BarTime)
-			if err != nil || row.BarDate != run.date || at.After(cutoff) || dailySlot(at) == 0 || row.Low <= 0 || row.Low > min(row.Open, row.Close) || row.High < max(row.Open, row.Close) {
+			if err != nil || at.After(now) || row.Freq != "30m" || dailySlot(at) == 0 || !dailyOHLC(row) || at.In(marketTZ).Format(time.DateOnly) != row.BarDate {
 				continue
 			}
-			b := liveMarketBar(code, row, at)
-			if old, ok := byTime[at.UTC()]; !ok || old.Turnover == nil {
-				byTime[at.UTC()] = b
+			if row.BarDate == previousDay || row.BarDate == run.date {
+				facts.Intraday = append(facts.Intraday, liveMarketBar(code, row, at))
 			}
 		}
-		facts.Intraday = slices.DeleteFunc(facts.Intraday, func(b marketBar) bool { return b.Code == code })
-		for _, b := range byTime {
-			facts.Intraday = append(facts.Intraday, b)
-		}
+	}
+	if err := addMarketIntradayContext(ctx, store.OLAP.DB, facts, previousDay, cutoff); err != nil {
+		return err
+	}
+	for _, code := range marketFive {
 		var b marketBar
 		if lunch {
-			b = byTime[cutoff.UTC()]
-		} else if quote, ok := quotes[code]; ok {
-			at, _ := time.Parse(time.RFC3339Nano, quote.BarTime)
-			if !at.After(cutoff) && !at.Before(cutoff.Add(-4*time.Minute)) {
-				b = liveMarketBar(code, quote, at)
+			b = morningIndex(facts.Intraday, code, cutoff)
+			if b.Ref != "" && (b.Open == nil || b.High == nil || b.Low == nil || b.Turnover == nil) {
+				facts.Gaps = append(facts.Gaps, code+" 上午分时不全，仅保留可核的午间字段，不以末段代替上午累计")
 			}
+		} else if quote, ok := quotes.Indices[code]; ok {
+			at, _ := time.Parse(time.RFC3339Nano, quote.BarTime)
+			b = liveMarketBar(code, quote, at)
 		}
 		if b.Ref == "" {
 			continue
@@ -135,14 +133,6 @@ func acquireMarketIntraday(ctx context.Context, store *storage.Store, run *marke
 		}
 		facts.Indices = append(facts.Indices, b)
 	}
-	slices.SortFunc(facts.Intraday, func(a, b marketBar) int { return b.At.Compare(a.At) })
-	if !lunch && cutoff.In(marketTZ).Hour() >= 10 {
-		for _, code := range marketCore {
-			if !slices.ContainsFunc(facts.Intraday, func(b marketBar) bool { return b.Code == code }) {
-				facts.Gaps = append(facts.Gaps, "缺截至当前的已完成 30 分钟线："+code)
-			}
-		}
-	}
 	if len(rotation) > 0 {
 		facts.Rotation = rotation
 	}
@@ -154,43 +144,111 @@ func acquireMarketIntraday(ctx context.Context, store *storage.Store, run *marke
 	return nil
 }
 
-func acquireIntradayRotation(ctx context.Context, store *storage.Store, client *datasource.HithinkClient, date, previousDay string, cutoff, now time.Time) ([]marketRotation, []string) {
-	stamp := cutoff.Format(time.RFC3339Nano)
-	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT b.instrument_id,i.code,COALESCE(i.name,i.code),b.board_type FROM market_board b JOIN market_instrument i ON i.id=b.instrument_id WHERE b.active=1 AND b.board_type IN ('industry','concept') AND julianday(b.created_at)<=julianday(?) ORDER BY i.code`, stamp)
-	if err != nil {
-		return nil, []string{"读取活跃板块目录失败：" + err.Error()}
-	}
-	groups := []marketRotation{{Ref: "rotation:industry:" + date, Kind: "industry"}, {Ref: "rotation:concept:" + date, Kind: "concept"}}
-	byCode := map[string]marketBoardFact{}
-	idByCode := map[string]int64{}
-	codes := []string{}
-	ids := []int64{}
-	for rows.Next() {
-		var id int64
-		var b marketBoardFact
-		if err = rows.Scan(&id, &b.Code, &b.Name, &b.Kind); err != nil {
-			rows.Close()
-			return nil, []string{"扫描活跃板块目录失败：" + err.Error()}
+type turnoverComparison struct {
+	PreviousDay string  `json:"previous_day"`
+	Today       float64 `json:"today_yuan"`
+	Previous    float64 `json:"previous_yuan"`
+	Change      float64 `json:"change_pct"`
+}
+
+// 只在最后一根已完成分时上附累计值；缺段时保留逐段数据，不拼成全时段。
+func compareCompletedTurnover(bars map[time.Time]marketBar, prior map[uint8]*float64, previousDay string, cutoff time.Time) bool {
+	end := cutoff.In(marketTZ).Format("15:04")
+	var latest time.Time
+	totals := turnoverComparison{PreviousDay: previousDay}
+	complete := true
+	for i, slot := range dailySlots {
+		if slot > end {
+			break
 		}
-		code := strings.ToUpper(strings.TrimSpace(b.Code))
-		b.Code = code
-		byCode[code] = b
-		idByCode[code] = id
-		codes = append(codes, code)
-		ids = append(ids, id)
+		at, _ := time.ParseInLocation("2006-01-02 15:04", cutoff.In(marketTZ).Format(time.DateOnly)+" "+slot, marketTZ)
+		latest = at.UTC()
+		bar, ok := bars[latest]
+		if !ok {
+			complete = false
+			continue
+		}
+		bar.TurnoverComparison = nil
+		bar.PriorTurnover = prior[1<<i]
+		if !validIntervalAmount(bar.PriorTurnover) {
+			bar.PriorTurnover = nil
+		}
+		bars[latest] = bar
+		if !validIntervalAmount(bar.Turnover) || bar.PriorTurnover == nil {
+			complete = false
+			continue
+		}
+		totals.Today += *bar.Turnover
+		totals.Previous += *bar.PriorTurnover
+	}
+	if complete && !latest.IsZero() {
+		totals.Change = 100 * (totals.Today/totals.Previous - 1)
+		bar := bars[latest]
+		bar.TurnoverComparison = &totals
+		bars[latest] = bar
+	}
+	return complete
+}
+
+func validIntervalAmount(v *float64) bool {
+	return v != nil && *v > 0 && !math.IsInf(*v, 0)
+}
+
+func intradayBreadth(raw json.RawMessage, cutoff time.Time) map[string]any {
+	var p struct {
+		Timestamp int64
+		Total     int
+		Item      []struct {
+			Code   string   `json:"thscode"`
+			Change *float64 `json:"price_change"`
+			Last   *float64 `json:"last_price"`
+		}
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Total == 0 || p.Total != len(p.Item) {
+		return nil
+	}
+	at := time.UnixMilli(p.Timestamp).In(marketTZ)
+	day := cutoff.In(marketTZ).Format(time.DateOnly)
+	if !quoteFresh(at, cutoff, day) {
+		return nil
+	}
+	seen := make(map[string]bool, p.Total)
+	up, down, valid := 0, 0, 0
+	for _, row := range p.Item {
+		code := strings.ToUpper(strings.TrimSpace(row.Code))
+		if code == "" || seen[code] {
+			return nil
+		}
+		seen[code] = true
+		if row.Change == nil {
+			if row.Last != nil && *row.Last > 0 {
+				return nil
+			}
+			continue // 停牌或尚无报价
+		}
+		valid++
+		if *row.Change > 0 {
+			up++
+		} else if *row.Change < 0 {
+			down++
+		}
+	}
+	if valid == 0 {
+		return nil
+	}
+	return map[string]any{"ref": "breadth:" + day, "bar_time": at.Format(time.RFC3339Nano), "rising": up, "falling": down}
+}
+
+func intradayRotation(ctx context.Context, store *storage.Store, pack *intradayQuotes, date, previousDay string) ([]marketRotation, []string) {
+	groups := []marketRotation{{Ref: "rotation:industry:" + date, Kind: "industry"}, {Ref: "rotation:concept:" + date, Kind: "concept"}}
+	ids := []int64{}
+	for _, board := range pack.catalog {
+		ids = append(ids, board.id)
 		for i := range groups {
-			if groups[i].Kind == b.Kind {
+			if groups[i].Kind == board.fact.Kind {
 				groups[i].Expected++
 			}
 		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, []string{"读取活跃板块目录异常：" + err.Error()}
-	}
-	if len(codes) == 0 {
-		return groups, []string{"缺活跃板块目录，无法采集盘中板块横截面"}
 	}
 
 	// 兜底读取上一交易日收盘价，防止部分板块快照缺少 prev_close。
@@ -208,36 +266,27 @@ func acquireIntradayRotation(ctx context.Context, store *storage.Store, client *
 		}
 	}
 
-	const batchSize = 150
 	quotes := map[string][]marketBoardFact{}
-	var batchErrs int
-	for start := 0; start < len(codes); start += batchSize {
-		end := min(start+batchSize, len(codes))
-		snap, sErr := client.FetchIntradayIndexSnapshot(ctx, codes[start:end], date, now)
-		if sErr != nil {
-			batchErrs++
+	for _, board := range pack.catalog {
+		b := board.fact
+		rec, ok := pack.Boards[b.Code]
+		if !ok || rec.Close <= 0 || math.IsNaN(rec.Close) || math.IsInf(rec.Close, 0) {
 			continue
 		}
-		for code, rec := range snap {
-			b, ok := byCode[code]
-			if !ok || rec.Close <= 0 || math.IsNaN(rec.Close) || math.IsInf(rec.Close, 0) {
-				continue
-			}
-			var prev float64
-			if rec.PrevClose != nil && *rec.PrevClose > 0 && !math.IsNaN(*rec.PrevClose) && !math.IsInf(*rec.PrevClose, 0) {
-				prev = *rec.PrevClose
-			} else if p, ok := prevCloseByID[idByCode[code]]; ok && p > 0 {
-				prev = p
-			}
-			if prev <= 0 {
-				continue
-			}
-			b.Close = rec.Close
-			b.Change = 100 * (rec.Close/prev - 1)
-			b.Turnover = rec.Turnover
-			b.Ref = "board:" + b.Code + ":" + date
-			quotes[b.Kind] = append(quotes[b.Kind], b)
+		var prev float64
+		if rec.PrevClose != nil && *rec.PrevClose > 0 && !math.IsNaN(*rec.PrevClose) && !math.IsInf(*rec.PrevClose, 0) {
+			prev = *rec.PrevClose
+		} else if p, ok := prevCloseByID[board.id]; ok && p > 0 {
+			prev = p
 		}
+		if prev <= 0 {
+			continue
+		}
+		b.Close = rec.Close
+		b.Change = 100 * (rec.Close/prev - 1)
+		b.Turnover = rec.Turnover
+		b.Ref = "board:" + b.Code + ":" + date
+		quotes[b.Kind] = append(quotes[b.Kind], b)
 	}
 
 	gaps := []string{}
@@ -245,6 +294,7 @@ func acquireIntradayRotation(ctx context.Context, store *storage.Store, client *
 		g := &groups[i]
 		q := quotes[g.Kind]
 		g.Comparable = len(q)
+		g.Lunch = pack.compareLunch(q)
 		slices.SortFunc(q, func(a, b marketBoardFact) int {
 			if a.Change > b.Change {
 				return -1
@@ -262,12 +312,11 @@ func acquireIntradayRotation(ctx context.Context, store *storage.Store, client *
 		if len(q) > 0 {
 			g.Leaders = q[:min(4, len(q))]
 			g.Laggards = q[max(min(4, len(q)), len(q)-4):]
+		} else if g.Kind == "concept" {
+			gaps = append(gaps, "概念板块实时涨跌数据缺失，暂无法判断题材强弱")
 		} else {
-			gaps = append(gaps, "缺盘中实时板块横截面："+g.Kind)
+			gaps = append(gaps, "行业板块实时涨跌数据缺失，暂无法判断行业强弱")
 		}
-	}
-	if batchErrs > 0 && len(gaps) == 0 {
-		gaps = append(gaps, fmt.Sprintf("盘中板块横截面有 %d 个批次采集失败，覆盖可能不完整", batchErrs))
 	}
 	return groups, gaps
 }
@@ -324,6 +373,61 @@ func acquireIntradayStructure(ctx context.Context, client *datasource.HithinkCli
 	return out, gaps
 }
 
+// The last 30-minute bar establishes the price, not the morning OHLC or turnover.
+func morningIndex(rows []marketBar, code string, cutoff time.Time) marketBar {
+	end := cutoff.In(marketTZ)
+	if end.Format("15:04:05.000000000") != "11:30:00.000000000" {
+		return marketBar{}
+	}
+	day := end.Format(time.DateOnly)
+	var bars [4]marketBar
+	for _, b := range rows {
+		if b.Code != code || b.Freq != "30m" || b.Date != day {
+			continue
+		}
+		delta := end.Sub(b.At)
+		if delta < 0 || delta > 90*time.Minute || delta%(30*time.Minute) != 0 {
+			continue
+		}
+		i := 3 - int(delta/(30*time.Minute))
+		if bars[i].Ref != "" {
+			return marketBar{}
+		}
+		bars[i] = b
+	}
+	last := bars[3]
+	if last.Ref == "" {
+		return marketBar{}
+	}
+	out := marketBar{Code: code, Name: last.Name, Date: day, Freq: "morning", At: end.UTC(), Close: last.Close, Interval: "09:30–11:30", Ref: "market_bar:" + code + ":" + day + ":morning"}
+	var amount, high float64
+	low := math.Inf(1)
+	prices, amounts := true, true
+	for _, b := range bars {
+		if b.Ref == "" || b.Open == nil || b.High == nil || b.Low == nil || !(*b.Low > 0 && *b.Low <= min(*b.Open, b.Close) && *b.High >= max(*b.Open, b.Close)) || math.IsInf(*b.High, 0) {
+			prices = false
+		} else {
+			high = max(high, *b.High)
+			low = min(low, *b.Low)
+		}
+		if !validIntervalAmount(b.Turnover) {
+			amounts = false
+		} else {
+			amount += *b.Turnover
+		}
+	}
+	if prices {
+		out.Open = bars[0].Open
+		out.High = &high
+		out.Low = &low
+	}
+	if amounts {
+		out.Turnover = &amount
+		out.TurnoverComparison = last.TurnoverComparison
+	}
+	return out
+}
+
 func liveMarketBar(code string, row datasource.BarRecord, at time.Time) marketBar {
 	at = at.UTC()
 	b := marketBar{Code: code, Name: code, Date: row.BarDate, Freq: row.Freq, At: at, Open: &row.Open, High: &row.High, Low: &row.Low, Close: row.Close, PrevClose: row.PrevClose, Turnover: row.Turnover}
@@ -334,30 +438,54 @@ func liveMarketBar(code string, row datasource.BarRecord, at time.Time) marketBa
 	return b
 }
 
+func intradayIntervalNote(at time.Time) string {
+	local := at.In(marketTZ)
+	minutes := local.Hour()*60 + local.Minute()
+	note := "11:30–13:00 为午休，不计入交易区间；30分钟线使用 interval_shanghai，13:30 对应 13:00–13:30。未结束的区间不是缺数，报价不是已完成分时。现价低于均线时不得表述为已站上。"
+	if minutes >= 780 && minutes < 810 {
+		note += "当前午后首段尚未结束，已完成量能只比较上午四段；13:00 后仅描述报价变化，不能据此还原段内走势。"
+	}
+	return note
+}
+
 func marketBarInterval(at time.Time) string {
 	end := at.In(marketTZ)
 	return end.Add(-30*time.Minute).Format("15:04") + "–" + end.Format("15:04")
 }
 
 func addMarketIntradayContext(ctx context.Context, db *sql.DB, facts *marketFacts, previousDay string, cutoff time.Time) error {
+	facts.IntradayIndicators = map[string]indicators.IndicatorPoint{}
 	if len(facts.Intraday) == 0 {
 		return nil
 	}
+	day, err := time.ParseInLocation(time.DateOnly, facts.TradeDate, marketTZ)
+	if err != nil {
+		return err
+	}
+	end := day.Add(15 * time.Hour)
+	if cutoff.Before(end) {
+		end = cutoff
+	}
+	codes := append(slices.Clone(marketFive), "000016.SH", "000905.SH", "399001.SZ")
 	rows, err := db.QueryContext(ctx, `WITH bars AS (
  SELECT i.code,b.bar_time,b.close,b.turnover,CAST(b.bar_date AS VARCHAR) AS day
  FROM market_bar b JOIN market_instrument i ON i.id=b.instrument_id
- WHERE i.code IN (SELECT unnest(?::VARCHAR[])) AND b.freq='30m' AND b.bar_date BETWEEN ?::DATE-INTERVAL 25 DAY AND ?::DATE
-   AND b.bar_time<=? AND b.fetched_at<=? AND isfinite(b.close) AND b.close>0 AND COALESCE(b.adjustment,'none') IN ('none','raw','')
+ WHERE i.code IN (SELECT unnest(?::VARCHAR[])) AND b.freq='30m' AND b.bar_date>=?::DATE-INTERVAL 25 DAY AND b.bar_date<?::DATE
+   AND b.bar_time<=b.fetched_at AND b.fetched_at<=? AND isfinite(b.close) AND b.close>0 AND COALESCE(b.adjustment,'none') IN ('none','raw','')
  QUALIFY row_number() OVER (PARTITION BY i.code,b.bar_date,b.bar_time ORDER BY b.fetched_at DESC,b.channel)=1)
  SELECT code,bar_time,close,turnover,day FROM bars
- QUALIFY row_number() OVER (PARTITION BY code ORDER BY bar_time DESC)<=70 ORDER BY code,bar_time`, append(slices.Clone(marketFive), "000016.SH", "000905.SH", "399001.SZ"), facts.TradeDate, facts.TradeDate, cutoff, cutoff)
+ QUALIFY row_number() OVER (PARTITION BY code ORDER BY bar_time DESC)<=70 ORDER BY code,bar_time`, codes, facts.TradeDate, facts.TradeDate, cutoff)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	closes := map[string][]float64{}
-	lastDay := map[string]string{}
-	previous := map[string]float64{}
+	previous := map[string]map[uint8]*float64{}
+	today := map[string]map[time.Time]marketBar{}
+	for _, code := range codes {
+		previous[code] = map[uint8]*float64{}
+		today[code] = map[time.Time]marketBar{}
+	}
 	for rows.Next() {
 		var code, day string
 		var at time.Time
@@ -366,38 +494,79 @@ func addMarketIntradayContext(ctx context.Context, db *sql.DB, facts *marketFact
 		if err := rows.Scan(&code, &at, &close, &amount, &day); err != nil {
 			return err
 		}
-		if dailySlot(at) == 0 {
+		if dailySlot(at) == 0 || at.In(marketTZ).Format(time.DateOnly) != day {
 			continue
 		}
 		closes[code] = append(closes[code], close)
-		lastDay[code] = day
-		if day == previousDay && amount != nil && *amount >= 0 && !math.IsInf(*amount, 0) {
-			previous[code+at.In(marketTZ).Format("15:04")] = *amount
+		if day == previousDay && validIntervalAmount(amount) {
+			previous[code][dailySlot(at)] = amount
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	facts.IntradayIndicators = map[string]indicators.IndicatorPoint{}
-	for code, series := range closes {
-		if lastDay[code] != facts.TradeDate {
+	// Both the indicators and comparisons must use the same completed candles
+	// as the frozen evidence, not a second read of today's mutable table.
+	input := facts.Intraday
+	facts.Intraday = []marketBar{}
+	for _, b := range input {
+		slot := dailySlot(b.At)
+		if slot == 0 || today[b.Code] == nil || b.At.After(end) || b.At.In(marketTZ).Format(time.DateOnly) != b.Date || !(b.Close > 0) || math.IsInf(b.Close, 0) ||
+			(b.AvailableAt != nil && (b.AvailableAt.Before(b.At) || b.AvailableAt.After(cutoff))) {
 			continue
 		}
+		if b.Date == previousDay && previousDay < facts.TradeDate && b.Freq == "30m" && previous[b.Code][slot] == nil && validIntervalAmount(b.Turnover) {
+			previous[b.Code][slot] = b.Turnover
+		}
+		if b.Date != facts.TradeDate {
+			continue
+		}
+		if b.Freq == "60m" && slot&0xaa != 0 { // every second half-hour within each session
+			facts.Intraday = append(facts.Intraday, b)
+		}
+		if b.Freq != "30m" {
+			continue
+		}
+		if !validIntervalAmount(b.Turnover) {
+			b.Turnover = nil
+		}
+		b.Interval = marketBarInterval(b.At)
+		at := b.At.UTC()
+		if old, ok := today[b.Code][at]; !ok || old.Turnover == nil && b.Turnover != nil {
+			today[b.Code][at] = b
+		}
+	}
+	for _, code := range codes {
+		bars := today[code]
+		if len(bars) == 0 && !slices.Contains(marketCore, code) {
+			continue
+		}
+		if !compareCompletedTurnover(bars, previous[code], previousDay, end) {
+			facts.Gaps = append(facts.Gaps, code+" 已完成时段成交额或上一交易日同期数据不全，无法比较累计量能")
+		}
+		series := closes[code]
+		for _, at := range slices.SortedFunc(maps.Keys(bars), time.Time.Compare) {
+			facts.Intraday = append(facts.Intraday, bars[at])
+			series = append(series, bars[at].Close)
+		}
+		if len(bars) == 0 {
+			continue
+		}
+		series = series[max(0, len(series)-70):]
 		result, err := indicators.CalculateIndicators(series)
 		if err != nil {
 			return err
 		}
 		facts.IntradayIndicators[code] = result[len(result)-1]
 	}
-	for i := range facts.Intraday {
-		bar := &facts.Intraday[i]
-		if bar.Freq != "30m" || dailySlot(bar.At) == 0 {
-			continue
+	slices.SortFunc(facts.Intraday, func(a, b marketBar) int {
+		if n := b.At.Compare(a.At); n != 0 {
+			return n
 		}
-		bar.Interval = marketBarInterval(bar.At)
-		if amount, ok := previous[bar.Code+bar.At.In(marketTZ).Format("15:04")]; ok {
-			bar.PriorTurnover = &amount
+		if n := strings.Compare(a.Code, b.Code); n != 0 {
+			return n
 		}
-	}
+		return strings.Compare(a.Freq, b.Freq)
+	})
 	return nil
 }

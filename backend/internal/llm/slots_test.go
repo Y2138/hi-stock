@@ -3,11 +3,61 @@ package llm
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hi-stock/backend/internal/storage"
 )
+
+func TestLoopConcurrentModelSlots(t *testing.T) {
+	store, err := storage.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	var requests, acquired, released atomic.Int32
+	both := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 2 {
+			close(both)
+		}
+		select {
+		case <-both:
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+		case <-ctx.Done():
+		}
+	}))
+	defer srv.Close()
+	opts := LoopOptions{BeforeModel: func(ctx context.Context) (func(), error) {
+		release, err := ModelSlot(ctx, store, 2)
+		if err != nil {
+			return nil, err
+		}
+		acquired.Add(1)
+		return func() { release(); released.Add(1) }, nil
+	}}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := RunAgentLoopWithOptions(ctx, NewClient(0), &ModelConfig{BaseURL: srv.URL}, "", "ping", nil, opts)
+			done <- err
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	var held int
+	if err := store.OLTP.Reader.QueryRow(`SELECT COUNT(*) FROM model_call_slot WHERE holder IS NOT NULL`).Scan(&held); err != nil || held != 0 || acquired.Load() != 2 || released.Load() != 2 {
+		t.Fatalf("held=%d acquired=%d released=%d err=%v", held, acquired.Load(), released.Load(), err)
+	}
+}
 
 func TestModelSlotQuotaAndRelease(t *testing.T) {
 	ctx := context.Background()

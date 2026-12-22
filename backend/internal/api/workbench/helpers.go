@@ -82,7 +82,9 @@ const jobRunSelect = `SELECT r.id, r.job_id, COALESCE(d.code, ''), COALESCE(r.ta
        COALESCE(r.created_at, ''), COALESCE(r.started_at, ''), COALESCE(r.finished_at, ''),
        COALESCE(r.analysis_at, ''), COALESCE(r.session_phase, ''), COALESCE(r.scope_key, ''),
        COALESCE(r.pipeline_protocol, ''), COALESCE(r.side_effect_policy, ''),
-       r.snapshot_id, COALESCE(r.formal, 0), COALESCE(r.artifacts, '[]'),
+       r.snapshot_id, CASE WHEN d.code='workbench_sector_analysis' THEN
+         COALESCE((SELECT i.formal FROM analysis_run_index i WHERE i.run_id=r.id AND i.domain='sector'),0)
+         ELSE COALESCE(r.formal, 0) END, COALESCE(r.artifacts, '[]'),
        COALESCE(r.data_gaps, '[]'), COALESCE(r.log, ''), COALESCE(r.result_md, ''),
        COALESCE(r.run_snapshot, ''), COALESCE(r.evidence_anchor_at, '')
   FROM job_run r LEFT JOIN job_definition d ON d.id = r.job_id`

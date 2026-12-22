@@ -38,6 +38,73 @@ func newTestAPI(t *testing.T, hooks Hooks) *testAPI {
 	return &testAPI{store: store, mux: mux}
 }
 
+func TestValueResearchTrialOnly(t *testing.T) {
+	const code = "workbench_value_research"
+	const path = "/api/jobs/" + code
+	day := time.Now().In(shanghaiLocation()).Format(time.DateOnly)
+	calls := 0
+	h := newTestAPI(t, Hooks{TriggerJob: func(_ context.Context, job string, input map[string]any) (any, error) {
+		calls++
+		if job != code || input["target_date"] != day || input["formal"] != false || input["side_effect_policy"] != "none" || input["trigger_kind"] != "manual" {
+			t.Fatalf("unexpected trial %s: %v", job, input)
+		}
+		if (calls == 2) != (input["planned"] == true) {
+			t.Fatal(input)
+		}
+		return map[string]any{"run_id": 1}, nil
+	}})
+	status, raw := requestJSON(t, h.mux, "POST", "/api/tasks/register", nil)
+	requireStatus(t, status, http.StatusCreated, raw)
+	_, raw = requestJSON(t, h.mux, "GET", "/api/jobs?group=realtime", nil)
+	job := findByCode(t, asSlice(t, raw), code)
+	if job["category"] != "value" || job["manual_only"] != true || job["enabled"] != false || job["historical_run"] != false || job["cron"] != "" {
+		t.Fatal(job)
+	}
+	for endpoint, body := range map[string]map[string]any{"agents": {"agent_ids": []string{"7"}}, "control": {"enabled": true}, "schedule": {"cron": "* * * * *", "base_updated_at": job["updated_at"]}} {
+		status, raw = requestJSON(t, h.mux, "PATCH", path+"/"+endpoint, body)
+		if status != 400 && status != 409 {
+			t.Fatalf("%s: %d %v", endpoint, status, raw)
+		}
+	}
+	for _, body := range []map[string]any{{"formal": true}, {"target_date": "2000-01-01"}, {"rerun": true}, {"source_run_id": "1"}, {"agent_ids": []string{"7"}}, {"planned": "true"}, {"planned": true, "value_presets": []string{"A股-价值派"}}} {
+		status, raw = requestJSON(t, h.mux, "POST", path+"/trigger", body)
+		requireStatus(t, status, http.StatusBadRequest, raw)
+	}
+	status, raw = requestJSON(t, h.mux, "POST", path+"/trigger", map[string]any{})
+	requireStatus(t, status, http.StatusAccepted, raw)
+	status, raw = requestJSON(t, h.mux, "POST", path+"/trigger", map[string]any{"planned": true})
+	requireStatus(t, status, http.StatusAccepted, raw)
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+	execSQL(t, h.store, `INSERT INTO job_run(id, job_id, scope_key, status, formal) SELECT 123, id, 'global', 'failed', 0 FROM job_definition WHERE code='workbench_value_research'`)
+	_, detail := requestJSON(t, h.mux, "GET", "/api/job-runs/123", nil)
+	_, runs := requestJSON(t, h.mux, "GET", path+"/runs", nil)
+	if asMap(t, detail)["can_backfill"] != false || asMap(t, asSlice(t, runs)[0])["can_backfill"] != false {
+		t.Fatal(detail, runs)
+	}
+}
+
+func TestRunCoverageCountsPhysicalRetriesAndPriorAttempts(t *testing.T) {
+	h := newTestAPI(t, Hooks{})
+	api := &API{store: h.store}
+	ctx := t.Context()
+	for _, sql := range []string{`INSERT INTO run_timeline_event(run_id,branch_id,attempt,kind,payload) VALUES (96,'agent:2',1,'model','{}'),(96,'agent:2',2,'model_call','{"input_tokens":10}')`, `INSERT INTO agent_run_metric(run_key,status,input_tokens) VALUES ('job_run:96:agent:2:turn:r1:2','failed',NULL),('job_run:96:agent:2:turn:r2:2','complete',10)`} {
+		if _, err := h.store.OLTP.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := api.readRunMetrics(ctx, 96)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := got["coverage"].(map[string]any)
+	groups := c["by_branch"].([]map[string]any)
+	if c["model_calls"] != int64(3) || c["unknown_calls"] != int64(2) || len(groups) != 2 || groups[1]["branch_id"] != "agent:2" || groups[1]["attempt"] != int64(2) || groups[1]["model_calls"] != int64(2) {
+		t.Fatal(c)
+	}
+}
+
 func requestJSON(t *testing.T, mux *http.ServeMux, method, path string, body any) (int, any) {
 	t.Helper()
 	var reader *bytes.Reader
@@ -971,6 +1038,9 @@ func TestTaskAgentBindingRules(t *testing.T) {
 		t.Fatalf("watch research should be registered, got %v", entry)
 	}
 	ownerBase := findByCode(t, catalog, "workbench_watch_research")["updated_at"].(string)
+	if _, err := api.store.OLTP.Exec(t.Context(), `UPDATE job_definition SET config=json_set(COALESCE(config,'{}'),'$.sector_limits',json('{"2":{"boards":3,"stocks":2}}')) WHERE code='workbench_sector_analysis'`); err != nil {
+		t.Fatal(err)
+	}
 
 	status, raw = requestJSON(t, api.mux, http.MethodPatch, "/api/jobs/workbench_sector_analysis/agents", map[string]any{
 		"agent_ids": []string{agentID}, "base_updated_at": sectorBase,
@@ -978,6 +1048,10 @@ func TestTaskAgentBindingRules(t *testing.T) {
 	requireStatus(t, status, http.StatusOK, raw)
 	if len(asSlice(t, asMap(t, raw)["agent_ids"])) != 1 {
 		t.Fatalf("sector binding = %v", raw)
+	}
+	var boards int
+	if err := api.store.OLTP.Reader.QueryRow(`SELECT json_extract(config,'$.sector_limits."2".boards') FROM job_definition WHERE code='workbench_sector_analysis'`).Scan(&boards); err != nil || boards != 3 {
+		t.Fatalf("binding lost sector limits: boards=%d err=%v", boards, err)
 	}
 	status, raw = requestJSON(t, api.mux, http.MethodPatch, "/api/jobs/workbench_sector_analysis/agents", map[string]any{
 		"agent_ids": []string{}, "base_updated_at": findJobUpdatedAt(t, api, "workbench_sector_analysis"),

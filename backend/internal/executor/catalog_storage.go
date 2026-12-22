@@ -18,6 +18,10 @@ var catalogIdentityMu sync.Mutex
 // SQLite allocates identities; DuckDB mirrors exactly the same IDs. Reserve any
 // existing Duck-only IDs and reject conflicting mappings rather than rewriting facts.
 func storeCatalogIdentities(ctx context.Context, store *storage.Store, identities map[string]datasource.TickerIdentity, now time.Time) (map[string]int64, error) {
+	return storeCatalogWithGaps(ctx, store, identities, now, nil)
+}
+
+func storeCatalogWithGaps(ctx context.Context, store *storage.Store, identities map[string]datasource.TickerIdentity, now time.Time, gaps *[]catalogGap) (map[string]int64, error) {
 	// ponytail: serialize dimension mirroring across jobs; upgrade only if this becomes a bottleneck.
 	catalogIdentityMu.Lock()
 	defer catalogIdentityMu.Unlock()
@@ -71,8 +75,8 @@ func storeCatalogIdentities(ctx context.Context, store *storage.Store, identitie
 				return errors.New("标的身份信息不完整")
 			}
 			var id int64
-			var oldName, oldKind string
-			err := tx.QueryRowContext(ctx, `SELECT id,coalesce(name,''),coalesce(kind,'') FROM market_instrument WHERE code=?`, code).Scan(&id, &oldName, &oldKind)
+			var oldName, oldKind, oldAsset string
+			err := tx.QueryRowContext(ctx, `SELECT id,coalesce(name,''),coalesce(kind,''),coalesce(source_asset_type,'') FROM market_instrument WHERE code=?`, code).Scan(&id, &oldName, &oldKind, &oldAsset)
 			if errors.Is(err, sql.ErrNoRows) {
 				id = duckIDs[code]
 				if id == 0 {
@@ -90,6 +94,14 @@ func storeCatalogIdentities(ctx context.Context, store *storage.Store, identitie
 			}
 			if other, ok := duckIDs[code]; ok && other != id {
 				return fmt.Errorf("双库标的代码 ID 冲突: %s", code)
+			}
+			// The feed can change the fund name and category together. Skip both
+			// updates, including aliases, without assuming the names are equivalent.
+			fundConflict := oldKind == "etf" && oldAsset == "fund-etf" && t.Kind == "fund" && t.AssetType == "fund-otc" ||
+				oldKind == "fund" && oldAsset == "fund-otc" && t.Kind == "etf" && t.AssetType == "fund-etf"
+			if gaps != nil && fundConflict && duckIDs[code] == id {
+				*gaps = append(*gaps, catalogGap{code, fmt.Sprintf("基金分类冲突（本地 %s，上游 %s），保留原身份待核", oldAsset, t.AssetType)})
+				continue
 			}
 			ids[code] = id
 			if oldKind != "" && oldKind != t.Kind && !(oldKind == "index" && t.Kind == "board") && !(oldKind == "board" && t.Kind == "index") {
@@ -123,7 +135,10 @@ func storeCatalogIdentities(ctx context.Context, store *storage.Store, identitie
 	}
 	defer duck.Rollback()
 	for _, code := range keys {
-		id := ids[code]
+		id, ok := ids[code]
+		if !ok {
+			continue
+		}
 		var name, kind, sector, created, ticker, exchange, asset, currency, status, caps, source, updated sql.NullString
 		if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT name,kind,sector_code,created_at,ticker,exchange,source_asset_type,currency,lifecycle_status,capabilities,source_updated_at,updated_at FROM market_instrument WHERE id=?`, id).Scan(&name, &kind, &sector, &created, &ticker, &exchange, &asset, &currency, &status, &caps, &source, &updated); err != nil {
 			return nil, err

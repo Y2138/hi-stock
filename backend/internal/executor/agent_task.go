@@ -233,6 +233,10 @@ func (a *AgentTasks) Retry(request context.Context, runID int64) (any, error) {
 }
 
 func (a *AgentTasks) execute(ctx context.Context, run *agentTaskRun, work []agentTaskWork, retry bool) (any, error) {
+	ctx, err := WithRunUsage(ctx, a.store, run.id, "", run.attempt, 0)
+	if err != nil {
+		return nil, err
+	}
 	for i, branch := range work {
 		started := time.Now()
 		output, failure := a.runAgentTaskBranch(ctx, run, branch)

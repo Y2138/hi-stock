@@ -72,11 +72,6 @@ func freezeSectorBoards(ctx context.Context, store *storage.Store, run sectorRun
 	if err := marketRows.Err(); err != nil {
 		return nil, err
 	}
-	for code, b := range out {
-		if len(b.Members) == 0 {
-			delete(out, code)
-		}
-	}
 	return out, nil
 }
 
@@ -99,7 +94,10 @@ type sectorReadPayload struct {
 	Total     int         `json:"total"`
 }
 
-func sectorReadTools(store *storage.Store, run sectorRun) []llm.RegisteredTool {
+func sectorReadTools(store *storage.Store, run sectorRun, state *sectorState) []llm.RegisteredTool {
+	if run.snapshot() != nil {
+		return []llm.RegisteredTool{run.frozenMemberTool(state)}
+	}
 	return []llm.RegisteredTool{
 		{Version: "v1", Spec: llm.ToolSpec{Name: "read_sector_boards", Description: "读取本次锚点行业/概念指数日线，按涨跌幅排序；使用 offset 翻页。", Parameters: sectorSchema(`{"type":"object","properties":{"kind":{"type":"string","enum":["industry","concept"]},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}`)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var arg struct {

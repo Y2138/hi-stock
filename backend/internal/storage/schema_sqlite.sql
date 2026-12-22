@@ -874,6 +874,46 @@ CREATE TABLE IF NOT EXISTS "market_fetch_run" (
   PRIMARY KEY ("id")
 );
 
+CREATE TABLE IF NOT EXISTS company_disclosure (
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL,
+  notice_id TEXT NOT NULL,
+  disclosure_day TEXT NOT NULL,
+  title TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  report_period TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  fetch_run_id INTEGER NOT NULL,
+  financial_run_id INTEGER,
+  UNIQUE(code,notice_id,disclosure_day,title,source_url)
+);
+CREATE INDEX IF NOT EXISTS disclosure_day_kind ON company_disclosure(disclosure_day,kind,code);
+CREATE INDEX IF NOT EXISTS disclosure_stock_day ON company_disclosure(code,disclosure_day);
+
+CREATE TABLE IF NOT EXISTS disclosure_text (
+  disclosure_id INTEGER PRIMARY KEY REFERENCES company_disclosure(id),
+  pdf_ref TEXT NOT NULL,
+  text_ref TEXT NOT NULL,
+  page_count INTEGER NOT NULL,
+  fetched_at TEXT NOT NULL,
+  fetch_run_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_web_source (
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  title TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  url TEXT NOT NULL,
+  published_at TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  fetch_run_id INTEGER NOT NULL,
+  UNIQUE(code,url,published_at,excerpt)
+);
+CREATE INDEX IF NOT EXISTS research_web_by_stock ON research_web_source(code,published_at);
+
 CREATE TABLE IF NOT EXISTS "market_futures_contract" (
   "instrument_id" INTEGER,
   "exchange" TEXT,

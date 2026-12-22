@@ -207,7 +207,7 @@ func recordDailyCollection(ctx context.Context, store *storage.Store, run int64,
 		if err := tx.QueryRowContext(ctx, `INSERT INTO market_fetch_run (job_run_id,channel,scope,rows_written,gaps,started_at,finished_at) VALUES (NULLIF(?,0),'hithink+sina',?,?,?,?,?) RETURNING id`, run, scopeText, days+minutes, gapText, started.UTC().Format(time.RFC3339Nano), time.Now().UTC().Format(time.RFC3339Nano)).Scan(&id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE job_run SET data_gaps=? WHERE id=?`, gapText, run)
+		_, err := tx.ExecContext(ctx, `UPDATE data_job_run SET data_gaps=? WHERE id=? AND job_code='workbench_collect_daily'`, gapText, run)
 		return err
 	})
 	return id, err

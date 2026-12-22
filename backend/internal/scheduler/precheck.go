@@ -127,8 +127,12 @@ func (s *Scheduler) precheckAndExecute(ctx context.Context, h JobHandler, code s
 	}
 
 	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err := s.store.OLTP.Exec(ctx, `UPDATE job_run SET status = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND status = ?`, StatusRunning, nowISO, runID, StatusPrechecking); err != nil {
+	res, err := s.store.OLTP.Exec(ctx, `UPDATE job_run SET status = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND status = ?`, StatusRunning, nowISO, runID, StatusPrechecking)
+	if err != nil {
 		return StatusFailed, "", fmt.Errorf("promote prechecked run: %w", err)
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+		return StatusFailed, "", fmt.Errorf("%w: run %d is no longer prechecking", ErrPrecheckCancelled, runID)
 	}
 	EmitTimelineEvent(ctx, s.store, runID, "", "precheck", attempt, 2, "lifecycle", code, StatusRunning, 0, map[string]any{
 		"dependencies": gaps,
@@ -234,7 +238,7 @@ func (s *Scheduler) failPrecheck(ctx context.Context, code string, jobID, runID 
 		"dependencies": gaps,
 		"error":        msg,
 	})
-	if onComplete := s.completeHook(); onComplete != nil {
+	if onComplete := s.completeHook(code); onComplete != nil {
 		onComplete(finishCtx, code, runID, targetDate, StatusFailed, "", map[string]any{
 			"target_date": targetDate, "precheck_failed": true, "dependencies": gaps,
 		})

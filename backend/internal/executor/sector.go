@@ -21,22 +21,30 @@ const sectorTask = "workbench_sector_analysis"
 const sectorSubmit = "submit_sector_selection"
 
 type sectorIdentity struct {
-	Branch    string   `json:"branch_id"`
-	Agent     int64    `json:"agent_id"`
-	Version   int64    `json:"agent_version_id"`
-	Model     int64    `json:"model_id"`
-	VersionNo int64    `json:"version_no"`
-	Prompt    string   `json:"prompt_content"`
-	Workflow  string   `json:"workflow"`
-	Tools     []string `json:"tools"`
+	Branch     string   `json:"branch_id"`
+	Agent      int64    `json:"agent_id"`
+	Version    int64    `json:"agent_version_id"`
+	Model      int64    `json:"model_id"`
+	VersionNo  int64    `json:"version_no"`
+	Prompt     string   `json:"prompt_content"`
+	Workflow   string   `json:"workflow"`
+	Tools      []string `json:"tools"`
+	BoardLimit int      `json:"board_limit,omitempty"`
+	StockLimit int      `json:"stock_limit,omitempty"`
 }
 type sectorFrozen struct {
-	ForDate string                 `json:"for_date"`
-	Agents  []sectorIdentity       `json:"agents"`
-	Boards  map[string]sectorBoard `json:"boards"`
-	Gaps    []string               `json:"gaps"`
+	Reviewer *sectorIdentity        `json:"reviewer,omitempty"`
+	ForDate  string                 `json:"for_date"`
+	Agents   []sectorIdentity       `json:"agents"`
+	Boards   map[string]sectorBoard `json:"boards"`
+	Live     *sectorSnapshot        `json:"intraday,omitempty"`
+	Daily    *sectorSnapshot        `json:"daily,omitempty"`
+	Market   *sectorMarketContext   `json:"market_context,omitempty"`
+	Gaps     []string               `json:"gaps"`
 }
 type sectorRun struct {
+	Review                             *sectorReview
+	ReviewHash                         [32]byte
 	ID                                 int64
 	Attempt                            int
 	Formal, Replay                     bool
@@ -47,11 +55,12 @@ type sectorRun struct {
 
 func NewSectorAnalysisHandler(store *storage.Store) scheduler.JobHandler {
 	return func(ctx context.Context, id int64, input map[string]any) (string, error) {
-		run, err := loadSectorRun(ctx, store, id)
+		simulation, _ := input["simulation"].(bool)
+		run, err := loadSectorRunWithMode(ctx, store, id, simulation)
 		if err != nil {
 			return "", err
 		}
-		if simulation, _ := input["simulation"].(bool); simulation {
+		if simulation {
 			run.Formal = false
 		}
 		issues := map[string]string{}
@@ -75,14 +84,24 @@ func NewSectorAnalysisHandler(store *storage.Store) scheduler.JobHandler {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		if run.Reviewer != nil {
+			if err := run.reviewCompleted(ctx, store); err != nil {
+				return "", err
+			}
+		}
 		return publishSectorRun(ctx, store, run, issues)
 	}
 }
 
 func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorRun, error) {
+	return loadSectorRunWithMode(ctx, store, id, false)
+}
+
+func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, simulation bool) (sectorRun, error) {
 	run := sectorRun{ID: id}
 	var snapshotRaw, config, stamp, anchor, cutoff, status string
-	err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT r.target_date,COALESCE(r.session_phase,'postclose'),COALESCE(r.side_effect_policy,'none'),COALESCE(r.scope_key,'global'),COALESCE(r.trigger_kind,''),COALESCE(r.formal,0)<>0,COALESCE(r.evidence_replay_only,0)<>0,r.attempt_count,r.status,COALESCE(r.analysis_at,r.created_at,''),COALESCE(r.evidence_anchor_at,''),COALESCE(r.evidence_cutoff_at,''),COALESCE(r.run_snapshot,'{}'),COALESCE(d.config,'{}') FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=?`, id, sectorTask).Scan(&run.Day, &run.Phase, &run.Policy, &run.Scope, &run.Trigger, &run.Formal, &run.Replay, &run.Attempt, &status, &stamp, &anchor, &cutoff, &snapshotRaw, &config)
+	var force bool
+	err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT r.target_date,COALESCE(r.session_phase,'postclose'),COALESCE(r.side_effect_policy,'none'),COALESCE(r.scope_key,'global'),COALESCE(r.trigger_kind,''),COALESCE(r.formal,0)<>0,COALESCE(r.evidence_replay_only,0)<>0,r.attempt_count,r.status,COALESCE(r.analysis_at,r.created_at,''),COALESCE(r.evidence_anchor_at,''),COALESCE(r.evidence_cutoff_at,''),COALESCE(r.run_snapshot,'{}'),COALESCE(d.config,'{}'),COALESCE(r.force_refresh,0)<>0 FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=?`, id, sectorTask).Scan(&run.Day, &run.Phase, &run.Policy, &run.Scope, &run.Trigger, &run.Formal, &run.Replay, &run.Attempt, &status, &stamp, &anchor, &cutoff, &snapshotRaw, &config, &force)
 	if err != nil {
 		return run, err
 	}
@@ -106,12 +125,26 @@ func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorR
 		if err := json.Unmarshal(frozen, &run.sectorFrozen); err != nil {
 			return run, err
 		}
+		for _, b := range run.Agents {
+			if !b.limits().valid() {
+				return run, fmt.Errorf("SECTOR_LIMITS_INVALID: Agent #%d 冻结数量无效", b.Agent)
+			}
+		}
 		run.Anchor, err = time.Parse(time.RFC3339Nano, anchor)
 		if err != nil {
 			return run, err
 		}
 		run.Cutoff, err = time.Parse(time.RFC3339Nano, cutoff)
+		if err != nil {
+			return run, err
+		}
 		run.Replay = run.Replay || run.Attempt > 1
+		if run.Daily != nil || run.Live != nil && run.Live.Context != nil {
+			return run, run.validateSectorSummary()
+		}
+		if run.Phase == "intraday" && (run.Live == nil || !run.Live.AsOf.Equal(run.Anchor) || run.Anchor.In(marketTZ).Format(time.DateOnly) != run.Day || run.Anchor.After(run.Cutoff) || len(run.Live.Stocks) == 0 || len(run.Live.Eligible) == 0 || run.Live.Summary == "") {
+			return run, errors.New("SECTOR_FROZEN_SCOPE_MISSING：原运行没有可回放的盘中行情，请重新发起")
+		}
 		return run, err
 	}
 	if run.Replay || run.Attempt > 1 {
@@ -126,42 +159,39 @@ func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorR
 		return run, errors.New("SECTOR_DATE_INVALID")
 	}
 	if run.Phase == "intraday" {
-		// At most the previous open day's close; never mislabel daily bars as live quotes.
-		var prev string
-		if err := store.OLAP.DB.QueryRowContext(ctx, `SELECT COALESCE(CAST(MAX(trade_date) AS VARCHAR),'') FROM market_trading_day WHERE is_open AND trade_date<CAST(? AS DATE)`, run.Day).Scan(&prev); err != nil {
-			return run, err
-		}
-		run.Anchor, err = time.Parse(time.RFC3339, prev+"T15:00:00+08:00")
-		if err != nil {
-			return run, errors.New("SECTOR_PREVIOUS_OPEN_DAY_MISSING")
-		}
-		run.Gaps = append(run.Gaps, "盘中行情未接入；板块和成分仅使用上一开市日收盘证据")
-	} else if run.Anchor.After(run.Cutoff) {
-		return run, errors.New("SECTOR_CLOSE_NOT_AVAILABLE")
-	}
-	if run.Phase == "intraday" {
 		run.ForDate = run.Day
 	} else {
-		if err := store.OLAP.DB.QueryRowContext(ctx, `SELECT COALESCE(CAST(MIN(trade_date) AS VARCHAR),'') FROM market_trading_day WHERE is_open AND trade_date>CAST(? AS DATE)`, run.Day).Scan(&run.ForDate); err != nil {
+		if run.Anchor.After(run.Cutoff) {
+			return run, errors.New("SECTOR_CLOSE_NOT_AVAILABLE")
+		}
+		run.ForDate, err = marketAdjacentDay(ctx, store.OLAP.DB, run.Day, run.Cutoff, true)
+		if err != nil {
 			return run, err
 		}
 	}
 	if run.ForDate == "" {
 		return run, errors.New("FOR_DATE_MISSING：交易日历没有适用日")
 	}
-	var ids []json.RawMessage
+	var cfg struct {
+		Agents []json.RawMessage          `json:"agents"`
+		Limits map[string]json.RawMessage `json:"sector_limits"`
+	}
+	if err := sectorDecode(store, config, &cfg); err != nil {
+		return run, err
+	}
+	ids := cfg.Agents
 	if raw, ok := snapshot["agent_ids"]; ok {
 		if json.Unmarshal(raw, &ids) != nil {
 			return run, errors.New("SECTOR_AGENT_IDS_INVALID")
 		}
-	} else {
-		var cfg struct {
-			Agents []json.RawMessage `json:"agents"`
+		// An admitted request may have read the bindings immediately before a split.
+		for _, candidate := range ids {
+			if !slices.ContainsFunc(cfg.Agents, func(bound json.RawMessage) bool {
+				return strings.Trim(string(bound), `"`) == strings.Trim(string(candidate), `"`)
+			}) {
+				return run, errors.New("板块成员已变化，请刷新后重新发起")
+			}
 		}
-		if err := sectorDecode(store, config, &cfg); err != nil {
-			return run, err
-		}
-		ids = cfg.Agents
 	}
 	seen := map[int64]bool{}
 	for _, raw := range ids {
@@ -174,6 +204,9 @@ func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorR
 		}
 		seen[agent] = true
 		branch := sectorIdentity{Agent: agent, Branch: fmt.Sprintf("agent:%d", agent)}
+		if err := branch.freezeLimits(cfg.Limits); err != nil {
+			return run, err
+		}
 		var tools string
 		err = store.OLTP.Reader.QueryRowContext(ctx, `SELECT v.id,COALESCE(v.model_id,0),COALESCE(v.version_no,0),COALESCE(v.tools,'[]'),COALESCE(p.content,''),COALESCE(w.content,'') FROM agent a JOIN agent_version v ON v.agent_id=a.id LEFT JOIN job_prompt_revision p ON p.id=v.prompt_revision_id LEFT JOIN agent_task_prompt ap ON ap.agent_id=a.id AND ap.task_code=? LEFT JOIN job_definition d ON d.code=? LEFT JOIN job_prompt j ON j.id=COALESCE(ap.prompt_id,d.prompt_id) LEFT JOIN job_prompt_revision w ON w.id=j.current_revision_id WHERE a.id=? AND a.status='enabled' ORDER BY v.version_no DESC,v.id DESC LIMIT 1`, sectorTask, sectorTask, agent).Scan(&branch.Version, &branch.Model, &branch.VersionNo, &tools, &branch.Prompt, &branch.Workflow)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -197,6 +230,32 @@ func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorR
 	if len(run.Agents) == 0 {
 		return run, errors.New("AGENT_NOT_BOUND：板块分析任务未绑定 Agent")
 	}
+	run.Reviewer, err = freezeSectorReviewer(ctx, store)
+	if err != nil {
+		return run, err
+	}
+	if run.Reviewer == nil {
+		return run, errors.New("板块精选未找到可用主 Agent")
+	}
+	var quotes *intradayQuotes
+	if run.Phase == "intraday" {
+		if _, _, err = marketIntradayWindow(time.Now(), run.Day); err != nil {
+			return run, err
+		}
+		if !simulation && string(snapshot["simulation"]) != "true" && string(snapshot["shadow_product"]) != "true" {
+			run.Gaps = append(run.Gaps, refreshSectorMembership(ctx, store, run.Day)...)
+		}
+		quotes, err = loadIntradayQuotes(ctx, store, run.Day, force)
+		if err != nil {
+			return run, err
+		}
+		if err = run.bindSectorQuotes(quotes, time.Now()); err != nil {
+			return run, err
+		}
+	}
+	if err := run.freezeSectorMarket(ctx, store); err != nil {
+		return run, err
+	}
 	run.Boards, err = freezeSectorBoards(ctx, store, run)
 	if err != nil {
 		return run, err
@@ -204,7 +263,16 @@ func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorR
 	if len(run.Boards) == 0 {
 		return run, errors.New("SNAPSHOT_MEMBERSHIP_MISSING：没有可验证的板块成分")
 	}
-	run.Gaps = append(run.Gaps, "取数范围限于本地板块与成分日线；资金流、资讯、财务与估值未接入板块证据")
+	if run.Phase == "intraday" {
+		if err = run.freezeSectorQuotes(ctx, store, quotes); err != nil {
+			return run, err
+		}
+	} else {
+		if err = run.freezeSectorDaily(ctx, store); err != nil {
+			return run, err
+		}
+		run.Gaps = append(run.Gaps, "板块未提供资金流和当日资讯；财务与估值仅以已核取的本地记录为准")
+	}
 	snapshot["sector_runtime"], err = json.Marshal(run.sectorFrozen)
 	if err != nil {
 		return run, err
@@ -260,18 +328,38 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	pending, visible := map[string]bool{}, map[string]bool{}
 	scope := llm.EvidenceScope{RunID: run.ID, BranchID: branch.Branch, ScopeKey: run.Scope, Attempt: run.Attempt, AnchorAt: run.Anchor, CutoffAt: run.Cutoff, ReplayOnly: run.Replay}
 	evidence := llm.EvidenceHook(store, scope, sectorSubmit)
-	tools := append(sectorReadTools(store, run), llm.ExperienceSearchTool(store), sectorSubmissionTool(store, run, branch, &state, visible))
+	tools := append(sectorReadTools(store, run, &state), sectorSubmissionTool(store, run, branch, &state, visible))
+	if slices.Contains(branch.Tools, "memory") {
+		tools = append(tools, llm.ExperienceSearchTool(store))
+	}
 	lastError := "SECTOR_COMPLETE_MISSING"
 	anchorStr := run.Anchor.Format(time.RFC3339)
 	dayStr := run.Anchor.Format(time.DateOnly)
 	prompt := fmt.Sprintf("板块分析日 %s；适用日 %s；行情锚点 %s；可信截止 %s。先 read_sector_boards，再 read_board_members。用 submit_sector_selection 分三阶段提交，每次只交当前阶段：\n"+
 		"1) boards: {\"stage\":\"boards\",\"boards\":[{\"board_code\":\"881101.TI\",\"reason\":\"...\",\"evidence_refs\":[\"sector:881101.TI:%s\"]}]}\n"+
-		"2) candidates(每批1-10只): {\"stage\":\"candidates\",\"candidates\":[{\"code\":\"600519.SH\",\"board_code\":\"881101.TI\",\"reason\":\"...\",\"evidence_refs\":[\"market_bar:600519.SH:%s\"],\"indicators\":[{\"name\":\"收盘价\",\"value\":\"1500\",\"unit\":\"元\",\"observed_at\":\"%s\",\"evidence_ref\":\"market_bar:600519.SH:%s\"}],\"entry\":{\"target_date\":\"%s\",\"status\":\"待触发\",\"price_zone\":null,\"condition\":\"...\",\"invalidation\":\"...\"}}]}\n"+
+		"2) candidates: "+sectorCandidateRule+"示例：{\"stage\":\"candidates\",\"candidates\":[{\"code\":\"600519.SH\",\"board_code\":\"881101.TI\",\"reason\":\"...\",\"evidence_refs\":[\"market_bar:600519.SH:%s\"],\"indicators\":[{\"name\":\"收盘价\",\"value\":\"1500\",\"unit\":\"元\",\"observed_at\":\"%s\",\"evidence_ref\":\"market_bar:600519.SH:%s\"}],\"entry\":{\"target_date\":\"%s\",\"status\":\"待触发\",\"price_zone\":null,\"condition\":\"...\",\"invalidation\":\"...\"}}]}\n"+
 		"3) complete: 有候选时 {\"stage\":\"complete\"}；无候选时 {\"stage\":\"complete\",\"empty_reason\":\"...\"}\n"+
 		"只能引用上一轮已返回且属于相应板块或成分的 ref；不要补造数据。已受理状态：boards=%t，候选=%d。缺项：%s",
 		run.Day, run.ForDate, anchorStr, run.Cutoff.Format(time.RFC3339),
 		dayStr, dayStr, anchorStr, dayStr, run.ForDate,
 		state.Boards != nil, len(state.Candidates), strings.Join(run.Gaps, "；"))
+	if run.snapshot() != nil {
+		prompt = run.summaryPrompt(visible)
+		tools = append(tools, researchSourceTools(store, run.Day, run.Anchor, run.Cutoff, branch.Tools, func(code string) bool {
+			stock, ok := run.snapshot().Stocks[code]
+			return ok && stock.Ref != "" && visible[stock.Ref]
+		})...)
+		prompt += "\n按投资假设选择实际提供的工具。涉及商品传导时先用 query_commodity 核主连日线；经营变化可用 query_disclosures 查已展开公司的公告线索。不得将标题当作经营数字或把期货当实际售价。NO_QUALIFIED_DATA 表示本地无合格记录，UNVERIFIED_REPORT_DATE 表示报告日未核，OUT_OF_SCOPE 表示超范围。缺项可改查同业或其他证据，不重复空查；受阻在理由中明示，不当作暂无机会。"
+		if canNews(branch.Tools) {
+			prompt += "\n需要核对经营驱动时，按已展开代码调用 query_research_news。消息只作线索，优先查 query_disclosures 中 text_ready 的 PDF 页码，再用对应 ref 支持判断。"
+		}
+		if t, ok := sectorFinanceTool(store, run, branch, visible); ok {
+			tools = append(tools, t)
+			prompt += "\n批量面板按 available_periods_by_code 分股核对。有可用期数不等于每个字段齐全，不能把其他股票缺项或上下文压缩当成本股无数据；原值被压缩可用相同参数回读冻结证据。"
+			prompt += "\n可对已展开重点成分按需 query_fundamentals，每次最多5只。若面板有 cached_disclosures 且涉及该股经营判断，先用 query_disclosures 读取原文页（code、id、page=1）再作判断。只引用本股票实际返回的 ref；保留行情引用，财务指标不得充当当前价格。未取得不得推断。"
+		}
+	}
+	prompt = branch.limits().rule() + "\n" + prompt
 	if state.Boards != nil {
 		raw, _ := json.Marshal(state.Boards)
 		prompt += "\n已接收入选板块（不要重交）：" + string(raw)
@@ -279,10 +367,14 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 			prompt += "\n已接收候选：" + c.BoardCode + "/" + c.Code
 		}
 	}
-	if block := experienceBlock(ctx, store, llm.ExperienceDomainMarketSector, run.Anchor); block != "" {
+	if block := experienceBlock(ctx, store, llm.ExperienceDomainMarketSector, run.Anchor); block != "" && slices.Contains(branch.Tools, "memory") {
 		prompt += "\n\n" + block + "\n需要更多历史规则时可调用 search_experiences；经验只作参考，与冻结证据冲突时以本轮锚点数据为准并写明失效条件。"
 	}
-	_, loopErr := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(branch.Prompt+"\n\n"+branch.Workflow), prompt, tools, llm.LoopOptions{RequiredSubmission: sectorSubmit, SubmissionComplete: func() bool { return state.Completed }, BeforeModel: func(ctx context.Context) (func(), error) {
+	ctx, err = BranchUsage(ctx, run.ID, branch.Branch, run.Attempt, branch.Model)
+	if err != nil {
+		return "MODEL_METER_UNAVAILABLE"
+	}
+	_, loopErr := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, branch.systemPrompt(), prompt, tools, llm.LoopOptions{RequiredSubmission: sectorSubmit, SubmissionComplete: func() bool { return state.Completed }, BeforeModel: func(ctx context.Context) (func(), error) {
 		for ref := range pending {
 			visible[ref] = true
 		}

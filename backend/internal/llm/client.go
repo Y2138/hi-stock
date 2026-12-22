@@ -52,9 +52,10 @@ type ToolSpec struct {
 }
 
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens                                 int `json:"prompt_tokens"`
+	CompletionTokens                             int `json:"completion_tokens"`
+	TotalTokens                                  int `json:"total_tokens"`
+	inputReported, outputReported, totalReported bool
 }
 
 type ChatResponse struct {
@@ -64,11 +65,48 @@ type ChatResponse struct {
 	Usage        Usage      `json:"usage"`
 }
 
+func (u Usage) Reported() bool       { return u.inputReported || u.outputReported || u.totalReported }
+func (u Usage) InputReported() bool  { return u.inputReported }
+func (u Usage) OutputReported() bool { return u.outputReported }
+
+// A missing counter is unknown, not a reported zero.
+type providerUsage struct {
+	Prompt     *int `json:"prompt_tokens"`
+	Completion *int `json:"completion_tokens"`
+	Input      *int `json:"input_tokens"`
+	Output     *int `json:"output_tokens"`
+	Total      *int `json:"total_tokens"`
+}
+
+func (p providerUsage) usage() Usage {
+	if p.Input == nil {
+		p.Input = p.Prompt
+	}
+	if p.Output == nil {
+		p.Output = p.Completion
+	}
+	u := Usage{inputReported: p.Input != nil, outputReported: p.Output != nil, totalReported: p.Total != nil}
+	if p.Input != nil {
+		u.PromptTokens = *p.Input
+	}
+	if p.Output != nil {
+		u.CompletionTokens = *p.Output
+	}
+	if p.Total != nil {
+		u.TotalTokens = *p.Total
+	}
+	if u.TotalTokens == 0 {
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	}
+	return u
+}
+
 type ChatOptions struct {
-	MaxTokens   int
-	Temperature *float64
-	NoRetry     bool
-	ForceTool   string
+	RespectReasoningSetting bool
+	MaxTokens               int
+	Temperature             *float64
+	NoRetry                 bool
+	ForceTool               string
 }
 
 var (
@@ -221,6 +259,9 @@ func (c *Client) ChatWithOptions(ctx context.Context, cfg *ModelConfig, messages
 			case <-time.After(delay):
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		resp, err := c.chatOnce(ctx, cfg, messages, tools, opts)
 		if err == nil {
 			return resp, nil
@@ -252,7 +293,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func (c *Client) chatOnce(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
+func (c *Client) chatProtocol(ctx context.Context, cfg *ModelConfig, messages []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
 	proto := strings.ToLower(strings.TrimSpace(cfg.APIProtocol))
 	switch {
 	case strings.Contains(proto, "anthropic"):
@@ -386,7 +427,7 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 				} `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
-		Usage Usage `json:"usage"`
+		Usage providerUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("decode openai response: %w", err)
@@ -402,7 +443,7 @@ func (c *Client) chatOpenAI(ctx context.Context, cfg *ModelConfig, messages []Me
 	out := &ChatResponse{
 		Content:      content,
 		FinishReason: ch.FinishReason,
-		Usage:        parsed.Usage,
+		Usage:        parsed.Usage.usage(),
 	}
 	for _, tc := range ch.Message.ToolCalls {
 		out.ToolCalls = append(out.ToolCalls, ToolCall{
@@ -463,9 +504,9 @@ func (c *Client) chatOpenAIResponses(ctx context.Context, cfg *ModelConfig, mess
 		"max_output_tokens": resolveMaxTokens(cfg, opts),
 	}
 	// The BigModel Responses API defaults to maximum reasoning effort even on
-	// models configured without reasoning. Reserve the output for the requested
-	// submission when the operator has not enabled reasoning.
-	if cfg.ProviderKey == "bigmodel" && !cfg.Reasoning && opts.ForceTool != "" {
+	// models configured without reasoning. Respect that setting on exploratory
+	// tool turns too, without forcing the model to submit before it has read data.
+	if cfg.ProviderKey == "bigmodel" && !cfg.Reasoning && (len(tools) > 0 || opts.ForceTool != "" || opts.RespectReasoningSetting) {
 		payload["reasoning"] = map[string]string{"effort": "none"}
 	}
 	if len(instructions) > 0 {
@@ -527,11 +568,7 @@ func (c *Client) chatOpenAIResponses(ctx context.Context, cfg *ModelConfig, mess
 				Text string `json:"text"`
 			} `json:"content"`
 		} `json:"output"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-			TotalTokens  int `json:"total_tokens"`
-		} `json:"usage"`
+		Usage providerUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("decode openai-responses response: %w", err)
@@ -539,14 +576,7 @@ func (c *Client) chatOpenAIResponses(ctx context.Context, cfg *ModelConfig, mess
 
 	out := &ChatResponse{
 		FinishReason: parsed.Status,
-		Usage: Usage{
-			PromptTokens:     parsed.Usage.InputTokens,
-			CompletionTokens: parsed.Usage.OutputTokens,
-			TotalTokens:      parsed.Usage.TotalTokens,
-		},
-	}
-	if out.Usage.TotalTokens == 0 {
-		out.Usage.TotalTokens = out.Usage.PromptTokens + out.Usage.CompletionTokens
+		Usage:        parsed.Usage.usage(),
 	}
 	var textParts []string
 	for _, item := range parsed.Output {
@@ -692,21 +722,14 @@ func (c *Client) chatAnthropic(ctx context.Context, cfg *ModelConfig, messages [
 			Name  string          `json:"name"`
 			Input json.RawMessage `json:"input"`
 		} `json:"content"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
+		Usage providerUsage `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("decode anthropic response: %w", err)
 	}
 	out := &ChatResponse{
 		FinishReason: parsed.StopReason,
-		Usage: Usage{
-			PromptTokens:     parsed.Usage.InputTokens,
-			CompletionTokens: parsed.Usage.OutputTokens,
-			TotalTokens:      parsed.Usage.InputTokens + parsed.Usage.OutputTokens,
-		},
+		Usage:        parsed.Usage.usage(),
 	}
 	var textParts []string
 	for _, blk := range parsed.Content {

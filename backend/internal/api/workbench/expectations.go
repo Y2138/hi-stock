@@ -205,9 +205,50 @@ func (w *Workbench) expectationList(_ http.ResponseWriter, r *http.Request) (any
 	for _, item := range items {
 		value := cloneMap(item.Envelope)
 		value["run_id"] = strconvFormat(item.RunID)
+		w.attachRecapDecisions(r.Context(), item.RunID, value)
 		out = append(out, value)
 	}
 	return out, nil
+}
+
+// Project current approval separately; never mutate the archived candidates.
+func (w *Workbench) attachRecapDecisions(ctx context.Context, id int64, report map[string]any) {
+	if asString(report["kind"]) != "recap" {
+		return
+	}
+	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `SELECT p.title,p.status,coalesce(a.status,'') FROM experience_proposal p LEFT JOIN agent_memory_artifact a ON a.id=p.applied_memory_id WHERE p.run_id=? AND p.source_type='recap' ORDER BY p.id`, id)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	decisions := map[string]string{}
+	for rows.Next() {
+		var title, status, current string
+		if rows.Scan(&title, &status, &current) != nil {
+			return
+		}
+		label := "状态待核实"
+		switch status {
+		case "approved":
+			label = "已批准"
+			if current == "active" {
+				label = "已生效"
+			} else if current != "" {
+				label = "已批准 · 当前未生效"
+			}
+		case "rejected":
+			label = "已驳回"
+		case "pending":
+			label = "待审批"
+		}
+		if _, duplicate := decisions[title]; duplicate {
+			label = "同名提案 · 请查看经验管理"
+		}
+		decisions[title] = label
+	}
+	if rows.Err() == nil {
+		report["proposal_states"] = decisions
+	}
 }
 
 func (w *Workbench) expectationNextOpen(_ http.ResponseWriter, r *http.Request) (any, error) {

@@ -5,6 +5,7 @@ import UiInput from "../components/forms/UiInput.vue";
 import { today } from "@internationalized/date";
 import UiSelect from "../components/forms/UiSelect.vue";
 import SideDrawer from "../components/SideDrawer.vue";
+import ManualResearchPanel from "../components/ManualResearchPanel.vue";
 // 07 · 关注池：§4.7 数据表格一行一标的，点行开 §4.8 抽屉按 结论/计划/证据 三层看入池依据；
 // 抽屉内就地单来源复核、标失效、交回原 Agent，并可手动移除整个标的（全部未失效来源标失效，历史保留）。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -347,6 +348,7 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
 
 <template><div class="pool-page">
   <header class="card card-head"><h1 class="page-title">关注池</h1><span v-if="!loading&&!loadError" class="pill">全池 {{ items.length }} 个标的</span><div class="head-actions"><button class="btn small" :disabled="loading" @click="load">刷新列表</button><button class="btn small" :disabled="busy||!canWrite" @click="runReview">运行每日复核</button></div></header>
+  <ManualResearchPanel kind="pool" subject="all" label="全池复核 · 全部有效来源" :disabled="!items.some(i => i.sources.some(s => s.status !== 'invalidated'))" />
   <p v-if="notice" role="status">{{ notice }}</p><p v-if="error" role="alert">{{ error }}</p><p v-if="review?.summary.failed"><button class="btn" :disabled="busy||!canWrite" @click="retryFailed">只重试失败来源</button></p>
   <p v-if="loading" role="status">正在读取完整关注池…</p><p v-else-if="loadError" class="card" role="alert">关注池读取失败：{{ loadError }} <button class="btn small" @click="load">重试读取</button></p>
   <section v-else class="card listing"><div class="card-head"><h2 ref="listHeading" tabindex="-1">按流派浏览</h2><div class="head-actions"><UiInput type="search" v-model="query" aria-label="跨流派搜索" placeholder="跨流派搜名称或代码"/><UiSelect v-model="status" aria-label="状态筛选" :options="statusOptions"/></div></div>
@@ -381,8 +383,10 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
     <template #meta>
       <span class="pill" :class="STATUS_PILL[item.status]||''">{{ STATUS_LABEL[item.status]||item.status }}</span>
       <button type="button" class="btn ghost small" @click="quote(item)">查看行情</button>
+      <RouterLink class="btn small" :to="{path:'/entry',query:{code:item.instrument_code}}">买点检查</RouterLink>
     </template>
     <label class="field drawer-source"><span>原产出流派与来源（{{ sources.length }} 份）</span><UiSelect v-model="sourceId" :options="sourceOptions" /></label>
+    <ManualResearchPanel kind="pool" :subject="source.id" :label="`单来源复核 · ${drawerTitle} · ${agentName(source.agent_id)}`" :disabled="source.status === 'invalidated'" />
     <p class="inline-hint">{{ source.board_name||'板块待核' }} · {{ source.review_owner==='main_agent'?'主 Agent 接手':source.review_owner==='source_agent'?'原 Agent 复核':'该来源复核归属待核' }}</p>
     <div class="hs-tiers">
       <section class="hs-tier">

@@ -486,6 +486,23 @@ func TestBoardsConceptsAndStructure(t *testing.T) {
 	}
 }
 
+func TestResearchValuationVersions(t *testing.T) {
+	db := newTestEnv(t).store.OLAP.DB
+	_, err := db.Exec(`INSERT INTO valuation_snapshot (id,instrument_id,as_of_date,pe_ttm,source,created_at) VALUES (2,1,'2026-12-08',12,'seed','2026-12-08T08:00:00Z'), (3,1,'2026-12-08',11,'seed','2026-12-08T01:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &API{}
+	rows, err := a.researchValuationHistory(t.Context(), db, "1", "2026-12-08")
+	if err != nil || len(rows) != 1 || *rows[0].PETTM != 12 {
+		t.Fatal(rows, err)
+	}
+	v, err := a.researchLatestValuation(t.Context(), db, "1", "2026-12-08")
+	if err != nil || v == nil || *v.PETTM != 12 {
+		t.Fatal(v, err)
+	}
+}
+
 func TestMacroNewsAndResearch(t *testing.T) {
 	env := newTestEnv(t)
 	macro := decodeMap(t, env.do(t, http.MethodGet,

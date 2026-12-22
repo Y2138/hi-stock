@@ -9,15 +9,26 @@ import (
 
 // CronSchedule represents a parsed 5-field standard cron expression (min hour dom month dow).
 type CronSchedule struct {
-	Minute map[int]bool
-	Hour   map[int]bool
-	DOM    map[int]bool
-	Month  map[int]bool
-	DOW    map[int]bool
+	Minute    map[int]bool
+	Hour      map[int]bool
+	DOM       map[int]bool
+	Month     map[int]bool
+	DOW       map[int]bool
+	alternate *CronSchedule
 }
 
 // ParseCron parses a 5-field cron expression supporting `*`, `*/n`, `a-b`, `a-b/n`, and comma lists.
 func ParseCron(expr string) (*CronSchedule, error) {
+	// Entry slots are pairs, not a Cartesian product of minutes and hours.
+	if expr == EntryCheckCron {
+		first, second, _ := strings.Cut(expr, ";")
+		schedule, err := ParseCron(first)
+		if err != nil {
+			return nil, err
+		}
+		schedule.alternate, err = ParseCron(second)
+		return schedule, err
+	}
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return nil, fmt.Errorf("invalid cron %q: expected 5 fields, got %d", expr, len(fields))
@@ -50,6 +61,9 @@ func ParseCron(expr string) (*CronSchedule, error) {
 
 // Matches reports whether t (evaluated in its own Location, e.g. Asia/Shanghai) matches the cron schedule.
 func (c *CronSchedule) Matches(t time.Time) bool {
+	if c.alternate != nil && c.alternate.Matches(t) {
+		return true
+	}
 	return c.Minute[t.Minute()] &&
 		c.Hour[t.Hour()] &&
 		c.DOM[t.Day()] &&

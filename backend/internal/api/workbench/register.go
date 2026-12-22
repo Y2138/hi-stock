@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
 
@@ -15,13 +16,19 @@ type TriggerFunc func(ctx context.Context, kind string, params map[string]any) (
 
 // Workbench implements the /api/workbench surface.
 type Workbench struct {
-	store   *storage.Store
-	trigger TriggerFunc
+	store        *storage.Store
+	trigger      TriggerFunc
+	OnStockAdded func(string)
 }
 
 // Register mounts every workbench route on mux.
-func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
+func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *Workbench {
 	w := &Workbench{store: store, trigger: triggerFn}
+	mux.HandleFunc("POST /api/workbench/manual-research", httpserver.WrapStatus(w.manualStart))
+	mux.HandleFunc("GET /api/workbench/manual-research", httpserver.Wrap(w.manualReports))
+	mux.HandleFunc("GET /api/workbench/manual-research/{id}", httpserver.Wrap(w.manualReports))
+	mux.HandleFunc("GET /api/workbench/manual-research/{id}/prices", httpserver.Wrap(w.manualPrices))
+	mux.HandleFunc("POST /api/workbench/manual-research/{id}/retry", httpserver.WrapStatus(w.manualRetry))
 
 	mux.HandleFunc("GET /api/workbench/instance", httpserver.Wrap(w.instance))
 	mux.HandleFunc("GET /api/workbench/home/briefing", httpserver.Wrap(w.homeBriefing))
@@ -31,6 +38,7 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
 	mux.HandleFunc("GET /api/workbench/coverage", httpserver.Wrap(w.coverage))
 
 	mux.HandleFunc("GET /api/workbench/expectations", httpserver.Wrap(w.expectationList))
+	mux.HandleFunc("GET /api/workbench/analysis/market/runs/{runId}/forecast", httpserver.Wrap(w.marketForecast))
 	mux.HandleFunc("GET /api/workbench/expectations/next-open", httpserver.Wrap(w.expectationNextOpen))
 	mux.HandleFunc("POST /api/workbench/expectations/postclose", httpserver.WrapStatus(w.expectationPostclose))
 	mux.HandleFunc("POST /api/workbench/expectations/preopen", httpserver.WrapStatus(w.expectationPreopen))
@@ -58,6 +66,12 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
 	mux.HandleFunc("POST /api/workbench/watch/runs/{runId}/retry", httpserver.WrapStatus(w.watchRetry))
 	mux.HandleFunc("POST /api/workbench/watch/due", httpserver.WrapStatus(w.watchDue))
 
+	mux.HandleFunc("GET /api/workbench/value/plan", httpserver.Wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		return scheduler.ValuePlanAt(r.Context(), store, w.now())
+	}))
+	mux.HandleFunc("GET /api/workbench/entry/plans", httpserver.Wrap(w.entryPlans))
+	mux.HandleFunc("GET /api/workbench/value/sources", httpserver.Wrap(w.valueSourcesList))
+	mux.HandleFunc("POST /api/workbench/value/adopt", httpserver.WrapStatus(w.valueAdoption))
 	mux.HandleFunc("GET /api/workbench/pool", httpserver.Wrap(w.pool))
 	mux.HandleFunc("POST /api/workbench/pool/entries", httpserver.WrapStatus(w.poolAdd))
 	mux.HandleFunc("POST /api/workbench/pool/entries/{id}/invalidate", httpserver.Wrap(w.poolInvalidate))
@@ -70,6 +84,12 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
 	mux.HandleFunc("POST /api/workbench/pool/review/retry", httpserver.WrapStatus(w.poolRetry))
 
 	mux.HandleFunc("GET /api/workbench/sectors", httpserver.Wrap(w.sectors))
+	mux.HandleFunc("GET /api/workbench/sectors/limits", httpserver.Wrap(w.sectorLimits))
+	mux.HandleFunc("PUT /api/workbench/sectors/limits", httpserver.Wrap(w.sectorLimits))
+	mux.HandleFunc("GET /api/workbench/sectors/formal-rerun", httpserver.WrapStatus(w.sectorFormalRerun))
+	mux.HandleFunc("POST /api/workbench/sectors/formal-rerun", httpserver.WrapStatus(w.sectorFormalRerun))
+	mux.HandleFunc("GET /api/workbench/sectors/{run_id}/adoption", httpserver.WrapStatus(w.sectorAdoption))
+	mux.HandleFunc("POST /api/workbench/sectors/{run_id}/adoption", httpserver.WrapStatus(w.sectorAdoption))
 	mux.HandleFunc("POST /api/workbench/sectors/analyze", httpserver.WrapStatus(w.sectorsAnalyze))
 	mux.HandleFunc("GET /api/workbench/sectors/runs", httpserver.Wrap(w.sectorsRuns))
 	mux.HandleFunc("POST /api/workbench/sectors/runs/{runId}/resume-pool", httpserver.Wrap(w.sectorsResumePool))
@@ -92,4 +112,5 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) {
 	mux.HandleFunc("GET /api/workbench/topics/digest", httpserver.Wrap(w.topicsDigest))
 	mux.HandleFunc("GET /api/workbench/topics/{code}", httpserver.Wrap(w.topicsDetail))
 	mux.HandleFunc("POST /api/workbench/topics/{code}/run", httpserver.WrapStatus(w.topicsRun))
+	return w
 }

@@ -63,6 +63,7 @@ func FetchSina30mBars(ctx context.Context, client *http.Client, code string, lim
 		Low    string `json:"low"`
 		Close  string `json:"close"`
 		Volume string `json:"volume"`
+		Amount any    `json:"amount"`
 	}
 	if err := json.Unmarshal([]byte(body[start:end+1]), &items); err != nil {
 		return nil, err
@@ -86,6 +87,10 @@ func FetchSina30mBars(ctx context.Context, client *http.Client, code string, lim
 		}
 		barDate := at.Format("2006-01-02")
 		barTime := at.Format(time.RFC3339)
+		var turnover *float64
+		if amount, ok := anyFloat(it.Amount); ok && amount >= 0 {
+			turnover = &amount
+		}
 		bars = append(bars, BarRecord{
 			Freq:       "30m",
 			BarDate:    barDate,
@@ -95,6 +100,7 @@ func FetchSina30mBars(ctx context.Context, client *http.Client, code string, lim
 			Low:        l,
 			Close:      c,
 			Volume:     volPtr,
+			Turnover:   turnover,
 			Adjustment: "none",
 			Channel:    "sina",
 		})

@@ -405,6 +405,7 @@ type addPoolEntryInput struct {
 	AgentID             string
 	AgentVersionID      string
 	SourceRunID         string
+	ValueSourceRef      string
 	BoardCode           string
 	EntryDate           string
 	Evidence            string
@@ -430,6 +431,9 @@ func (w *Workbench) addPoolEntry(ctx context.Context, input addPoolEntryInput) (
 		result, err = w.addPoolEntryTx(ctx, tx, input)
 		return err
 	})
+	if err == nil && !result.Idempotent && result.Status == "active" && w.OnStockAdded != nil {
+		w.OnStockAdded(result.InstrumentCode)
+	}
 	return result, err
 }
 
@@ -454,9 +458,6 @@ func (w *Workbench) addPoolEntryTx(ctx context.Context, tx *sql.Tx, input addPoo
 	if strings.TrimSpace(input.InstrumentCode) == "" {
 		return addPoolEntryResult{}, httpserver.BadRequest("instrument_code 必须提供")
 	}
-	if strings.TrimSpace(input.BoardCode) == "" {
-		return addPoolEntryResult{}, httpserver.BadRequest("board_code 必须提供")
-	}
 	origin := input.Origin
 	if origin == "" {
 		origin = "postclose_auto"
@@ -464,8 +465,19 @@ func (w *Workbench) addPoolEntryTx(ctx context.Context, tx *sql.Tx, input addPoo
 	agentID, _ := parseID(input.AgentID)
 	versionID, _ := parseID(input.AgentVersionID)
 	runID, _ := parseID(input.SourceRunID)
-	sourceRef := fmt.Sprintf("sector:%s:%s:%s:%s:%s",
-		input.SourceRunID, input.AgentID, input.AgentVersionID, input.BoardCode, input.InstrumentCode)
+	var sourceRef string
+	if origin == "value_confirmed" {
+		if !strings.HasPrefix(input.ValueSourceRef, "value:formal:") {
+			return addPoolEntryResult{}, httpserver.BadRequest("价值来源无效")
+		}
+		sourceRef = input.ValueSourceRef
+	} else {
+		if strings.TrimSpace(input.BoardCode) == "" {
+			return addPoolEntryResult{}, httpserver.BadRequest("board_code 必须提供")
+		}
+		sourceRef = fmt.Sprintf("sector:%s:%s:%s:%s:%s",
+			input.SourceRunID, input.AgentID, input.AgentVersionID, input.BoardCode, input.InstrumentCode)
+	}
 	var existingID int64
 	var existingStatus string
 	err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(status, 'active')
@@ -488,9 +500,8 @@ func (w *Workbench) addPoolEntryTx(ctx context.Context, tx *sql.Tx, input addPoo
 	if input.EnforceDailyLimit {
 		var usedCount int
 		var already bool
-		if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT instrument_code), count(CASE WHEN instrument_code = ? THEN 1 END)>0
-			FROM workbench_pool_entry WHERE pool = 'attention' AND agent_id = ? AND entry_date = ? AND entry_origin = ?`,
-			input.InstrumentCode, agentID, input.EntryDate, origin).Scan(&usedCount, &already); err != nil {
+		if err := tx.QueryRowContext(ctx, sectorDailyUsage,
+			input.InstrumentCode, agentID, input.EntryDate).Scan(&usedCount, &already); err != nil {
 			return addPoolEntryResult{}, err
 		}
 		if !already && usedCount >= 2 {

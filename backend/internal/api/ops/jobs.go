@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
 
@@ -35,6 +36,7 @@ type scheduledTaskSpec struct {
 }
 
 var scheduledTasks = []scheduledTaskSpec{
+	{Code: scheduler.EntryCheckJobCode, Name: scheduler.EntryCheckName, Group: "agent", Category: "entry", JobType: "analysis", Cron: scheduler.EntryCheckCron, TradingDayOnly: true, Purpose: "按已有研究来源确认入场条件，不评分、不写池、不通知。"},
 	{Code: "data_market_catalog", Name: "标的、板块目录与交易日历", Group: "data", Category: "data", JobType: "datasource", Cron: "10 7 * * 1-5", TradingDayOnly: true, Pipeline: "market_catalog_sync", LegacyCode: "market_catalog_sync", LegacyEnabled: true, Purpose: "同步股票、指数、板块目录、行业与概念清单、交易日历。"},
 	{Code: "data_board_membership", Name: "板块成分（行业与概念）", Group: "data", Category: "data", JobType: "datasource", Cron: "30 7 * * 1", TradingDayOnly: true, Pipeline: "board_membership_sync", LegacyCode: "board_membership_sync", LegacyEnabled: true, Purpose: "同步行业与概念成分及其有效时点。"},
 	{Code: "workbench_collect_daily", Name: "股票/指数/板块日线与 30 分钟线", Group: "data", Category: "data", JobType: "datasource", Cron: "15 17 * * 1-5", TradingDayOnly: true, Pipeline: "daily_market_update", LegacyCode: "daily_data_update", LegacyEnabled: true, HistoricalRun: true, Purpose: "收盘后写入当日与历史缺口行情。"},
@@ -63,6 +65,7 @@ var scheduledTasks = []scheduledTaskSpec{
 // realtimeTasks are manual-only tasks: no cron, triggered from the realtime page.
 // They reuse the scheduled pipelines with run_mode=realtime and formal=false.
 var realtimeTasks = []scheduledTaskSpec{
+	{Code: scheduler.ValueResearchJobCode, Name: "价值研究", Group: "agent", Category: "value", JobType: "analysis", Purpose: "复用板块任务中的预置价值流派，独立研究公司。仅当天手动试跑，不入池、不通知。"},
 	{Code: "realtime_market_analysis", Name: "盘中大盘分析", Group: "agent", Category: "market", JobType: "analysis", Purpose: "盘中按当前行情复核大盘走势、结构强弱与风险位。"},
 	{Code: "realtime_sector_analysis", Name: "盘中板块分析", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "盘中按当前板块强弱筛选候选板块与个股。"},
 	{Code: "workbench_pool_review", Name: "系统关注池复核", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "按目标日行情逐来源复核当前关注。"},
@@ -126,12 +129,16 @@ var manualTaskCodes = map[string]struct{}{
 	"realtime_market_analysis": {}, "realtime_sector_analysis": {},
 }
 
+const valueOwnerRule = "价值研究按板块任务绑定及预置键自动解析执行 Agent，不接受单独绑定"
+const valuePurpose = "交易日 11:40 按独立绑定和流派计划执行到期研究。手动触发仅作当天试跑。"
+
 var ownerResolvedTasks = map[string]struct {
 	Label      string
 	ManagePath string
 }{
-	"workbench_pool_review":    {Label: "系统关注池复核", ManagePath: "/pool"},
-	"workbench_watch_research": {Label: "自选研究复核", ManagePath: "/watch"},
+	scheduler.EntryCheckJobCode: {Label: scheduler.EntryCheckName, ManagePath: "/pool"},
+	"workbench_pool_review":     {Label: "系统关注池复核", ManagePath: "/pool"},
+	"workbench_watch_research":  {Label: "自选研究复核", ManagePath: "/watch"},
 }
 
 var retiredTaskScopes = map[string][]string{
@@ -180,6 +187,7 @@ type jobDefinition struct {
 	Cron           string
 	JobType        string
 	Config         any
+	storedConfig   sql.NullString // Original value for compare-and-swap, including blob references.
 	Enabled        bool
 	CreatedAt      string
 	UpdatedAt      string
@@ -204,10 +212,20 @@ var taskGroups = map[string]struct{}{
 	"scheduled": {}, "realtime": {}, "data": {}, "ops": {},
 }
 
-// taskGroupOf classifies a catalog entry for GET /api/jobs?group=.
-// scheduled/data/ops follow the spec group; manual-only entries are realtime.
-func taskGroupOf(spec scheduledTaskSpec) string {
-	if isManualOnlyTask(spec.Code) {
+func (d *jobDefinition) independentValue() bool {
+	if d == nil || d.Code != scheduler.ValueResearchJobCode {
+		return false
+	}
+	config, _ := d.Config.(map[string]any)
+	return config["value_independent"] == true
+}
+
+func (d *jobDefinition) manualOnly() bool {
+	return isManualOnlyTask(d.Code) && !d.independentValue()
+}
+
+func (d *jobDefinition) taskGroup(spec scheduledTaskSpec) string {
+	if d.manualOnly() {
 		return "realtime"
 	}
 	switch spec.Group {
@@ -237,12 +255,12 @@ func (a *API) jobsList(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	out := make([]map[string]any, 0, len(allTaskSpecs))
 	for _, spec := range allTaskSpecs {
-		if group != "" && taskGroupOf(spec) != group {
-			continue
-		}
 		definition, registered := byCode[spec.Code]
 		if !registered {
 			definition = syntheticJobDefinition(spec)
+		}
+		if group != "" && definition.taskGroup(spec) != group {
+			continue
 		}
 		view, err := a.enrichedJobView(context.Background(), definition)
 		if err != nil {
@@ -318,6 +336,10 @@ func (a *API) tasksRegister(_ http.ResponseWriter, r *http.Request) (int, any, e
 				continue
 			}
 			config := map[string]any{}
+			entryCheck := spec.Code == scheduler.EntryCheckJobCode
+			if entryCheck {
+				config["category"] = spec.Category
+			}
 			if spec.Pipeline != "" {
 				config["pipeline"] = spec.Pipeline
 			}
@@ -331,9 +353,9 @@ func (a *API) tasksRegister(_ http.ResponseWriter, r *http.Request) (int, any, e
 			result, err := tx.ExecContext(context.Background(),
 				`INSERT INTO job_definition
 				   (code, name, cron, job_type, config, enabled, created_at, updated_at, trading_day_only, execution_scope)
-				 VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 'global')
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'global')
 				 ON CONFLICT(code) DO NOTHING`,
-				spec.Code, spec.Name, spec.Cron, spec.JobType, marshalJSON(config), now, now, boolInt(spec.TradingDayOnly),
+				spec.Code, spec.Name, spec.Cron, spec.JobType, marshalJSON(config), boolInt(entryCheck), now, now, boolInt(spec.TradingDayOnly),
 			)
 			if err != nil {
 				return err
@@ -455,9 +477,6 @@ func (a *API) jobControl(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if !ok {
 		return nil, badRequest("enabled 必须是布尔值")
 	}
-	if enabled && isManualOnlyTask(strings.TrimSpace(r.PathValue("code"))) {
-		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不能开启定时", scheduledTaskName(strings.TrimSpace(r.PathValue("code")))))
-	}
 	base, ok := body["base_updated_at"].(string)
 	if !ok || strings.TrimSpace(base) == "" {
 		return nil, badRequest("base_updated_at 必须是时间字符串")
@@ -473,19 +492,22 @@ func (a *API) jobControl(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if current == nil {
 		return nil, notFound("NOT_FOUND", "未知作业 code："+code)
 	}
+	if enabled && current.manualOnly() {
+		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不能开启定时", scheduledTaskName(code)))
+	}
 	if !sameTimestamp(current.UpdatedAt, base) {
 		return nil, conflict("CONFLICT", "作业定义已被其他会话更新，请刷新后重试")
 	}
 	now := nowISO()
 	result, err := a.store.OLTP.Writer.ExecContext(context.Background(),
-		"UPDATE job_definition SET enabled = ?, updated_at = ? WHERE code = ?",
-		boolInt(enabled), now, code,
+		`UPDATE job_definition SET enabled = ?, updated_at = ? WHERE code = ? AND config IS ? AND COALESCE(updated_at,'') = ?`,
+		boolInt(enabled), now, code, current.storedConfig, current.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		return nil, notFound("NOT_FOUND", "未知作业 code："+code)
+		return nil, conflict("CONFLICT", "作业定义已被其他会话更新，请刷新后重试")
 	}
 	current.Enabled = enabled
 	current.UpdatedAt = now
@@ -508,15 +530,15 @@ func (a *API) jobSchedule(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	code := strings.TrimSpace(r.PathValue("code"))
-	if isManualOnlyTask(code) {
-		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不参与定时排程", scheduledTaskName(code)))
-	}
 	current, err := a.findJobByCode(context.Background(), code)
 	if err != nil {
 		return nil, err
 	}
 	if current == nil {
 		return nil, notFound("NOT_FOUND", "未知作业 code："+code)
+	}
+	if current.manualOnly() {
+		return nil, conflict("MANUAL_ONLY_TASK", fmt.Sprintf("「%s」是实时任务，只能手动触发，不参与定时排程", scheduledTaskName(code)))
 	}
 	cron := current.Cron
 	tradingDayOnly := current.TradingDayOnly
@@ -530,7 +552,11 @@ func (a *API) jobSchedule(_ http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, badRequest("cron 必须是字符串")
 		}
 		cron = strings.TrimSpace(value)
-		if _, err := parseCron(cron); err != nil {
+		if code == scheduler.EntryCheckJobCode {
+			if cron != scheduler.EntryCheckCron {
+				return nil, badRequest("买点检查固定在交易日 10:30、14:00 执行，仅支持启停")
+			}
+		} else if _, err := parseCron(cron); err != nil {
 			return nil, badRequest("cron 非法：" + err.Error())
 		}
 		changes++
@@ -556,6 +582,9 @@ func (a *API) jobSchedule(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if changes == 0 {
 		return nil, badRequest("至少提供 cron、enabled 或 trading_day_only 之一")
 	}
+	if current.independentValue() && (cron != scheduler.ValueResearchCron || !tradingDayOnly) {
+		return nil, badRequest("价值研究固定在交易日 11:40 检查到期流派，仅支持启停")
+	}
 	if spec, ok := scheduledTaskByCode[code]; ok {
 		if tradingProvided && spec.TradingDayOnly && !tradingDayOnly {
 			return nil, badRequest(fmt.Sprintf("「%s」按业务日历固定开市日执行，不能改为休市日也跑；需要调整的是执行时点，不是业务日历", spec.Name))
@@ -571,14 +600,14 @@ func (a *API) jobSchedule(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	now := nowISO()
 	result, err := a.store.OLTP.Writer.ExecContext(context.Background(),
-		`UPDATE job_definition SET cron = ?, trading_day_only = ?, enabled = ?, updated_at = ? WHERE code = ?`,
-		cron, boolInt(tradingDayOnly), boolInt(enabled), now, code,
+		`UPDATE job_definition SET cron = ?, trading_day_only = ?, enabled = ?, updated_at = ? WHERE code = ? AND config IS ? AND COALESCE(updated_at,'') = ?`,
+		cron, boolInt(tradingDayOnly), boolInt(enabled), now, code, current.storedConfig, current.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		return nil, notFound("NOT_FOUND", "未知作业 code："+code)
+		return nil, conflict("CONFLICT", "作业定义已被其他会话更新，请刷新后重试")
 	}
 	current.Cron = cron
 	current.TradingDayOnly = tradingDayOnly
@@ -591,6 +620,36 @@ func (a *API) jobAgentsGet(_ http.ResponseWriter, r *http.Request) (any, error) 
 	return a.readTaskAgents(context.Background(), strings.TrimSpace(r.PathValue("code")))
 }
 
+// nil means the original, unrestricted binding rules still apply. Check again
+// inside the write transaction so a concurrent split or disable cannot leak through.
+func (a *API) eligibleJobAgents(ctx context.Context, q queryer, code string) ([]string, error) {
+	if code != scheduler.ValueResearchJobCode && code != "workbench_sector_analysis" {
+		return nil, nil
+	}
+	value, err := a.jobByCode(ctx, q, scheduler.ValueResearchJobCode)
+	if err != nil || !value.independentValue() {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT a.id, COALESCE(p.preset_key,'') FROM agent a
+		LEFT JOIN agent_preset p ON p.agent_id=a.id AND p.kind='subagent'
+		WHERE a.status='enabled' AND EXISTS(SELECT 1 FROM agent_version WHERE agent_id=a.id) ORDER BY a.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id, key string
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		if scheduler.IsValuePreset(key) == (code == scheduler.ValueResearchJobCode) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
 func (a *API) jobAgentsSet(_ http.ResponseWriter, r *http.Request) (any, error) {
 	code := strings.TrimSpace(r.PathValue("code"))
 	spec, ok := scheduledTaskByCode[code]
@@ -599,6 +658,13 @@ func (a *API) jobAgentsSet(_ http.ResponseWriter, r *http.Request) (any, error) 
 	}
 	if spec.Group != "agent" {
 		return nil, apiErr(http.StatusBadRequest, "AGENT_BINDING_NOT_APPLICABLE", fmt.Sprintf("「%s」是数据/运维任务，不绑定 Agent", spec.Name))
+	}
+	definition, err := a.findJobByCode(r.Context(), code)
+	if err != nil {
+		return nil, err
+	}
+	if code == scheduler.ValueResearchJobCode && !definition.independentValue() {
+		return nil, apiErr(http.StatusBadRequest, "AGENT_BINDING_BY_OWNER", valueOwnerRule)
 	}
 	if owner, exists := ownerResolvedTasks[code]; exists {
 		return nil, apiErr(http.StatusBadRequest, "AGENT_BINDING_BY_OWNER",
@@ -672,10 +738,6 @@ func (a *API) jobAgentsSet(_ http.ResponseWriter, r *http.Request) (any, error) 
 			}
 		}
 	}
-	definition, err := a.findJobByCode(context.Background(), code)
-	if err != nil {
-		return nil, err
-	}
 	if definition == nil {
 		return nil, notFound("TASK_NOT_FOUND", fmt.Sprintf("任务 %s 还没有登记定义", code))
 	}
@@ -692,17 +754,34 @@ func (a *API) jobAgentsSet(_ http.ResponseWriter, r *http.Request) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	result, err := a.store.OLTP.Writer.ExecContext(context.Background(),
-		"UPDATE job_definition SET config = ?, updated_at = ? WHERE code = ?",
-		storedConfig, now, code,
-	)
+	ctx := r.Context()
+	err = a.store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
+		eligible, err := a.eligibleJobAgents(ctx, tx, code)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if eligible != nil && !containsString(eligible, id) {
+				return badRequest("价值研究仅支持已启用的三派预置 Agent，板块分析不能绑定价值派")
+			}
+		}
+		result, err := tx.ExecContext(ctx,
+			`UPDATE job_definition SET config = ?, updated_at = ?
+			 WHERE id = ? AND code = ? AND config IS ? AND COALESCE(updated_at, '') = ?`,
+			storedConfig, now, definition.ID, code, definition.storedConfig, definition.UpdatedAt,
+		)
+		if err != nil {
+			return err
+		}
+		if affected, _ := result.RowsAffected(); affected == 0 {
+			return conflict("CONFLICT", "任务定义已被其他会话更新，请刷新后重试")
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return nil, notFound("TASK_NOT_FOUND", fmt.Sprintf("任务 %s 还没有登记定义", code))
-	}
-	return a.readTaskAgents(context.Background(), code)
+	return a.readTaskAgents(ctx, code)
 }
 
 func (a *API) jobTrigger(_ http.ResponseWriter, r *http.Request) (int, any, error) {
@@ -711,10 +790,63 @@ func (a *API) jobTrigger(_ http.ResponseWriter, r *http.Request) (int, any, erro
 	if err != nil {
 		return 0, nil, err
 	}
-	if err := assertOnlyFields(body, "target_date", "simulation", "rerun", "source_run_id"); err != nil {
+	input := map[string]any{}
+	if code == scheduler.EntryCheckJobCode {
+		if err := assertOnlyFields(body, "code", "target_date", "review", "review_from", "renew"); err != nil {
+			return 0, nil, err
+		}
+		if renew, ok := body["renew"]; ok {
+			if renew != true || len(body) != 1 {
+				return 0, nil, badRequest("更新观察计划仅支持 renew=true")
+			}
+			input["renew"] = true
+		}
+		if value, ok := body["review_from"]; ok {
+			ref, _ := value.(string)
+			if _, err := parsePositiveID(ref, "review_from"); err != nil || body["review"] != true {
+				return 0, nil, badRequest("请提供原存量复核运行号")
+			}
+			input["review_from"] = ref
+		}
+		if review, ok := body["review"]; ok {
+			if _, hasCode := body["code"]; review != true || hasCode {
+				return 0, nil, badRequest("存量复核仅支持全池 review=true")
+			}
+			input["review"] = true
+		}
+		today := time.Now().In(shanghaiLocation()).Format(time.DateOnly)
+		if date, ok := body["target_date"]; ok && date != today {
+			return 0, nil, badRequest("买点检查仅支持当日")
+		}
+		if raw, ok := body["code"]; ok {
+			stock, err := scheduler.EntryCheckCode(raw)
+			if err != nil {
+				return 0, nil, badRequest(err.Error())
+			}
+			input["code"] = stock
+		}
+		input["target_date"], input["trigger_kind"] = today, "manual"
+		input["formal"], input["side_effect_policy"] = false, "none"
+	} else if code == scheduler.ValueResearchJobCode {
+		if err := assertOnlyFields(body, "target_date", "planned"); err != nil {
+			return 0, nil, err
+		}
+		if value, exists := body["planned"]; exists {
+			planned, ok := value.(bool)
+			if !ok {
+				return 0, nil, badRequest("planned 必须是布尔值")
+			}
+			input["planned"] = planned
+		}
+		today := time.Now().In(shanghaiLocation()).Format(time.DateOnly)
+		if day, ok := body["target_date"]; ok && day != today {
+			return 0, nil, badRequest("价值研究仅支持当天手动试跑")
+		}
+		input["target_date"], input["trigger_kind"] = today, "manual"
+		input["formal"], input["side_effect_policy"] = false, "none"
+	} else if err := assertOnlyFields(body, "target_date", "simulation", "rerun", "source_run_id"); err != nil {
 		return 0, nil, err
 	}
-	input := map[string]any{}
 	if raw, exists := body["target_date"]; exists {
 		value, ok := raw.(string)
 		if !ok || !validDate(value) {
@@ -751,6 +883,12 @@ func (a *API) jobTrigger(_ http.ResponseWriter, r *http.Request) (int, any, erro
 		return 0, nil, conflict("EXECUTOR_NOT_CONFIGURED", "该任务没有接入真实执行器：拒绝执行")
 	}
 	result, err := a.hooks.TriggerJob(r.Context(), code, input)
+	if errors.Is(err, scheduler.ErrEntryCheckUnavailable) {
+		return 0, nil, conflict("ENTRY_CHECK_UNAVAILABLE", err.Error())
+	}
+	if errors.Is(err, scheduler.ErrValuePlanUnavailable) {
+		return 0, nil, conflict("VALUE_PLAN_UNAVAILABLE", err.Error())
+	}
 	if err != nil {
 		return 0, nil, err
 	}
@@ -789,6 +927,9 @@ func (a *API) jobPrompt(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	spec := scheduledTaskByCode[code]
 	instruction := spec.Purpose
+	if definition.independentValue() {
+		instruction = valuePurpose
+	}
 	if instruction == "" {
 		instruction = fmt.Sprintf("执行任务 %s。", scheduledTaskName(code))
 	}
@@ -806,13 +947,16 @@ func (a *API) jobPrompt(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if owner, ok := ownerResolvedTasks[code]; ok {
 		ownerRule = owner.Label + "按业务归属执行，以下为当前可用身份"
 	}
+	if code == scheduler.ValueResearchJobCode && !definition.independentValue() {
+		ownerRule = valueOwnerRule
+	}
 	return map[string]any{
 		"base": baseView, "instruction": instruction, "agents": agents, "owner_rule": ownerRule,
 	}, nil
 }
 
 func (a *API) promptAgentOptions(ctx context.Context, definition *jobDefinition, base *taskWorkflowVersion, spec scheduledTaskSpec) ([]map[string]any, error) {
-	if spec.Group != "agent" {
+	if spec.Group != "agent" || spec.Code == scheduler.ValueResearchJobCode && !definition.independentValue() {
 		return []map[string]any{}, nil
 	}
 	config, _ := definition.Config.(map[string]any)
@@ -892,8 +1036,11 @@ func promptStageTools(code, category string, tools []string) []string {
 		stage = "news"
 	} else if category == "market" {
 		stage = "market"
+	} else if category == "value" {
+		stage = "value"
 	}
 	allowed := map[string]map[string]struct{}{
+		"value": {"market": {}, "financial": {}, "valuation": {}, "web_search": {}, "web_fetch": {}},
 		"market": {
 			"market": {}, "indicator": {}, "memory": {},
 			"submit_market_commentary": {}, "submit_market_conclusion": {},
@@ -921,6 +1068,9 @@ func promptStageTools(code, category string, tools []string) []string {
 		if _, ok := allowed[stage][tool]; ok {
 			out = append(out, tool)
 		}
+	}
+	if stage == "value" {
+		out = append(out, "submit_value_research")
 	}
 	return out
 }
@@ -977,7 +1127,7 @@ func (a *API) jobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if definition.JobType == "datasource" {
 		return a.listDataJobRuns(context.Background(), definition.Code, limit, targetDate)
 	}
-	return a.listJobRuns(context.Background(), definition.ID, limit, targetDate)
+	return a.listJobRuns(context.Background(), definition, limit, targetDate)
 }
 
 func (a *API) allJobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -1062,7 +1212,7 @@ func (a *API) jobRunDetail(_ http.ResponseWriter, r *http.Request) (any, error) 
 		        r.trigger_kind, r.scheduled_for, r.status, r.attempt_count, r.next_retry_at,
 		        r.log, r.artifacts, r.data_gaps, r.result_md, r.started_at, r.finished_at,
 		        r.created_at, r.run_snapshot, r.dispatch_scope, r.dispatch_no,
-		        r.side_effect_policy, r.scope_key
+		        r.side_effect_policy, r.scope_key, COALESCE(r.formal,0)
 		   FROM job_run r WHERE r.id = ?`, runID,
 	)
 	var id, jobID int64
@@ -1071,12 +1221,13 @@ func (a *API) jobRunDetail(_ http.ResponseWriter, r *http.Request) (any, error) 
 	var scheduledFor, nextRetry, startedAt, finishedAt sql.NullString
 	var logText, artifactsText, dataGapsText, resultMD, runSnapshot, dispatchScope, sideEffectPolicy sql.NullString
 	var attemptCount sql.NullInt64
+	var formal bool
 	if err := row.Scan(
 		&id, &jobID, &promptRevisionID, &sessionID, &accountID,
 		&strategySeq, &strategyHash, &targetDate, &triggerKind, &scheduledFor,
 		&status, &attemptCount, &nextRetry, &logText, &artifactsText, &dataGapsText,
 		&resultMD, &startedAt, &finishedAt, &createdAt, &runSnapshot,
-		&dispatchScope, &dispatchNo, &sideEffectPolicy, &scopeKey,
+		&dispatchScope, &dispatchNo, &sideEffectPolicy, &scopeKey, &formal,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, notFound("NOT_FOUND", fmt.Sprintf("作业运行不存在：%d", runID))
@@ -1118,7 +1269,7 @@ func (a *API) jobRunDetail(_ http.ResponseWriter, r *http.Request) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	canBackfill := scopeKey.Valid && scopeKey.String == "global" && !accountID.Valid &&
+	canBackfill := definition.Code != scheduler.ValueResearchJobCode && definition.Code != scheduler.EntryCheckJobCode && scopeKey.Valid && scopeKey.String == "global" && !accountID.Valid &&
 		(status.String == "missed" || status.String == "failed" || status.String == "partial") &&
 		!snapshotBoolean(snapshotValue, "shadow_product")
 	return map[string]any{
@@ -1132,7 +1283,7 @@ func (a *API) jobRunDetail(_ http.ResponseWriter, r *http.Request) (any, error) 
 		"data_gaps": dataGaps, "result_md": resultValue,
 		"started_at": nullString(startedAt), "finished_at": nullString(finishedAt),
 		"created_at": createdAt.String, "dispatch_scope": nullString(dispatchScope),
-		"dispatch_no": nullIntValue(dispatchNo), "side_effect_policy": nullString(sideEffectPolicy),
+		"dispatch_no": nullIntValue(dispatchNo), "side_effect_policy": nullString(sideEffectPolicy), "formal": formal,
 		"backfill_of": backfillOf, "can_backfill": canBackfill,
 		"job": jobBaseView(definition), "outputs": outputs,
 	}, nil
@@ -1289,7 +1440,11 @@ func (a *API) jobOutputDetail(_ http.ResponseWriter, r *http.Request) (any, erro
 }
 
 func (a *API) findJobByCode(ctx context.Context, code string) (*jobDefinition, error) {
-	return a.scanDefinition(a.store.OLTP.Reader.QueryRowContext(ctx,
+	return a.jobByCode(ctx, a.store.OLTP.Reader, code)
+}
+
+func (a *API) jobByCode(ctx context.Context, q queryer, code string) (*jobDefinition, error) {
+	return a.scanDefinition(q.QueryRowContext(ctx,
 		`SELECT id, code, name, cron, job_type, config, enabled, created_at, updated_at,
 		        prompt_id, purpose, phase, priority, strategy_code, agent_role, trading_day_only, execution_scope
 		   FROM job_definition WHERE code = ?`, code,
@@ -1354,11 +1509,15 @@ func (a *API) scanDefinition(row rowScanner) (*jobDefinition, error) {
 	definition.CreatedAt = createdAt.String
 	definition.UpdatedAt = updatedAt.String
 	definition.Config = configValue
+	definition.storedConfig = config
 	definition.Enabled = enabled.Valid && enabled.Int64 != 0
 	definition.TradingDayOnly = tradingDayOnly.Valid && tradingDayOnly.Int64 != 0
 	definition.PromptID = nullString(promptID)
 	if definition.Purpose, err = resolveAny(purpose); err != nil {
 		return nil, err
+	}
+	if definition.independentValue() {
+		definition.Purpose = valuePurpose
 	}
 	if definition.Phase, err = resolveAny(phase); err != nil {
 		return nil, err
@@ -1435,7 +1594,30 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 	view["latest_run"] = latest
 	nextRun, upcoming := []any{}, []any{}
 	if definition.Enabled {
-		times, err := nextCronTimes(definition.Cron, 3, time.Now())
+		var times []time.Time
+		if definition.independentValue() {
+			plan, planErr := scheduler.ValuePlanAt(ctx, a.store, time.Now())
+			if planErr != nil {
+				return nil, planErr
+			}
+			days := []string{plan.NextDay}
+			if plan.State == "upcoming" && plan.Day >= plan.EffectiveDay {
+				days = append([]string{plan.Day}, days...)
+			}
+			for _, day := range days {
+				if day != "" {
+					at, err := time.ParseInLocation("2006-01-02 15:04", day+" "+plan.Time, shanghaiLocation())
+					if err != nil {
+						return nil, err
+					}
+					times = append(times, at)
+				}
+			}
+		} else if definition.Code == scheduler.EntryCheckJobCode {
+			times, err = a.nextEntryChecks(ctx, time.Now())
+		} else {
+			times, err = nextCronTimes(definition.Cron, 3, time.Now())
+		}
 		if err == nil {
 			for _, item := range times {
 				upcoming = append(upcoming, item.UTC().Format(time.RFC3339Nano))
@@ -1452,6 +1634,9 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 	view["next_run"] = nextRunValue
 	view["upcoming"] = upcoming
 	view["schedule_text"] = describeCron(definition.Cron, definition.TradingDayOnly, definition.JobType)
+	if definition.independentValue() {
+		view["schedule_text"] = "交易日 11:40（北京时间，仅执行到期流派）"
+	}
 	view["group"] = jobGroup(definition.JobType)
 	fallbackGroup := "agent"
 	if definition.JobType == "datasource" {
@@ -1459,15 +1644,15 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 	} else if definition.JobType == "worker" {
 		fallbackGroup = "ops"
 	}
-	view["task_group"] = taskGroupOf(scheduledTaskSpec{Code: definition.Code, JobType: definition.JobType, Group: fallbackGroup})
+	view["task_group"] = definition.taskGroup(scheduledTaskSpec{Group: fallbackGroup})
 	view["unsupported"] = false
 	if spec, ok := scheduledTaskByCode[definition.Code]; ok {
-		if isManualOnlyTask(spec.Code) {
+		if definition.manualOnly() {
 			view["schedule_text"] = "手动触发（无定时）"
 			view["next_run"] = nil
 			view["upcoming"] = []any{}
 		}
-		view["task_group"] = taskGroupOf(spec)
+		view["task_group"] = definition.taskGroup(spec)
 		view["group"] = spec.Group
 		view["category"] = spec.Category
 		view["deadline"] = nilIfEmpty(spec.Deadline)
@@ -1489,7 +1674,7 @@ func (a *API) enrichedJobView(ctx context.Context, definition jobDefinition) (ma
 			view["executor_state"] = "unwired"
 		}
 		view["historical_run"] = spec.HistoricalRun
-		view["manual_only"] = isManualOnlyTask(spec.Code)
+		view["manual_only"] = definition.manualOnly()
 		view["run_capability"] = runCapability(spec)
 		requires := spec.Requires
 		if requires == nil {
@@ -1605,7 +1790,7 @@ func (a *API) latestRunSummary(ctx context.Context, jobID int64) (any, error) {
 	return nil, nil
 }
 
-func (a *API) listJobRuns(ctx context.Context, jobID int64, limit int, targetDate string) ([]map[string]any, error) {
+func (a *API) listJobRuns(ctx context.Context, definition *jobDefinition, limit int, targetDate string) ([]map[string]any, error) {
 	rows, err := a.store.OLTP.Reader.QueryContext(ctx,
 		`SELECT id, target_date, trigger_kind, scheduled_for, status, attempt_count, next_retry_at,
 		        log, started_at, finished_at, created_at, run_snapshot,
@@ -1613,7 +1798,7 @@ func (a *API) listJobRuns(ctx context.Context, jobID int64, limit int, targetDat
 		   FROM job_run
 		  WHERE job_id = ? AND (? = '' OR target_date = ?)
 		  ORDER BY COALESCE(started_at, scheduled_for, created_at) DESC, id DESC`,
-		jobID, targetDate, targetDate,
+		definition.ID, targetDate, targetDate,
 	)
 	if err != nil {
 		return nil, err
@@ -1655,7 +1840,7 @@ func (a *API) listJobRuns(ctx context.Context, jobID int64, limit int, targetDat
 			"attempt_count": attemptCount.Int64, "next_retry_at": nullString(nextRetry),
 			"log": logValue, "started_at": nullString(startedAt), "finished_at": nullString(finishedAt),
 			"created_at": createdAt.String, "backfill_of": backfillOf,
-			"can_backfill": canBackfill.Valid && canBackfill.Int64 != 0,
+			"can_backfill": definition.Code != scheduler.ValueResearchJobCode && definition.Code != scheduler.EntryCheckJobCode && canBackfill.Valid && canBackfill.Int64 != 0,
 		})
 		if len(out) >= limit {
 			break
@@ -1764,7 +1949,7 @@ func (a *API) readTaskAgents(ctx context.Context, code string) (map[string]any, 
 		return nil, err
 	}
 	ids := []string{}
-	if definition != nil {
+	if definition != nil && (code != scheduler.ValueResearchJobCode || definition.independentValue()) {
 		config, _ := definition.Config.(map[string]any)
 		ids = stringSliceFromConfig(config, "agents")
 	}
@@ -1786,15 +1971,31 @@ func (a *API) readTaskAgents(ctx context.Context, code string) (map[string]any, 
 		ownerRule = "关注池按来源责任 Agent、自选按标的配置复核 Agent，任务级统一绑定不生效"
 		managePath = owner.ManagePath
 	}
+	if code == scheduler.ValueResearchJobCode && !definition.independentValue() {
+		ownerRule = valueOwnerRule
+		managePath = "/tasks"
+	}
 	warnings, err := a.submitWarnings(ctx, code, ids)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	view := map[string]any{
 		"code": code, "category": spec.Category, "agent_ids": ids, "agents": agents,
 		"main_agent_id": mainID, "owner_resolved": ownerRule != nil,
 		"owner_rule": ownerRule, "manage_path": managePath, "warnings": warnings,
-	}, nil
+	}
+	if definition != nil {
+		view["updated_at"] = definition.UpdatedAt
+	}
+	eligible, err := a.eligibleJobAgents(ctx, a.store.OLTP.Reader, code)
+	if err != nil {
+		return nil, err
+	}
+	if eligible != nil {
+		view["value_independent"] = true
+		view["eligible_agent_ids"] = eligible
+	}
+	return view, nil
 }
 
 func (a *API) agentSummaries(ctx context.Context, ids []string) ([]map[string]any, error) {
@@ -1987,9 +2188,11 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 	branchIndex := map[string]int{}
 	var modelCalls, meteredCalls, eventMetered int64
 	var eventInput, eventOutput float64
+	// Track both model event dialects, alongside metered per-attempt accounting,
+	// without counting a completion twice.
 	callRows, err := a.store.OLTP.Reader.QueryContext(ctx,
 		`SELECT COALESCE(branch_id, ''), COALESCE(attempt, 0), payload
-		   FROM run_timeline_event WHERE run_id = ? AND kind = 'model' ORDER BY id`, runID,
+		   FROM run_timeline_event WHERE run_id = ? AND kind IN ('model', 'model_call') ORDER BY id`, runID,
 	)
 	if err != nil {
 		return nil, err
@@ -2012,11 +2215,19 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 		if value, ok := numberValue(object["input_tokens"]); ok {
 			eventInput += value
 			metered = true
+		} else if value, ok := numberValue(object["prompt_tokens"]); ok {
+			eventInput += value
+			metered = true
 		}
 		if value, ok := numberValue(object["output_tokens"]); ok {
 			eventOutput += value
 			metered = true
+		} else if value, ok := numberValue(object["completion_tokens"]); ok {
+			eventOutput += value
+			metered = true
 		}
+		// Only per-call usage is covered by this event-based fallback. Do not
+		// promote a larger aggregate to imply every call was metered.
 		key := fmt.Sprintf("%s#%d", branch, attempt.Int64)
 		index, exists := branchIndex[key]
 		if !exists {
@@ -2043,6 +2254,40 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 		return nil, err
 	}
 	callRows.Close()
+	hasEvents := len(byBranch) > 0
+	// One logical turn may spend multiple physical requests. Prefer the ledger
+	// for that attempt, retaining legacy events for attempts without a ledger.
+	physical := map[string]bool{}
+	for _, item := range items {
+		i := strings.LastIndex(item.runKey, ":turn:")
+		if i < 0 {
+			continue
+		}
+		branch := strings.TrimPrefix(strings.TrimPrefix(item.runKey[:i], fmt.Sprintf("job_run:%d", runID)), ":")
+		_, number, ok := strings.Cut(item.runKey[i+6:], ":")
+		attempt, err := strconv.ParseInt(number, 10, 64)
+		if !ok || err != nil || attempt <= 0 {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", branch, attempt)
+		if !physical[key] {
+			entry := map[string]any{"branch_id": branch, "attempt": attempt, "model_calls": int64(0), "metered_calls": int64(0), "unknown_calls": int64(0)}
+			if idx, exists := branchIndex[key]; exists {
+				byBranch[idx] = entry
+			} else {
+				branchIndex[key] = len(byBranch)
+				byBranch = append(byBranch, entry)
+			}
+			physical[key] = true
+		}
+		entry := byBranch[branchIndex[key]]
+		entry["model_calls"] = entry["model_calls"].(int64) + 1
+		field := "unknown_calls"
+		if item.input.Valid || item.output.Valid {
+			field = "metered_calls"
+		}
+		entry[field] = entry[field].(int64) + 1
+	}
 	modelCalls, meteredCalls = 0, 0
 	for _, entry := range byBranch {
 		modelCalls += entry["model_calls"].(int64)
@@ -2050,20 +2295,56 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 	}
 	metricInput := sum(func(item metricRow) sql.NullInt64 { return item.input })
 	metricOutput := sum(func(item metricRow) sql.NullInt64 { return item.output })
+	if len(items) > 0 && modelCalls == 0 {
+		// New per-request accounts may not have a separate legacy call event.
+		// These native counts are already the per-call coverage, not estimates.
+		processed := map[string]bool{}
+		for _, item := range items {
+			if processed[item.runKey] && !strings.Contains(item.runKey, ":turn:") {
+				continue
+			}
+			processed[item.runKey] = true
+			metered := item.input.Valid || item.output.Valid
+			if metered {
+				meteredCalls++
+			}
+			modelCalls++
+			branch := map[string]any{
+				"branch_id": "", "attempt": 0, "model_calls": int64(1),
+				"metered_calls": int64(0), "unknown_calls": int64(1),
+			}
+			if metered {
+				branch["metered_calls"], branch["unknown_calls"] = int64(1), int64(0)
+			}
+			byBranch = append(byBranch, branch)
+		}
+	}
 	source := "none"
 	if metricInput != nil || metricOutput != nil {
 		source = "metric_rows"
 	} else if eventMetered > 0 {
 		source = "model_events"
 	}
-	totalInput := metricInput
-	totalOutput := metricOutput
-	if totalInput == nil && eventMetered > 0 {
-		totalInput = int64(eventInput + 0.5)
+	totalInput, totalOutput := metricInput, metricOutput
+	if source == "model_events" {
+		if eventMetered > 0 {
+			totalInput = int64(eventInput + 0.5)
+		}
+		if eventMetered > 0 {
+			totalOutput = int64(eventOutput + 0.5)
+		}
 	}
-	if totalOutput == nil && eventMetered > 0 {
-		totalOutput = int64(eventOutput + 0.5)
+	if source == "metric_rows" && hasEvents {
+		source = "metric_rows_and_model_events"
+		if metricInput == nil && eventMetered > 0 {
+			totalInput = int64(eventInput + 0.5)
+		}
+		if metricOutput == nil && eventMetered > 0 {
+			totalOutput = int64(eventOutput + 0.5)
+		}
 	}
+	// In mock or older records there may be no attempts or aggregate usage; the
+	// event kind may be prefixed
 	unmeteredBranches := []string{}
 	if len(items) == 0 && modelCalls > 0 {
 		for _, item := range byBranch {
@@ -2252,6 +2533,33 @@ func (schedule cronSchedule) matches(value time.Time) bool {
 	return domMatch || dowMatch
 }
 
+// Only show confirmed open dates; missing calendar rows cannot trigger checks.
+func (a *API) nextEntryChecks(ctx context.Context, from time.Time) ([]time.Time, error) {
+	loc := shanghaiLocation()
+	rows, err := a.store.OLTP.Reader.QueryContext(ctx, `SELECT trade_date FROM market_trading_day WHERE trade_date>=? AND is_open=1 ORDER BY trade_date LIMIT 3`, from.In(loc).Format(time.DateOnly))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var times []time.Time
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err != nil {
+			return nil, err
+		}
+		for _, clock := range []string{"10:30", "14:00"} {
+			at, err := time.ParseInLocation("2006-01-02 15:04", day+" "+clock, loc)
+			if err != nil {
+				return nil, err
+			}
+			if at.After(from) && len(times) < 3 {
+				times = append(times, at)
+			}
+		}
+	}
+	return times, rows.Err()
+}
+
 func nextCronTimes(expr string, count int, from time.Time) ([]time.Time, error) {
 	schedule, err := parseCron(expr)
 	if err != nil {
@@ -2282,6 +2590,9 @@ func shanghaiLocation() *time.Location {
 }
 
 func describeCron(expr string, tradingDayOnly bool, jobType string) string {
+	if expr == scheduler.EntryCheckCron {
+		return "每交易日 10:30、14:00（北京时间）"
+	}
 	fields := strings.Fields(expr)
 	if len(fields) != 5 {
 		return "按计划 " + expr

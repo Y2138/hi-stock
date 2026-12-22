@@ -95,6 +95,7 @@ func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) *API {
 	mux.HandleFunc("PATCH /api/jobs/{code}/schedule", httpserver.Wrap(api.jobSchedule))
 	mux.HandleFunc("GET /api/jobs/{code}/agents", httpserver.Wrap(api.jobAgentsGet))
 	mux.HandleFunc("PATCH /api/jobs/{code}/agents", httpserver.Wrap(api.jobAgentsSet))
+	mux.HandleFunc("POST /api/jobs/workbench_value_research/split", httpserver.Wrap(api.valueSplit))
 	mux.HandleFunc("POST /api/jobs/{code}/trigger", httpserver.WrapStatus(api.jobTrigger))
 	mux.HandleFunc("GET /api/jobs/{code}/prompt", httpserver.Wrap(api.jobPrompt))
 	mux.HandleFunc("GET /api/jobs/{code}/runs", httpserver.Wrap(api.jobRuns))

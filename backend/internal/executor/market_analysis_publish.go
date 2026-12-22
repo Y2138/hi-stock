@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"hi-stock/backend/internal/storage"
@@ -32,11 +33,30 @@ func publishMarketResult(ctx context.Context, s *storage.Store, r marketRun, f m
 		gaps = append(gaps, result.Recap.Gaps...)
 	}
 	late := false
+	decision := "maintain"
 	now := time.Now().UTC()
 	if r.kind == "preopen" {
 		day, _ := time.ParseInLocation(time.DateOnly, r.date, marketTZ)
 		late = !now.Before(day.Add(9*time.Hour + 30*time.Minute))
-		summary = indices[0].AdjustReason
+		var changes []string
+		for _, c := range indices {
+			label := "维持"
+			if c.Decision == "adjust" {
+				decision, label = "adjust", "调整"
+			}
+			name := c.IndexCode
+			for _, bar := range f.Indices {
+				if bar.Code == c.IndexCode && bar.Name != "" {
+					name = bar.Name
+				}
+			}
+			opening := strings.TrimSuffix(c.Opening, "。")
+			if opening == "" {
+				opening, _, _ = strings.Cut(c.TrendSummary, "。")
+			}
+			changes = append(changes, name+label+"，"+opening)
+		}
+		summary = strings.Join(changes, "。") + "。"
 	}
 	formal := r.formal && r.policy == "full" && r.kind != "intraday" && !r.replay && r.attempt == 1 && !late && f.Complete
 	if (r.kind == "preopen" || r.kind == "recap") && (len(f.Previous) == 0 || f.Previous[0].Kind != "postclose") {
@@ -112,6 +132,25 @@ func publishMarketResult(ctx context.Context, s *storage.Store, r marketRun, f m
 				recap["formal"], recap["non_formal_reason"] = formal, reason
 			}
 		}
+		if r.kind != "recap" && len(indices) > 0 {
+			var parent any
+			for _, p := range f.Previous {
+				if p.Kind == "postclose" && p.RunID > 0 && r.kind != "postclose" {
+					parent = p.RunID
+					break
+				}
+			}
+			cutoff := f.Cutoff
+			if cutoff.IsZero() {
+				cutoff = r.cutoff
+			}
+			recap["forecast_freeze"] = map[string]any{
+				"rule": "index_close_v1", "run_id": r.id, "snapshot_id": r.snapshotID,
+				"model_id": r.modelID, "agent_version_id": r.agentVersion, "kind": r.kind,
+				"cutoff_at": cutoff, "locked_at": time.Now().UTC(), "for_date": f.ForDate,
+				"parent_run_id": parent, "formal": formal, "replay": r.replay || r.attempt > 1,
+			}
+		}
 		protocol := "analysis_pipeline.v1"
 		if r.kind == "postclose" || r.kind == "intraday" {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO market_analysis_result (run_id,kind,commentary_json,indices_json,recap_json,gaps_json) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING`, r.id, r.kind, marketJSONString(result.Commentary), marketJSONString(indices), marketJSONString(recap), marketJSONString(gaps)); err != nil {
@@ -135,11 +174,21 @@ func publishMarketResult(ctx context.Context, s *storage.Store, r marketRun, f m
 			}
 			envelope := map[string]any{"schema": marketExpectationSchema, "namespace": "workbench", "output_type": "market_expectation", "kind": r.kind, "artifact_class": class, "version_id": version, "business_key": key, "target_date": r.date, "plan_date": f.TradeDate, "for_date": f.ForDate, "rules_version": "expectation-rules-v2", "generator": "model", "indices": indices, "scenarios": []any{}, "facts": f.Indices, "snapshot": map[string]any{"as_of": asOf, "complete": f.Complete}, "intraday": f.Intraday, "gaps": gaps, "evidence": evidence, "messages": f.Messages, "deviations": []string{}, "recap_refs": recapRefs(f), "memory_candidates": []any{}, "memory_applied": memoryApplied(f), "formal": formal, "non_formal_reason": reason, "late": late, "headline": headline, "created_at": created}
 			if r.kind == "preopen" {
-				envelope["decision"], envelope["adjust_reason"] = indices[0].Decision, summary
+				envelope["forecast_freeze"] = recap["forecast_freeze"]
+				envelope["decision"], envelope["adjust_reason"] = decision, summary
+				envelope["overseas_indices"], envelope["preopen_delta"] = f.Overseas, f.Delta
+				envelope["market_funds"] = f.Funds
+				if f.Delta != nil {
+					evidence = append(evidence, f.Delta.Overseas...)
+					envelope["evidence"] = append(evidence, f.Delta.Funds...)
+				}
 			}
 			if result.Recap != nil {
 				envelope["deviations"], envelope["rationale"] = result.Recap.Deviations, result.Recap.Rationale
 				envelope["memory_candidates"] = candidates
+				if len(result.Recap.MemoryReview) > 0 {
+					envelope["memory_review"] = result.Recap.MemoryReview
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE job_run SET artifacts=? WHERE id=?`, marketJSONString([]any{envelope}), r.id); err != nil {
 				return err

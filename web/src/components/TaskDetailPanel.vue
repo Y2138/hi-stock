@@ -4,7 +4,7 @@
 // 抽屉的遮罩、焦点、Esc、滚动锁与固定抬头由 SideDrawer（DESIGN.md §4.8）负责。
 import { computed, ref } from "vue";
 import { apiClient } from "../api/client";
-import { clockText, executorText, triggerText } from "../utils/task-status";
+import { clockText, executorText, triggerText, VALUE_RESEARCH, type TaskJobRef } from "../utils/task-status";
 import UiDatePicker from "../components/forms/UiDatePicker.vue";
 
 export interface TaskDependency {
@@ -15,7 +15,7 @@ export interface TaskDependency {
   reason: string;
 }
 
-export interface TaskJob {
+export interface TaskJob extends TaskJobRef {
   code: string;
   name: string;
   category: string;
@@ -198,7 +198,12 @@ async function submitManual(): Promise<void> {
       <p v-else class="muted">此任务没有配置任务级提示词。</p>
     </section>
 
-    <form class="drawer-section" @submit.prevent="submitManual">
+    <section v-if="job.code === VALUE_RESEARCH" class="drawer-section">
+      <h3>手动试跑</h3>
+      <p class="muted small">定时执行生成正式研究。手动试跑只读，不替代正式记录，不入关注池。</p>
+      <div><RouterLink class="btn small" to="/value">前往价值研究</RouterLink></div>
+    </section>
+    <form v-else class="drawer-section" @submit.prevent="submitManual">
       <h3>手动执行</h3>
       <div v-if="canRun" class="drawer-actions">
         <span class="muted small">目标日</span>

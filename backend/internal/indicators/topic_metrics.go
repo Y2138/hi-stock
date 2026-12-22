@@ -34,7 +34,7 @@ const (
 
 // TopicBar 是主题研究指标所需的单根日线。
 //
-// 只保留计算必须有 OHLCV；Volume 用 float64 表示，缺失成交量的记录不应传入。
+// 缺失的成交量以零表示，不可删除整行后拼接放量区间。
 type TopicBar struct {
 	Date   string  `json:"date"`
 	Open   float64 `json:"open"`
@@ -239,6 +239,81 @@ func (result *TopicMetricsResult) computeTechScore(stock, industry []TopicBar, t
 	result.TechScore = intPointer(score)
 }
 
+// StrongResistance 以升序、同基准的已完成历史日线（不含今日）寻找现价上方最近强压力。
+// 缺交易日由调用方保留零值占位。没有可核目标时返回 0 和空串，不外推新高。
+func StrongResistance(bars []TopicBar, price float64) (target float64, basis, evidence string) {
+	if !isFinite(price) || price <= 0 {
+		return
+	}
+	window := lastN(bars, topicWindowBars)
+	previousDate := ""
+	for _, b := range window {
+		if b.Date == "" {
+			continue
+		}
+		if b.Date <= previousDate {
+			return
+		}
+		previousDate = b.Date
+	}
+	// 区间内的普通局部峰不单独作目标：必须在形成时突破此前窗口高点。
+	var peak float64
+	for i, b := range window {
+		if !validHigh(b) || b.High <= peak {
+			continue
+		}
+		peak = b.High
+		level := math.Round(peak*100) / 100
+		if i < 2 || !validHigh(window[i-2]) || !validHigh(window[i-1]) || !isFinite(level) || level <= price || target != 0 && level >= target {
+			continue
+		}
+		if confirmedHigh(window, i) {
+			target, basis = level, "前高"
+			evidence = fmt.Sprintf("%s 突破此前窗口高点，前后各两日最高价均较低，%s 确认前高 %.2f", b.Date, window[i+2].Date, level)
+		} else if i+2 >= len(window) && (i+1 == len(window) || validHigh(window[i+1]) && window[i+1].High <= peak) {
+			target, basis = level, "新高"
+			evidence = fmt.Sprintf("%s 已完成日线最高价 %.2f，突破此前窗口高点，未外推", b.Date, level)
+		}
+	}
+	forDenseRuns(window, func(run []TopicBar) {
+		center := math.Round(denseVWAP(run)*100) / 100
+		if isFinite(center) && center > price && (target == 0 || center < target) {
+			target, basis = center, "连续放量交易日价格中枢"
+			evidence = fmt.Sprintf("%s 至 %s 连续 %d 日成交量均≥各自此前20日均量的 %g 倍，成交量加权典型价中枢 %.2f", run[0].Date, run[len(run)-1].Date, len(run), topicDenseVolumeRatio, center)
+		}
+	})
+	return
+}
+
+func validHigh(b TopicBar) bool {
+	return b.Date != "" && b.High > 0 && isFinite(b.High) && b.High >= b.Close && b.High >= b.Low && b.High >= b.Open
+}
+
+func confirmedHigh(window []TopicBar, i int) bool {
+	if i < 2 || i+2 >= len(window) || !validHigh(window[i]) {
+		return false
+	}
+	for j := i - 2; j <= i+2; j++ {
+		if j != i && (!validHigh(window[j]) || window[j].High >= window[i].High) {
+			return false
+		}
+	}
+	return true
+}
+
+func forDenseRuns(window []TopicBar, visit func([]TopicBar)) {
+	for start := 20; start < len(window); {
+		end := start
+		for end < len(window) && denseVolumeAt(window, end) {
+			end++
+		}
+		if end-start >= topicDenseMinDays {
+			visit(window[start:end])
+		}
+		start = end + 1
+	}
+}
+
 // computeResistance 在 250 交易日窗口内寻找高于现价的最近强压力位。
 //
 // 强压力位只有两类：确认前高、连续放量密集区 VWAP。取高于现价且距离现价最近的一处；
@@ -261,8 +336,7 @@ func (result *TopicMetricsResult) computeResistance(stock []TopicBar) {
 	var highestConfirmed *float64
 	for index := 2; index+2 < len(window); index++ {
 		high := window[index].High
-		if high > window[index-2].High && high > window[index-1].High &&
-			high > window[index+1].High && high > window[index+2].High {
+		if confirmedHigh(window, index) {
 			if highestConfirmed == nil || high > *highestConfirmed {
 				highestConfirmed = float64Pointer(high)
 			}
@@ -279,25 +353,12 @@ func (result *TopicMetricsResult) computeResistance(stock []TopicBar) {
 
 	// 2. 放量密集区：连续 >=3 日每日成交量 >= 1.5 * 此前 20 日均量。
 	var highestDense *float64
-	denseStart := -1
-	for index := 0; index <= len(window); index++ {
-		isDense := index < len(window) && index >= 20 && denseVolumeAt(window, index)
-		if isDense {
-			if denseStart < 0 {
-				denseStart = index
-			}
-			continue
+	forDenseRuns(window, func(run []TopicBar) {
+		vwap := denseVWAP(run)
+		if isFinite(vwap) && (highestDense == nil || vwap > *highestDense) {
+			highestDense = float64Pointer(vwap)
 		}
-		if denseStart >= 0 {
-			if index-denseStart >= topicDenseMinDays {
-				vwap := denseVWAP(window[denseStart:index])
-				if highestDense == nil || vwap > *highestDense {
-					highestDense = float64Pointer(vwap)
-				}
-			}
-			denseStart = -1
-		}
-	}
+	})
 	if highestDense != nil && *highestDense > price {
 		candidates = append(candidates, candidate{
 			kind:   "dense_vwap",
@@ -402,12 +463,16 @@ func denseVolumeAt(bars []TopicBar, index int) bool {
 	if index < 20 || index >= len(bars) {
 		return false
 	}
-	volume := bars[index].Volume
-	if volume <= 0 {
+	b := bars[index]
+	volume := b.Volume
+	if !validHigh(b) || b.Low <= 0 || b.Close < b.Low || !isFinite(volume) || volume <= 0 {
 		return false
 	}
 	sum := 0.0
 	for back := index - 20; back < index; back++ {
+		if bars[back].Date == "" || bars[back].Date >= bars[back+1].Date || !isFinite(bars[back].Volume) || bars[back].Volume <= 0 {
+			return false
+		}
 		sum += bars[back].Volume
 	}
 	average := sum / 20

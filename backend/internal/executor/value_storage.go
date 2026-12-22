@@ -16,50 +16,14 @@ func valueBarCoverage(ctx context.Context, store *storage.Store, id int64, date 
 	return n, current, err
 }
 
+// Preserve earlier versions for cutoff-based reads, including intraday valuations.
 func storeValueFundamental(ctx context.Context, db *sql.DB, id int64, q *datasource.FundamentalQuote, ts string) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var existing sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT min(id) FROM fundamental_snapshot WHERE instrument_id=? AND as_of_date=CAST(? AS DATE) AND report_period=CAST(? AS DATE)`, id, q.AsOfDate, q.ReportPeriod).Scan(&existing); err != nil {
-		return err
-	}
-	if !existing.Valid {
-		if err := tx.QueryRowContext(ctx, `SELECT coalesce(max(id),0)+1 FROM fundamental_snapshot`).Scan(&existing.Int64); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM fundamental_snapshot WHERE instrument_id=? AND as_of_date=CAST(? AS DATE) AND report_period=CAST(? AS DATE)`, id, q.AsOfDate, q.ReportPeriod); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO fundamental_snapshot(id,instrument_id,as_of_date,report_period,revenue,net_profit,operating_cashflow,roe,gross_margin,debt_ratio,source,raw_summary,created_at) VALUES (?,?,CAST(? AS DATE),CAST(? AS DATE),?,?,?,?,?,?,'hithink',?,CAST(? AS TIMESTAMPTZ))`, existing.Int64, id, q.AsOfDate, q.ReportPeriod, q.Revenue, q.NetProfit, q.OperatingCashflow, q.ROE, q.GrossMargin, q.DebtRatio, q.RawSummary, ts); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := db.ExecContext(ctx, `INSERT INTO fundamental_snapshot(id,instrument_id,as_of_date,report_period,revenue,net_profit,operating_cashflow,roe,gross_margin,debt_ratio,source,raw_summary,created_at) SELECT coalesce(max(id),0)+1,?,CAST(? AS DATE),CAST(? AS DATE),?,?,?,?,?,?,'hithink',?,CAST(? AS TIMESTAMPTZ) FROM fundamental_snapshot`, id, q.AsOfDate, q.ReportPeriod, q.Revenue, q.NetProfit, q.OperatingCashflow, q.ROE, q.GrossMargin, q.DebtRatio, q.RawSummary, ts)
+	return err
 }
 func storeValueValuation(ctx context.Context, db *sql.DB, id int64, q datasource.ValuationQuote, ts string) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var existing sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT min(id) FROM valuation_snapshot WHERE instrument_id=? AND as_of_date=CAST(? AS DATE)`, id, q.AsOfDate).Scan(&existing); err != nil {
-		return err
-	}
-	if existing.Valid {
-		if _, err := tx.ExecContext(ctx, `UPDATE valuation_snapshot SET pe_ttm=?,pb=?,ps_ttm=?,source='hithink',raw_summary=?,created_at=CAST(? AS TIMESTAMPTZ) WHERE id=?`, q.PeTTM, q.PB, q.PsTTM, q.RawSummary, ts, existing.Int64); err != nil {
-			return err
-		}
-	} else {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO valuation_snapshot(id,instrument_id,as_of_date,pe_ttm,pb,ps_ttm,source,raw_summary,created_at) SELECT coalesce(max(id),0)+1,?,CAST(? AS DATE),?,?,?,'hithink',?,CAST(? AS TIMESTAMPTZ) FROM valuation_snapshot`, id, q.AsOfDate, q.PeTTM, q.PB, q.PsTTM, q.RawSummary, ts); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	_, err := db.ExecContext(ctx, `INSERT INTO valuation_snapshot(id,instrument_id,as_of_date,pe_ttm,pb,ps_ttm,source,raw_summary,created_at) SELECT coalesce(max(id),0)+1,?,CAST(? AS DATE),?,?,?,'hithink',?,CAST(? AS TIMESTAMPTZ) FROM valuation_snapshot`, id, q.AsOfDate, q.PeTTM, q.PB, q.PsTTM, q.RawSummary, ts)
+	return err
 }
 
 func syncValueActions(ctx context.Context, store *storage.Store, client *datasource.HithinkClient, c valueCandidate, target string, now time.Time) (int, error) {

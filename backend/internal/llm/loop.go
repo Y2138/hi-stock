@@ -29,6 +29,9 @@ type RegisteredTool struct {
 	Kind    ToolKind
 	Spec    ToolSpec
 	Handler ToolHandler
+	// FrozenProjection is only for pure reads of the run's immutable input.
+	// It must never access mutable data or an external service during replay.
+	FrozenProjection bool
 }
 
 type StepTrace struct {
@@ -59,7 +62,6 @@ func RunAgentLoop(
 
 type LoopOptions struct {
 	MaxSteps           int
-	TokenBudget        int
 	Timeout            time.Duration
 	ModelTurnTimeout   time.Duration // Bounds the provider request, excluding quota wait.
 	ForceRequiredTool  bool
@@ -83,9 +85,6 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 	}
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	if opts.TokenBudget <= 0 {
-		opts.TokenBudget = 2000000
-	}
 	if maxSteps <= 0 {
 		maxSteps = 200
 	}
@@ -115,13 +114,8 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			return result, err
 		}
 		t0 := time.Now()
-		remaining := opts.TokenBudget - result.Usage.TotalTokens
-		if remaining <= 0 {
-			return result, fmt.Errorf("agent token budget exhausted")
-		}
 		turnSpecs := specs
 		required := opts.RequiredSubmission
-		nearBudget := opts.TokenBudget > 0 && result.Usage.TotalTokens >= opts.TokenBudget*80/100
 		if opts.PlanSubmission != nil {
 			spec, prompt := opts.PlanSubmission()
 			if handlers[spec.Name].Handler == nil {
@@ -133,27 +127,25 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				messages = append(messages, Message{Role: "system", Content: systemPrompt})
 			}
 			messages = append(messages, Message{Role: "user", Content: prompt + lastFeedback})
-		} else if required != "" && (step == maxSteps || nearBudget) {
-			// Force the required submission tool on the final turn or when
-			// approaching the token budget so the run lands cleanly instead of
-			// crashing mid-read.
+		} else if required != "" && step == maxSteps {
 			turnSpecs = []ToolSpec{handlers[required].Spec}
 			messages = append(messages, Message{Role: "user", Content: "现在仅能调用指定的提交工具。请用已有证据完成结构化提交，明确写出缺项。"})
 		} else if step > 2 {
 			compactStaleToolMessages(messages, 2)
 		}
-		// A provider's reported usage is authoritative. Bound the next request
-		// against a conservative input estimate as well as the known output cap.
-		if opts.PlanSubmission != nil {
-			input, _ := json.Marshal(messages)
-			toolInput, _ := json.Marshal(turnSpecs)
-			inputEstimate := (len(input)+len(toolInput))/2 + 256
-			remaining -= inputEstimate
-			if cfg.ContextWindow > 0 {
-				remaining = min(remaining, cfg.ContextWindow-inputEstimate)
+		limit := resolveMaxTokens(cfg, ChatOptions{})
+		if cfg.ContextWindow > 0 {
+			input, err := json.Marshal(messages)
+			if err != nil {
+				return result, err
 			}
-			if remaining <= 0 {
-				return result, fmt.Errorf("agent token budget has no room for planned submission context and output")
+			toolInput, err := json.Marshal(turnSpecs)
+			if err != nil {
+				return result, err
+			}
+			limit = min(limit, cfg.ContextWindow-(len(input)+len(toolInput))/2-256)
+			if limit <= 0 {
+				return result, fmt.Errorf("current request exceeds model context window")
 			}
 		}
 		resp, err := func() (*ChatResponse, error) {
@@ -165,18 +157,17 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				defer release()
 			}
 			turnCtx := ctx
-			if opts.ModelTurnTimeout > 0 {
-				var cancel context.CancelFunc
-				turnCtx, cancel = context.WithTimeout(ctx, opts.ModelTurnTimeout)
-				defer cancel()
-			}
-			limit := min(remaining, resolveMaxTokens(cfg, ChatOptions{}))
 			if opts.ModelOutputLimit > 0 {
 				limit = min(limit, opts.ModelOutputLimit)
 			}
 			chat := ChatOptions{MaxTokens: limit}
 			if opts.ForceRequiredTool && len(turnSpecs) == 1 && turnSpecs[0].Name == required {
 				chat.ForceTool = required
+			}
+			if opts.ModelTurnTimeout > 0 {
+				var cancel context.CancelFunc
+				turnCtx, cancel = context.WithTimeout(turnCtx, opts.ModelTurnTimeout)
+				defer cancel()
 			}
 			return client.ChatWithOptions(turnCtx, cfg, messages, turnSpecs, chat)
 		}()
@@ -193,7 +184,6 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 		result.Usage.PromptTokens += resp.Usage.PromptTokens
 		result.Usage.CompletionTokens += resp.Usage.CompletionTokens
 		result.Usage.TotalTokens += max(resp.Usage.TotalTokens, resp.Usage.PromptTokens+resp.Usage.CompletionTokens)
-		overBudget := result.Usage.TotalTokens > opts.TokenBudget
 		result.Steps = append(result.Steps, StepTrace{
 			Step:       step,
 			DurationMs: time.Since(t0).Milliseconds(),
@@ -204,9 +194,6 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 		if len(resp.ToolCalls) == 0 {
 			if resp.FinishReason == "error" || resp.FinishReason == "failed" || resp.FinishReason == "aborted" {
 				return result, fmt.Errorf("agent loop step %d: provider returned finish_reason=%s", step, resp.FinishReason)
-			}
-			if overBudget {
-				return result, fmt.Errorf("agent token budget exceeded")
 			}
 			if required == "" {
 				if strings.TrimSpace(resp.Content) == "" {
@@ -245,10 +232,8 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			switch {
 			case tripped[tc.Name] && tc.Name != required:
 				callErr = fmt.Errorf("TOOL_CIRCUIT_OPEN: tool %s tripped after repeated failures", tc.Name)
-			case !ok || tool.Handler == nil || ((opts.PlanSubmission != nil || step == maxSteps || overBudget) && required != "" && tc.Name != required):
+			case !ok || tool.Handler == nil || ((opts.PlanSubmission != nil || step == maxSteps) && required != "" && tc.Name != required):
 				callErr = fmt.Errorf("tool unavailable")
-			case overBudget && tc.Name != required:
-				callErr = fmt.Errorf("agent token budget exceeded")
 			case len(args) > 65536 || !json.Valid(args) || !strings.HasPrefix(strings.TrimSpace(string(args)), "{"):
 				callErr = fmt.Errorf("tool arguments must be a JSON object within 64 KiB")
 			case opts.Invoke != nil:
@@ -286,9 +271,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				break
 			}
 		}
-		if overBudget {
-			return result, fmt.Errorf("agent token budget exceeded")
-		}
+
 	}
 
 	return result, fmt.Errorf("agent loop reached max steps (%d) without final answer", maxSteps)
@@ -344,7 +327,7 @@ func classifyToolError(toolName string, err error) toolErrorEnvelope {
 			Retryable: true,
 			Hint:      "请传入合法的 JSON 对象作为工具参数。",
 		}
-	case msg == "tool unavailable" || msg == "agent token budget exceeded":
+	case msg == "tool unavailable":
 		return toolErrorEnvelope{
 			Error:     msg,
 			Code:      "TOOL_UNAVAILABLE",
@@ -396,7 +379,7 @@ func compactStaleToolMessages(messages []Message, keepRecentTurns int) {
 		stub, err := json.Marshal(map[string]any{
 			"compacted":      true,
 			"original_bytes": orig,
-			"note":           "older tool output compacted to preserve token budget; facts already seen in prior turn",
+			"note":           "older tool output compacted to reduce context size; facts already seen in prior turn",
 			"preview":        preview,
 		})
 		if err == nil {

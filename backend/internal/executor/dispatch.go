@@ -45,6 +45,9 @@ func WorkbenchTrigger(s *scheduler.Scheduler, watch WorkbenchWatch) func(context
 		domains := map[string]string{"market": "market_postclose_expectation", "sector": "workbench_sector_analysis", "pool_review": "workbench_pool_review", "watch_research": "workbench_watch_research"}
 		var code string
 		switch action {
+		case "manual.research", "manual.retry":
+			code = manualJob
+			input["formal"], input["side_effect_policy"] = false, "none"
 		case "analysis.trigger", "analysis.retry":
 			code = domains[domain]
 			if action == "analysis.retry" {
@@ -55,6 +58,18 @@ func WorkbenchTrigger(s *scheduler.Scheduler, watch WorkbenchWatch) func(context
 				}
 			}
 			input["formal"], input["side_effect_policy"] = false, "none"
+		case "sectors.formal_rerun":
+			code = sectorTask
+			source, _ := params["source_run_id"].(string)
+			id, err := strconv.ParseInt(source, 10, 64)
+			scheduled, _ := params["scheduled_for"].(string)
+			if err != nil || id <= 0 || scheduled == "" {
+				return nil, httpserver.BadRequest("正式补跑缺少原定时运行")
+			}
+			input = map[string]any{
+				"trigger_kind": "cron", "async": true, "target_date": params["target_date"],
+				"source_run_id": source, "scheduled_for": scheduled,
+			}
 		case "sectors.analyze":
 			code = "workbench_sector_analysis"
 			input["scope_key"], input["session_phase"], input["formal"], input["side_effect_policy"] = "global", "postclose", false, "none"
@@ -101,7 +116,7 @@ func WorkbenchTrigger(s *scheduler.Scheduler, watch WorkbenchWatch) func(context
 		}
 		var result map[string]any
 		var err error
-		if action == "analysis.retry" || action == "pool.retry" || action == "watch.retry" {
+		if action == "analysis.retry" || action == "pool.retry" || action == "watch.retry" || action == "manual.retry" {
 			raw, _ := params["run_id"].(string)
 			id, e := strconv.ParseInt(raw, 10, 64)
 			if e != nil || id <= 0 {

@@ -415,3 +415,69 @@ func TestRecoverStaleRunsCoversBothRunTables(t *testing.T) {
 		t.Fatalf("%d stale run(s) left in flight", open)
 	}
 }
+
+func TestPrecheckSyncGraceHandoffKeepsRunActive(t *testing.T) {
+	store, s := openSchedulerFixture(t)
+	ctx := context.Background()
+	s.SetPrecheckTimeout(10 * time.Second)
+	seedJobs(t, store,
+		struct{ Code, JobType string }{"data_source_task", "datasource"},
+		struct{ Code, JobType string }{"agent_task", "analysis"},
+	)
+
+	releasePull := make(chan struct{})
+	s.Register("data_source_task", func(context.Context, int64, map[string]any) (string, error) {
+		<-releasePull
+		return "pulled", nil
+	})
+	var seenStatus atomic.Value
+	s.Register("agent_task", func(ctx context.Context, runID int64, _ map[string]any) (string, error) {
+		var st string
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT status FROM job_run WHERE id = ?`, runID).Scan(&st); err != nil {
+			return "", err
+		}
+		seenStatus.Store(st)
+		if st != StatusRunning {
+			return "", errors.New("RUN_NOT_ACTIVE")
+		}
+		return "# ok", nil
+	})
+
+	// Synchronous trigger hands off to background after syncPrecheckGrace without failing the run.
+	out, err := s.Trigger(ctx, "agent_task", map[string]any{"target_date": "2026-12-11"})
+	if err != nil {
+		t.Fatalf("trigger failed: %v", err)
+	}
+	if out["status"] != StatusPrechecking {
+		t.Fatalf("status = %v, want %q", out["status"], StatusPrechecking)
+	}
+	runID := int64Field(out, "run_id")
+
+	// Release the dependency pull after the grace period has elapsed.
+	close(releasePull)
+
+	deadline := time.Now().Add(5 * time.Second)
+	var finalStatus, logText string
+	for time.Now().Before(deadline) {
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT status, COALESCE(log,'') FROM job_run WHERE id = ?`, runID).Scan(&finalStatus, &logText); err != nil {
+			t.Fatalf("read agent run: %v", err)
+		}
+		if finalStatus == StatusSuccess || finalStatus == StatusFailed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if finalStatus != StatusSuccess {
+		t.Fatalf("final status=%q log=%q, want %q", finalStatus, logText, StatusSuccess)
+	}
+	if got, _ := seenStatus.Load().(string); got != StatusRunning {
+		t.Fatalf("handler saw status=%q, want %q", got, StatusRunning)
+	}
+	var falsePrecheckFailures int
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM run_timeline_event WHERE run_id = ? AND stage = 'precheck' AND status = 'failed'`, runID).Scan(&falsePrecheckFailures); err != nil {
+		t.Fatalf("count precheck failures: %v", err)
+	}
+	if falsePrecheckFailures != 0 {
+		t.Fatalf("found %d false precheck failed timeline events, want 0", falsePrecheckFailures)
+	}
+}

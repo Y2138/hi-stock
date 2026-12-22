@@ -981,7 +981,9 @@ func (c *HithinkClient) FetchLatestFundamental(ctx context.Context, code string)
 	if v, ok := anyFloat(balRow["holder_equity_total"]); ok {
 		equity = &v
 	}
-	if v, ok := anyFloat(cfRow["net_cash_flows_from_operating_activities"]); ok {
+	if v, ok := anyFloat(cfRow["act_cash_flow_net"]); ok {
+		ocf = &v
+	} else if v, ok := anyFloat(cfRow["net_cash_flows_from_operating_activities"]); ok {
 		ocf = &v
 	} else if v, ok := anyFloat(cfRow["operating_cash_flow"]); ok {
 		ocf = &v
@@ -1008,8 +1010,12 @@ func (c *HithinkClient) FetchLatestFundamental(ctx context.Context, code string)
 		asOfMs = max(asOfMs, int64(rms))
 	}
 	rawSum, _ := json.Marshal(map[string]any{
-		"period_end": msToShanghaiDate(bestPeriod),
-		"as_of":      msToShanghaiDate(asOfMs),
+		"period_end":            msToShanghaiDate(bestPeriod),
+		"as_of":                 msToShanghaiDate(asOfMs),
+		"disclosure_date_basis": "reported", "report_date_ms": asOfMs,
+		"parent_holder_net_profit":  incRow["parent_holder_net_profit"],
+		"accounts_receivable":       balRow["accounts_receivable"],
+		"pay_fixed_assets_etc_cash": cfRow["pay_fixed_assets_etc_cash"],
 	})
 	return &FundamentalQuote{
 		Code:              code,

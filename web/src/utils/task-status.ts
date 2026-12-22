@@ -4,6 +4,8 @@
 // 颜色只给语义名（ok / warn / bad / info），具体色值由 theme.css 的 --hs-* 令牌决定。
 
 export interface TaskJobRef {
+  code?: string;
+  config?: { value_independent?: boolean } | null;
   task_group?: string | null;
   group?: string | null;
   category?: string | null;
@@ -21,14 +23,22 @@ export function taskGroupOf(job: TaskJobRef): string {
 }
 
 export const REALTIME_GROUP = "realtime";
+// 试跑只从价值研究页发起；切换后的独立任务可管理排程和绑定。
+export const VALUE_RESEARCH = "workbench_value_research";
 
 /** 定时任务页只展示定时 Agent、数据与运维任务；实时任务单独一页。 */
 export function isScheduledTask(job: TaskJobRef): boolean {
+  if (job.code === VALUE_RESEARCH) return job.config?.value_independent === true;
   return taskGroupOf(job) !== REALTIME_GROUP;
 }
 
 export function isRealtimeTask(job: TaskJobRef): boolean {
-  return taskGroupOf(job) === REALTIME_GROUP;
+  return job.code !== VALUE_RESEARCH && taskGroupOf(job) === REALTIME_GROUP;
+}
+
+/** 只约束配置候选，不改变历史记录的 Agent 名称和成员。 */
+export function canBindAgent(agent: { id: string; status: string }, eligible?: string[]): boolean {
+  return agent.status === "enabled" && (eligible === undefined || eligible.includes(agent.id));
 }
 
 const RUN_STATUS: Record<string, { text: string; tone: string }> = {

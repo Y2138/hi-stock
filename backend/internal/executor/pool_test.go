@@ -31,10 +31,11 @@ func TestPoolReviewFixture(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
+	exec(`INSERT INTO workbench_pool_entry(id,pool,instrument_code,agent_id,agent_version_id,status,entry_origin,source_ref,updated_at) VALUES(2,'attention','600001.SH',7,70,'active','value_confirmed','value:2','2026-12-07T00:00:00Z')`)
 	calls := 0
 	decide := func(_ context.Context, _ *storage.Store, s poolSource) (poolVerdict, error) {
 		calls++
-		if len(s.Facts) != 2 || s.Facts[0].Close != 9 || s.ReviewerID != 7 {
+		if s.ID != 1 || len(s.Facts) != 2 || s.Facts[0].Close != 9 || s.ReviewerID != 7 {
 			t.Fatalf("bad frozen source: %+v", s)
 		}
 		if calls == 2 {

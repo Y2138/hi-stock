@@ -24,6 +24,8 @@ func freezePool(ctx context.Context, store *storage.Store, day, scope string) ([
 		return nil, err
 	}
 	query := `SELECT id,instrument_code,agent_id,agent_version_id,COALESCE(review_baseline_version_id,agent_version_id),status,COALESCE(review_owner,'source_agent'),COALESCE(evidence,''),COALESCE(invalidation,''),updated_at FROM workbench_pool_entry WHERE pool='attention'`
+	// A daily price break cannot invalidate a business thesis.
+	query += " AND entry_origin IS NOT 'value_confirmed'"
 	args := []any{}
 	if scope == "global" {
 		query += " AND status<>'invalidated'"

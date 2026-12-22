@@ -363,6 +363,9 @@ func (w *Workbench) watchAdd(_ http.ResponseWriter, r *http.Request) (int, any, 
 		if err != nil {
 			return 0, nil, err
 		}
+		if w.OnStockAdded != nil {
+			w.OnStockAdded(code)
+		}
 		item, err := w.loadWatchItemView(r.Context(), removedID)
 		return http.StatusCreated, map[string]any{"item": item, "added": true}, err
 	}
@@ -380,6 +383,9 @@ func (w *Workbench) watchAdd(_ http.ResponseWriter, r *http.Request) (int, any, 
 		return 0, nil, err
 	}
 	id, _ := res.LastInsertId()
+	if w.OnStockAdded != nil {
+		w.OnStockAdded(code)
+	}
 	item, err := w.loadWatchItemView(r.Context(), id)
 	return http.StatusCreated, map[string]any{"item": item, "added": true}, err
 }

@@ -88,7 +88,9 @@ func SubmissionTool(store *storage.Store, scope SubmissionScope, spec ToolSpec, 
 // SubmittedValue 取出提交工具透传的待落库载荷（主题结论等）。
 //
 // 返回值与回执分开：回执已经落 task_submission，这里是领域表要写的那份。
-func SubmittedValue(out any) (interface{ Persist(context.Context) (any, error) }, bool) {
+func SubmittedValue(out any) (interface {
+	Persist(context.Context) (any, error)
+}, bool) {
 	wrapped, ok := out.(submitted)
 	if !ok {
 		return nil, false

@@ -98,7 +98,8 @@ func syncMarketCatalog(ctx context.Context, store *storage.Store, client *dataso
 		t.SourceUpdatedAt = b.SourceUpdatedAt
 		identities[code] = t
 	}
-	ids, err := storeCatalogIdentities(ctx, store, identities, now)
+	gaps := []catalogGap{{"szse_calendar", "未同步交易所月度开休市确认；保留已有权威记录"}}
+	ids, err := storeCatalogWithGaps(ctx, store, identities, now, &gaps)
 	if err != nil {
 		return "", err
 	}
@@ -132,12 +133,14 @@ func syncMarketCatalog(ctx context.Context, store *storage.Store, client *dataso
 		return "", err
 	}
 	// No explicit source total/delisting flag; absence alone is not evidence of inactivity.
-	gaps := []catalogGap{{"szse_calendar", "未同步交易所月度开休市确认；保留已有权威记录"}}
-	n := len(identities) + len(boards) + len(days)
+	n := len(ids) + len(boards) + len(days)
 	if _, err := recordCatalogFetch(ctx, store, run, map[string]any{"pipeline": "market_catalog_sync", "boards": len(boards), "tickers": len(tickers)}, n, gaps, ts); err != nil {
 		return "", err
 	}
 	report := fmt.Sprintf("市场目录同步：标的 %d，板块 %d，开市日 %d；未确认退市不置为 inactive。", len(tickers), len(boards), len(days))
+	if len(gaps) > 1 {
+		report += fmt.Sprintf(" %d 个基金分类冲突未更新，首项 %s：%s。", len(gaps)-1, gaps[1].Code, gaps[1].Reason)
+	}
 	return report + " " + gaps[0].Reason, nil
 }
 
@@ -149,7 +152,14 @@ func recordCatalogFetch(ctx context.Context, store *storage.Store, run int64, sc
 	gapJSON, _ := json.Marshal(gaps)
 	var id int64
 	err := store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `INSERT INTO market_fetch_run (job_run_id,channel,scope,rows_written,gaps,started_at,finished_at) VALUES (?,'hithink',?,?,?,?,?) RETURNING id`, run, string(scopeJSON), count, string(gapJSON), started, time.Now().UTC().Format(time.RFC3339Nano)).Scan(&id)
+		if err := tx.QueryRowContext(ctx, `INSERT INTO market_fetch_run (job_run_id,channel,scope,rows_written,gaps,started_at,finished_at) VALUES (?,'hithink',?,?,?,?,?) RETURNING id`, run, string(scopeJSON), count, string(gapJSON), started, time.Now().UTC().Format(time.RFC3339Nano)).Scan(&id); err != nil {
+			return err
+		}
+		if scope["pipeline"] == "market_catalog_sync" {
+			_, err := tx.ExecContext(ctx, `UPDATE data_job_run SET data_gaps=? WHERE id=? AND job_code='data_market_catalog'`, string(gapJSON), run)
+			return err
+		}
+		return nil
 	})
 	return id, err
 }

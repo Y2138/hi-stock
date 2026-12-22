@@ -1,7 +1,7 @@
 // 控制面状态口径（离线）：prechecking 在途、queued 已移除、unwired 显示「未接入」。
 import { describe, expect, it } from "vitest";
 import {
-  executorText, executorTone, isInFlight, isRealtimeTask, isScheduledTask, runStatusText, runStatusTone, taskGroupOf, triggerText,
+  canBindAgent, executorText, executorTone, isInFlight, isRealtimeTask, isScheduledTask, runStatusText, runStatusTone, taskGroupOf, triggerText,
 } from "./task-status.js";
 import { STATUS_LABELS } from "./analysis-format.js";
 
@@ -45,6 +45,27 @@ describe("执行器状态", () => {
 });
 
 describe("任务分组", () => {
+  it("价值研究只在正式切换后进入定时页，与任务启停无关", () => {
+    for (const task_group of ["realtime", "scheduled", undefined]) {
+      const job = { code: "workbench_value_research", task_group };
+      expect(isScheduledTask(job)).toBe(false);
+      expect(isScheduledTask({ ...job, config: { value_independent: false } })).toBe(false);
+      const independent = { ...job, config: { value_independent: true }, enabled: false };
+      expect(isScheduledTask(independent)).toBe(true);
+      expect(isRealtimeTask(independent)).toBe(false);
+      expect(isRealtimeTask(job)).toBe(false);
+    }
+  });
+
+  it("板块和价值任务分别按服务端可选 ID 限制绑定，空列表不回退到全部", () => {
+    const agent = { id: "7", status: "enabled" };
+    expect(canBindAgent(agent, ["8"])).toBe(false);
+    expect(canBindAgent(agent, [])).toBe(false);
+    expect(canBindAgent(agent, ["7"])).toBe(true);
+    expect(canBindAgent({ ...agent, status: "disabled" }, ["7"])).toBe(false);
+    expect(canBindAgent(agent)).toBe(true);
+  });
+
   it("实时任务进实时页，定时、数据与运维进定时页", () => {
     expect(isRealtimeTask({ task_group: "realtime" })).toBe(true);
     expect(isRealtimeTask({ task_group: "scheduled" })).toBe(false);

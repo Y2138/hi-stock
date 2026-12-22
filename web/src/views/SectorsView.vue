@@ -5,8 +5,18 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { today } from "@internationalized/date";
+import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription, DialogClose } from "reka-ui";
+import UiCheckbox from "../components/forms/UiCheckbox.vue";
+import {
+  adoptSectorItems, canSelect, getFormalRerun, getSectorAdoption, initialSelection, selectable, startFormalRerun,
+  type FormalRerun, type SectorAdoption, type SectorAdoptionItem,
+} from "../api/sector-actions";
 import UiDatePicker from "../components/forms/UiDatePicker.vue";
 import AnalysisTimePoints from "../components/AnalysisTimePoints.vue";
+import SectorOverview from '../components/SectorOverview.vue';
+import SectorLimits from '../components/SectorLimits.vue';
+import SectorShortlist, {type SectorReview} from '../components/SectorShortlist.vue';
+import {referencePrice} from '../utils/sector-overview';
 import { apiClient } from "../api/client";
 import { linkedDay } from "../utils/briefing";
 import { instrumentName, namedText, resolveNames } from "../utils/instrument-names";
@@ -16,6 +26,8 @@ import {
   PHASE_LABELS,
   STATUS_LABELS,
   friendlyBranchError,
+  intradayAge,
+  shanghaiClock,
   isLegacyBranchPlaceholders,
   parseGapItem,
 } from "../utils/analysis-format";
@@ -35,7 +47,7 @@ interface Candidate {
   instrument_code: string; board_code: string | null; name: string | null;
   reason: string | null; counter_evidence: string[]; evidence_refs: string[];
   indicators: Array<{ name?: string; value?: unknown; unit?: string | null }>;
-  entry: { condition?: string; invalidation?: string; status?: string } | null;
+  entry: { condition?: string; invalidation?: string; status?: string; target_price?: number; target_evidence?: string; stop_price?: number; risk_reward?: number } | null;
   invalidation: string | null; submission_id: string; receipt_version_no: number;
 }
 interface SectorBoard { board_code: string; name: string | null; reason: string; evidence_refs: string[] }
@@ -45,9 +57,11 @@ interface BranchView {
   boards: SectorBoard[]; candidates: Candidate[];
 }
 interface RunDetail {
+  review?:SectorReview|null;
   run: {
     run_id: string; status: string; target_date: string; session_phase: string | null;
     analysis_at: string; side_effect_policy: string; formal: boolean; trigger_kind: string;
+    started_at?: string | null; finished_at?: string | null;
     scope_key: string; gaps: string[]; log: string;
     /** 服务端协议标识：tool_evidence=2.0 按需证据；snapshot=旧冻结。 */
     data_mode?: string;
@@ -56,6 +70,7 @@ interface RunDetail {
   };
   /** 2.0 报告的最小投影：行情截至（未绑定为 null）与适用日。 */
   market_as_of?: string | null;
+  gaps?: string[];
   for_date?: string | null;
   snapshot: SnapshotSummary | null;
   result: null | { branches_json?: { branches?: Array<{ branch_id: string; status: string; error?: string }> }; gaps_json?: string[] };
@@ -89,6 +104,12 @@ const date = ref("");
 const runId = ref("");
 const branchId = ref("");
 const detail = ref<RunDetail | null>(null);
+const applicable=ref<RunDetail|null>(null);
+const planError=ref('');
+const planBusy=ref(false);
+const original=ref<HTMLElement>();
+const expandedRun=ref('');
+const invalidScope=computed(()=>detail.value?.run.status==='failed' && detail.value?.run.log?.includes('SECTOR_FROZEN_SCOPE_INVALID') && !detail.value.market_as_of && !detail.value.branches?.length);
 const legacy = ref<LegacyRun | null>(null);
 const loading = ref(true);
 const error = ref("");
@@ -112,6 +133,15 @@ let verifyReturnFocus: HTMLElement | null = null;
 const phaseLabels = PHASE_LABELS;
 const statusLabels = STATUS_LABELS;
 const ACTIVE = ["prechecking", "acquiring", "running", "committing"];
+const inProgress = computed(() => ACTIVE.includes(detail.value?.run.status ?? ""));
+const published = computed(() => ["success", "partial"].includes(detail.value?.run.status ?? ""));
+const intraday = computed(() => detail.value?.run.session_phase === "intraday");
+const now = ref(new Date());
+const freshness = computed(() => intradayAge(detail.value?.market_as_of ?? detail.value?.snapshot?.as_of, now.value));
+const liveCheck = computed(() => {
+  const clock = shanghaiClock(now.value);
+  return intraday.value && detail.value?.run.target_date === clock.date && clock.minutes >= 570 && clock.minutes < 900;
+});
 const branch = computed(() => detail.value?.branches.find((item) => item.branch_id === branchId.value) ?? null);
 const parsedSnapshotGaps = computed(() => (detail.value?.snapshot?.gaps ?? []).map(parseGapItem));
 const branchErrorInfo = computed(() => friendlyBranchError(branch.value?.error ?? null));
@@ -121,12 +151,12 @@ const verifyMarketAsOf = computed(() => {
   const at = detail.value?.snapshot?.as_of ?? null;
   return at ? clockFull(at) : "未记录";
 });
-/** 2.0 工具证据运行：只读、无快照入口、无采纳与额度查询。 */
+/** 2.0 工具证据运行按候选查询入池资格，旧快照运行保留原核对流程。 */
 const isEvidence2 = computed(() => detail.value?.run.data_mode === "tool_evidence");
 /** 旧协议结果：按服务端协议识别旧正文，不用“有没有快照”猜。 */
 const isLegacy = computed(() => Boolean(legacy.value) && !isEvidence2.value);
 /** 2.0 的缺项来自运行本身；旧协议仍看冻结快照。 */
-const runGaps = computed(() => (detail.value?.run.gaps ?? []).map(parseGapItem));
+const runGaps = computed(() => (detail.value?.gaps ?? detail.value?.run.gaps ?? []).map(parseGapItem));
 const evidenceMarketAsOf = computed(() => {
   const at = detail.value?.market_as_of ?? null;
   return at ? clockFull(at) : "未记录（本次运行没有绑定行情锚点）";
@@ -156,7 +186,7 @@ function clockFull(iso: string): string {
   if (!Number.isFinite(at.getTime())) return iso;
   return new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
   }).format(at);
 }
 const branchLabel = (item: BranchView) => item.agent_name ?? `Agent #${item.agent_id}`;
@@ -171,12 +201,116 @@ function open(code: string, name: string | null, kind: string) {
 }
 
 let selectionSeq = 0;
+const timePoints = ref<InstanceType<typeof AnalysisTimePoints> | null>(null);
+const formal = ref<FormalRerun | null>(null);
+const formalError = ref("");
+const formalOpen = ref(false);
+const rerunning = ref(false);
+const pool = ref<SectorAdoption | null>(null);
+const poolError = ref("");
+const poolBusy = ref(false);
+const checking = ref(false);
+const poolOpen = ref(false);
+const choices = ref<SectorAdoptionItem[]>([]);
+const checked = ref<SectorAdoptionItem[]>([]);
+const feedback = ref<Awaited<ReturnType<typeof adoptSectorItems>>>([]);
+const poolItems = computed(() => (pool.value?.items ?? []).filter(item => item.branch_id === branchId.value));
+const verification = computed(() => pool.value?.historical
+  ? `历史候选 · 行情核验日 ${pool.value.verified_date || '未取得'}` : "");
+const available = computed(() => poolItems.value.filter(selectable));
+const quotaLabel = computed(() => detail.value?.run.session_phase === "intraday" ? "本次盘中各派别共享" : "本派别今日");
+function poolItem(candidate: Candidate) {
+  return poolItems.value.find(item => item.instrument_code === candidate.instrument_code && item.board_code === candidate.board_code);
+}
+function ratioText(ratio: number, price: number, stop?: number) {
+  const distance = stop && price > stop ? ` · 距止损 ${(price - stop).toFixed(2)} 元` : "";
+  return `盈亏比 ${ratio.toFixed(2)}（未扣费）${distance}`;
+}
+function priceCheck(item?: SectorAdoptionItem) {
+  if (!item?.quote_at || item.latest_price == null) return "";
+  const entry = branch.value?.candidates.find(c => poolItem(c) === item)?.entry;
+  const ratio = item.risk_reward == null ? item.risk_reward_note || "缺少计算依据" : ratioText(item.risk_reward, item.latest_price, entry?.stop_price);
+  return `核验 ${clockFull(item.quote_at)} · 最新价 ${item.latest_price.toFixed(2)} 元 · ${item.zone_position || "入场区间未记录"} · ${ratio}`;
+}
+function unavailable(item?: SectorAdoptionItem) {
+  if (item?.pooled) return "已入池";
+  if (!canWrite.value) return writeReason.value || "当前不可写";
+  if (!item) return poolError.value || (pool.value ? "未核实入池资格" : "正在核验…");
+  return selectable(item) ? "" : item.reason || (item.remaining === 0 ? "额度已满" : "不可入池");
+}
+async function loadPool() {
+  if (!published.value || checking.value) return;
+  const seq = selectionSeq;
+  checking.value = true;
+  poolError.value = "";
+  pool.value = null;
+  const result = await getSectorAdoption(runId.value);
+  if (seq !== selectionSeq) return;
+  checking.value = false;
+  if (result.ok) pool.value = result.data;
+  else poolError.value = result.message;
+}
+async function openPool(candidate?: Candidate) {
+  if (!published.value || checking.value || poolBusy.value || !canWrite.value) return;
+  const seq = selectionSeq;
+  const selectedBranch = branchId.value;
+  poolBusy.value = true;
+  await loadPool(); // 确认前重新检查历史候选、在池状态与当天剩余额度
+  poolBusy.value = false;
+  if (seq !== selectionSeq || selectedBranch !== branchId.value || !pool.value) return;
+  choices.value = candidate ? available.value.filter(item => item === poolItem(candidate)) : available.value;
+  checked.value = initialSelection(choices.value);
+  poolOpen.value = choices.value.length > 0;
+}
+function toggleChoice(item: SectorAdoptionItem, check: boolean) {
+  if (!check) checked.value = checked.value.filter(other => other !== item);
+  else if (canSelect(checked.value, item)) checked.value.push(item);
+}
+async function submitPool() {
+  if (!published.value || !poolOpen.value || !canWrite.value || poolBusy.value || !checked.value.length) return;
+  const id = runId.value;
+  const seq = selectionSeq;
+  const selectedBranch = branchId.value;
+  poolBusy.value = true;
+  poolOpen.value = false;
+  const results = await adoptSectorItems(id, checked.value);
+  if (seq === selectionSeq && selectedBranch === branchId.value) feedback.value = results;
+  else notice.value = `运行 #${id} · ${selectedBranch}：${results.map(r => `${r.instrument_code} ${r.message}`).join("；")}`;
+  if (id === runId.value && isEvidence2.value) await loadPool();
+  poolBusy.value = false;
+}
+async function loadFormal() {
+  formal.value = null;
+  formalError.value = "";
+  if (date.value !== today("Asia/Shanghai").toString()) return;
+  const seq = selectionSeq;
+  const res = await getFormalRerun();
+  if (seq !== selectionSeq) return;
+  if (res.ok) formal.value = res.data;
+  else formalError.value = res.message;
+}
+async function confirmFormal() {
+  if (!formalOpen.value || !formal.value?.source_run_id || rerunning.value || !canWrite.value) return;
+  const seq = selectionSeq;
+  formalOpen.value = false;
+  rerunning.value = true;
+  const res = await startFormalRerun(formal.value.source_run_id);
+  rerunning.value = false;
+  if (!res.ok) { notice.value = res.message; void loadFormal(); return; }
+  const id = String(res.data.run_id);
+  if (seq === selectionSeq) {
+    lockedRun.value = id;
+    runId.value = id;
+    await loadDetail(id, { writeUrl: true });
+    if (runId.value === id) void timePoints.value?.reload();
+  } else notice.value = `已受理正式补跑 #${id}，请在任务记录查看进度。`;
+}
 let followTimer: ReturnType<typeof setInterval> | null = null;
 /** 跟随代次：每次开始/停止跟随都递增，用来让迟到的轮询回包失效。 */
 let followSeq = 0;
 
-function writeUrl(): void {
-  void router.push({ query: { ...route.query, date: date.value, run: runId.value, ...(branchId.value ? { branch: branchId.value } : {}) } });
+function writeUrl() {
+  return router.push({ query: { ...route.query, date: date.value, run: runId.value, ...(branchId.value ? { branch: branchId.value } : {}) } });
 }
 function stopFollow(note = ""): void {
   // 停止即作废所有在途轮询代次，迟到回包不得再清提示或改定时器
@@ -187,26 +321,40 @@ function stopFollow(note = ""): void {
 function startFollow(id: string): void {
   stopFollow(`跟随中（运行 #${id}），每 6 秒刷新进度`);
   const gen = followSeq;
-  followTimer = setInterval(() => { void followTick(id, gen); }, 6000);
+  let pending = false;
+  followTimer = setInterval(async () => {
+    if (pending) return;
+    pending = true;
+    try { await followTick(id, gen); } finally { pending = false; }
+  }, 6000);
 }
 async function followTick(id: string, gen: number): Promise<void> {
   // 进入前先核对：原号 + 代次都对才是当前批次的轮询
   if (runId.value !== id || gen !== followSeq) return;
-  const tl = await apiClient.get<TimelineData>(`/api/workbench/analysis/sector/timeline?date=${encodeURIComponent(date.value)}`);
+  const res = await apiClient.get<RunDetail>(`/api/workbench/analysis/sector/runs/${id}`);
   // 回包后必须再核一次：切换批次/日期或卸载后，旧回包不得清掉新批次的提示与定时器
   if (runId.value !== id || gen !== followSeq) return;
-  if (!tl.ok) return;
-  const mine = tl.data.items.find((item) => item.run_id === id);
-  if (mine && !ACTIVE.includes(mine.status)) {
-    stopFollow("");
-    if (runId.value === id) await loadDetail(id, { writeUrl: true });
+  if (!res.ok) {
+    followNote.value = `运行 #${id} 进度更新失败：${res.message}，6 秒后重试`;
     return;
   }
-  if (mine) followNote.value = `跟随中（运行 #${id}）：${statusLabels[mine.status] ?? mine.status}`;
+  const { run, branches } = res.data;
+  if (!ACTIVE.includes(run.status)) {
+    void timePoints.value?.reload(true);
+    await loadDetail(id, { writeUrl: true });
+    return;
+  }
+  detail.value = res.data;
+  if (!branch.value) branchId.value = branches.find(b => b.completed)?.branch_id ?? "";
+  followNote.value = `跟随中（运行 #${id}）：${statusLabels[run.status] ?? run.status}，已完成 ${branches.filter(b => b.completed).length} 个分支，发布前仅供查阅。`;
 }
 
 async function loadDetail(id: string, options: { writeUrl?: boolean } = {}): Promise<void> {
+  stopFollow();
+  checking.value = false;
   const seq = ++selectionSeq;
+  formal.value = null; formalOpen.value = false; formalError.value = "";
+  poolOpen.value = false; feedback.value = []; pool.value = null; poolError.value = "";
   loading.value = true; error.value = ""; notice.value = "";
   verify.value = null; receipt.value = null; adoptError.value = "";
   const res = await apiClient.get<RunDetail>(`/api/workbench/analysis/sector/runs/${id}`);
@@ -218,6 +366,9 @@ async function loadDetail(id: string, options: { writeUrl?: boolean } = {}): Pro
     return;
   }
   detail.value = res.data;
+  if (published.value && isEvidence2.value && res.data.branches.some(b => b.completed && b.candidates?.length)) void loadPool();
+  if(published.value && res.data.run.session_phase==='postclose' && !applicable.value) void loadPlan(date.value,seq);
+  if (!ACTIVE.includes(res.data.run.status)) void loadFormal();
   legacy.value = null;
   const run = res.data.run;
   // 旧协议结果：按原运行号在同一分析日的旧列表里精确取，不拿别的号顶替。
@@ -245,7 +396,7 @@ async function loadDetail(id: string, options: { writeUrl?: boolean } = {}): Pro
  */
 async function loadQuota(expected: { id: string; seq: number } = { id: runId.value, seq: selectionSeq }): Promise<void> {
   quota.value = null;
-  if (!expected.id || isEvidence2.value) return; // 2.0 只读：不查询采纳额度
+  if (!expected.id || isEvidence2.value) return;
   const res = await apiClient.get<QuotaState>(`/api/workbench/analysis/runs/${expected.id}/adopt`);
   if (expected.id !== runId.value || expected.seq !== selectionSeq) return;
   if (res.ok) quota.value = res.data;
@@ -259,15 +410,54 @@ async function selectRun(id: string, meta: { user?: boolean } = {}): Promise<voi
   await loadDetail(id, { writeUrl: meta.user !== false });
 }
 
-function selectBranch(id: string): void {
+async function selectBranch(id: string) {
+  expandedRun.value=runId.value;
+  poolOpen.value = false; feedback.value = [];
   branchId.value = id;
   verify.value = null; receipt.value = null;
-  writeUrl();
+  await writeUrl();
+  await nextTick();
+  requestAnimationFrame(()=>{
+    if(branchId.value!==id)return;
+    original.value?.focus({preventScroll:true});
+    original.value?.scrollIntoView({block:'start'});
+  });
+}
+
+async function openPlan(id=''){
+  const prior=applicable.value;
+  if(prior){
+    branchId.value=id;
+    const day=prior.run.target_date;
+    await router.push({query:{date:day,run:prior.run.run_id,branch:id||undefined}});
+    await loadDate(day);
+  }
+}
+async function goToSource(id:string){
+  if(!detail.value)await openPlan(id);
+  if(detail.value?.branches.some(b=>b.branch_id===id))await selectBranch(id);
+}
+
+// Keep the selected date and its actions intact. The previous session's plan
+// is a separate read-only view, only when its recorded applicability matches.
+async function loadPlan(day:string,seq:number){
+  planBusy.value=true;planError.value='';
+  const home=await apiClient.get<{sector_today?:{run_id:string;produced_date:string;for_date:string;formal:boolean};blocks:{sector_today:{state:string}}}>(`/api/workbench/home/briefing?date=${day}`);
+  if(seq!==selectionSeq)return;
+  const p=home.ok?home.data.sector_today:null;
+  if(!home.ok||home.data.blocks.sector_today.state==='error') planError.value='适用计划读取失败';
+  if(p?.run_id && p.formal && p.for_date===day && p.produced_date<day){
+    const res=await apiClient.get<RunDetail>(`/api/workbench/analysis/sector/runs/${p.run_id}`);
+    if(seq!==selectionSeq)return;
+    if(!res.ok) planError.value='原计划读取失败';
+    else if(res.data.run.run_id===p.run_id && res.data.run.target_date===p.produced_date && res.data.run.formal && res.data.for_date===day && ['success','partial'].includes(res.data.run.status)) applicable.value=res.data;
+  }
+  planBusy.value=false;
 }
 
 /** 打开核对面板：先把候选身份、分支、回执与冻结证据摆出来，不写入。 */
 async function openVerify(target: BranchView, candidate: Candidate): Promise<void> {
-  if (isEvidence2.value) return; // 2.0 只读结论，不打开采纳核对
+  if (isEvidence2.value) return;
   verifyReturnFocus = (document.activeElement as HTMLElement | null) ?? null;
   verify.value = { branch: target, candidate };
   receipt.value = null; adoptError.value = "";
@@ -373,6 +563,9 @@ async function loadDate(day: string, options: { ignoreRouteRun?: boolean } = {})
   if (options.ignoreRouteRun) lockedRun.value = null;
   const seq = ++selectionSeq;
   date.value = day; loading.value = true; error.value = ""; detail.value = null; legacy.value = null;
+  applicable.value=null;planError.value='';planBusy.value=false;
+  poolOpen.value = false; formalOpen.value = false; formal.value = null; formalError.value = "";
+  runId.value = ""; stopFollow();
   verify.value = null; receipt.value = null;
   const tl = await apiClient.get<TimelineData>(`/api/workbench/analysis/sector/timeline?date=${encodeURIComponent(day)}`);
   if (seq !== selectionSeq) return;
@@ -391,7 +584,7 @@ async function loadDate(day: string, options: { ignoreRouteRun?: boolean } = {})
     return void loadDetail(fromRoute);
   }
   const target = tl.data.default_run_id ?? tl.data.items.at(-1)?.run_id ?? "";
-  if (!target) { loading.value = false; return; }
+  if (!target) { loading.value = false; void loadFormal(); await loadPlan(day,seq); return; }
   runId.value = target;
   await loadDetail(target);
 }
@@ -407,14 +600,9 @@ async function readCapability(): Promise<void> {
 onMounted(async () => {
   await readCapability();
   const requested = linkedDay(route.query.date);
+  if(route.query.branch&&typeof route.query.run==='string')expandedRun.value=route.query.run;
   if (typeof route.query.branch === "string") branchId.value = route.query.branch;
-  if (requested) { await loadDate(requested); return; }
-  const latest = await apiClient.get<TimelineData>(`/api/workbench/analysis/sector/timeline?date=${today("Asia/Shanghai").toString()}`);
-  const day = latest.ok && latest.data.items.length
-    ? latest.data.date
-    : (await apiClient.get<TimelineData>(`/api/workbench/analysis/sector/timeline?date=${today("Asia/Shanghai").toString()}`)).ok
-      ? today("Asia/Shanghai").toString() : today("Asia/Shanghai").toString();
-  await loadDate(day);
+  await loadDate(requested || today('Asia/Shanghai').toString());
 });
 /** Esc 收起核对面板：读证据时不用鼠标也能退出。 */
 function onKeydown(event: KeyboardEvent): void {
@@ -423,8 +611,17 @@ function onKeydown(event: KeyboardEvent): void {
     void cancelVerify();
   }
 }
-onMounted(() => { window.addEventListener("keydown", onKeydown); });
-onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow(); });
+let clockTimer: ReturnType<typeof setInterval>;
+onMounted(() => {
+  window.addEventListener("keydown", onKeydown);
+  clockTimer = setInterval(() => { now.value = new Date(); }, 10_000);
+});
+onUnmounted(() => {
+  ++selectionSeq;
+  clearInterval(clockTimer);
+  window.removeEventListener("keydown", onKeydown);
+  stopFollow();
+});
 </script>
 
 <template>
@@ -433,13 +630,29 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
       <div class="card-head">
         <h1 class="page-title">板块分析</h1>
         <div class="head-actions">
+          <SectorLimits :can-write="canWrite" />
           <UiDatePicker :model-value="date" aria-label="分析日期" @update:model-value="(day) => { lockedRun = null; void router.replace({ query: { date: day } }).then(() => loadDate(day, { ignoreRouteRun: true })); }" />
           <button class="btn" type="button" @click="loadDate(date)">刷新</button>
         </div>
       </div>
       <!-- 日期 + 时点是唯一一套选择：所选运行同时驱动正文、冻结与采纳 -->
-      <AnalysisTimePoints domain="sector" :date="date" :selected="runId" :show-snapshot="false"
+      <AnalysisTimePoints ref="timePoints" domain="sector" :date="date" :selected="runId" :show-snapshot="false"
         @select="selectRun" @complete="selectRun" />
+      <div v-if="formal?.source_run_id || formalError || rerunning" class="form-actions">
+        <button type="button" class="btn" :disabled="!formal?.source_run_id || !canWrite || rerunning || loading || retrying"
+          @click="formalOpen = true">{{ rerunning ? '正在提交…' : '正式补跑' }}</button>
+        <span v-if="formalError" role="alert" class="bad">{{ formalError }}</span>
+        <span v-else-if="formal" class="muted">{{ formal.source_run_id ? `定时任务 #${formal.source_run_id} 失败，补跑成功后将自动入池` : formal.reason }}</span>
+        <button v-if="formalError" type="button" class="btn small" @click="loadFormal">重新检查</button>
+      </div>
+      <DialogRoot v-model:open="formalOpen">
+        <DialogPortal><DialogOverlay class="action-overlay" /><DialogContent class="action-panel">
+          <DialogTitle>确认正式补跑</DialogTitle>
+          <DialogDescription>重新执行 {{ date }} 盘后定时任务 #{{ formal?.source_run_id }}，发布正式结论并自动加入关注池，每个派别当日最多新增 2 只。</DialogDescription>
+          <div class="form-actions"><DialogClose class="btn">取消</DialogClose>
+            <button type="button" class="btn primary" :disabled="!canWrite || !formal?.source_run_id || rerunning" @click="confirmFormal">确认正式补跑</button></div>
+        </DialogContent></DialogPortal>
+      </DialogRoot>
       <p v-if="followNote" class="muted" role="status" data-testid="follow-note">{{ followNote }}</p>
       <p v-if="notice" class="muted" role="status" data-testid="notice">{{ notice }}</p>
       <p v-if="error" role="alert" class="bad" data-testid="page-error">{{ error }}</p>
@@ -451,16 +664,24 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
                   :aria-label="`查看运行 #${runId} 的执行详情`"
                   @click="openTaskRunDrawer({ runId, kind: 'agent' })">运行 #{{ runId }}</button>
           <span v-if="detail">· {{ phaseLabels[detail.run.session_phase ?? ""] ?? "分析" }} · {{ statusLabels[detail.run.status] ?? detail.run.status }}
-            <template v-if="detail.run.formal"> · 正式</template></span>
-          <span v-if="detail">· 分析时点 {{ clockFull(detail.run.analysis_at) }}</span>
-          <span v-if="isEvidence2">· 行情 {{ evidenceMarketAsOf }} · 适用 {{ evidenceForDate }}</span>
-          <span v-else-if="detail?.snapshot">· 冻结 #{{ detail.snapshot.snapshot_id }} · 行情 {{ clockFull(detail.snapshot.as_of) }}
-            · 抓取 {{ clockFull(detail.snapshot.captured_at) }}</span>
-          <span v-else class="muted">· 本次未记录冻结数据</span>
+            <template v-if="detail.run.formal && published"> · 正式</template><template v-else-if="published"> · 非正式</template></span>
+          <template v-if="intraday && detail">
+            <span>发起 {{ detail.run.started_at ? clockFull(detail.run.started_at) : '未记录' }}</span>
+            <span>行情截至 {{ isEvidence2 ? evidenceMarketAsOf : verifyMarketAsOf }}</span>
+            <span>{{ inProgress ? '尚未完成' : `完成 ${detail.run.finished_at ? clockFull(detail.run.finished_at) : '未记录'}` }}</span>
+            <strong :class="{ 'stale-quote': freshness.warn }" data-testid="quote-age">{{ freshness.text }}</strong>
+          </template>
+          <span v-else-if="detail">· 分析时点 {{ clockFull(detail.run.analysis_at) }}</span>
+          <span v-if="isEvidence2 && !intraday">行情 {{ evidenceMarketAsOf }}</span><span v-if="isEvidence2">适用 {{ evidenceForDate }}</span>
+          <span v-else-if="!intraday && detail?.snapshot">· 行情截至 {{ clockFull(detail.snapshot.as_of) }}</span>
+          <span v-else-if="!intraday" class="muted">· 行情截至时间未记录</span>
+          <button v-if="!intraday && applicable && published" type="button" class="run-link prior-plan" @click="openPlan()">对照 {{date.slice(5)}} 适用计划 #{{applicable.run.run_id}} →</button>
         </div>
-        <p v-if="isEvidence2" class="muted readonly-note" data-testid="readonly-2">
-          2.0 只读报告（非正式、零副作用）：只展示已发布且完成分支的结论；不提供采纳入口，也不查询采纳额度。
-        </p>
+        <div v-if="invalidScope && detail" class="branch-error-box" role="alert">
+          <strong>本次未生成板块结论</strong>
+          <p>{{clockFull(detail.run.analysis_at).slice(0,10)>date?'资料截止时点超出所选交易日。':'板块摘要的版本、时点或内容校验未通过。'}}没有可供原号续跑的冻结资料。</p>
+          <button class="btn small" @click="router.replace({query:{date}}).then(()=>loadDate(date,{ignoreRouteRun:true}))">查看当日默认批次</button>
+        </div>
         <details v-if="isEvidence2 && runGaps.length" class="gap-banner" data-testid="run-gaps-2">
           <summary>本次运行有 {{ runGaps.length }} 项数据缺口（展开查看）</summary>
           <ul>
@@ -496,7 +717,12 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
         </section>
 
         <template v-else-if="detail">
-          <div class="branches" role="group" aria-label="冻结分支">
+          <SectorShortlist v-if="detail.review" :key="'review'+runId" :review="detail.review" :branches="detail.branches" :applies="detail.for_date??''" :run="runId" />
+          <button v-if="detail.review && published" class="btn small" type="button" :aria-expanded="expandedRun===runId" @click="expandedRun=expandedRun===runId?'':runId">{{expandedRun===runId?'收起全部分支 ↑':'展开全部分支、候选与入池记录 ↓'}}</button>
+          <div v-show="!detail.review || !published || expandedRun===runId">
+          <SectorOverview v-if="detail.branches.some(b=>b.completed)" :key="runId" :branches="detail.branches" :run="runId" :applies="detail.for_date??''" :produced="detail.run.target_date" :live="inProgress" @source="goToSource" />
+          <div v-if="detail.branches.length" ref="original" class="original" tabindex="-1"><h2>各派研判</h2><span class="muted">选择派别查看原始理由、介入条件与入池状态</span></div>
+          <div class="branches" role="group" aria-label="研究派别">
             <button v-for="b in detail.branches || []" :key="b.branch_id" type="button" class="btn small branch-tab"
               :class="{ primary: b.branch_id === branchId }" :aria-pressed="b.branch_id === branchId"
               data-testid="branch-tab" @click="selectBranch(b.branch_id)">
@@ -505,7 +731,7 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
               <span v-else class="pill" :class="b.status === 'failed' ? 'bad' : 'warn'">{{ statusLabels[b.status] ?? b.status }}</span>
             </button>
           </div>
-          <p v-if="(detail.branches?.length ?? 0) === 0" class="muted">本次运行没有冻结分支。</p>
+          <p v-if="!invalidScope && (detail.branches?.length ?? 0) === 0" class="muted">{{ inProgress ? '等待首个分支完成，结论将自动显示。' : '本次运行没有分支结论。' }}</p>
 
           <section v-if="branch" class="branch-block" data-testid="branch-panel">
             <div class="card-head">
@@ -524,20 +750,37 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
                 <code>{{ branchErrorInfo.technical }}</code>
               </details>
             </div>
-            <div v-if="branch.boards?.length" class="boards">
+            <details v-if="branch.boards?.length" class="boards" :key="branch.branch_id">
+              <summary>{{branch.boards.map(b=>b.name||b.board_code).join(' · ')}}　查看板块理由</summary>
               <p v-for="board in branch.boards" :key="board.board_code" class="inline-hint">
                 <button type="button" class="link-code" @click="open(board.board_code, board.name, 'board')">{{ boardLabel(board.board_code) }}</button>
                 <span class="muted"> · {{ namedText(board.reason) }}</span>
               </p>
-            </div>
+            </details>
             <div v-if="branch.candidates?.length" class="table-wrap">
+              <div v-if="isEvidence2 && published && branch.completed" class="pool-actions form-actions">
+                <button v-if="liveCheck" class="btn small" type="button" data-testid="reprice" :disabled="checking || poolBusy" @click="loadPool">重新核价</button>
+                <button class="btn small" type="button" data-testid="pool-batch" :disabled="!canWrite || poolBusy || !available.length" @click="openPool()">一键加入关注池</button>
+                <span v-if="checking" role="status">{{ liveCheck ? '正在核价并检查入池资格…' : '正在核验入池资格…' }}</span>
+                <span v-else-if="poolBusy" role="status">处理中…</span>
+                <template v-else-if="poolError">
+                  <span role="alert" class="bad">{{ poolError }}</span><button v-if="!liveCheck" type="button" class="btn small" @click="loadPool">重新核验</button>
+                </template>
+                <span v-else-if="poolItems.length" class="muted">{{ quotaLabel }}剩余 {{ poolItems[0]?.remaining }} 只</span>
+                <span v-else class="muted">未取得本派别核验结果</span>
+                <span v-if="liveCheck && pool && branch.candidates.some(c => !poolItem(c)?.quote_at)" class="stale-quote" role="status">有候选未取得最新报价，请重新核价。</span>
+                <span v-if="verification" class="muted">{{ verification }}</span>
+              </div>
+              <ul v-if="feedback.length" class="list" role="status">
+                <li v-for="result in feedback" :key="result.instrument_code" :class="{ bad: !result.ok }">{{ result.instrument_code }} · {{ result.message }}</li>
+              </ul>
               <div class="table-scroll" role="region" aria-label="分支候选" tabindex="0">
                 <table class="table sector-table">
                   <thead>
                     <tr>
                       <th class="col-stock">标的</th>
                       <th class="col-board">板块</th>
-                      <th class="col-reason">入选理由</th>
+                      <th class="col-reason">介入条件与依据</th>
                       <th class="col-inv">失效条件</th>
                       <th class="col-op">操作</th>
                     </tr>
@@ -549,19 +792,53 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
                           {{ instrumentName(candidate.instrument_code, candidate.name) }}
                         </button>
                         <code class="muted code-sub">{{ candidate.instrument_code }}</code>
+                        <small v-if="referencePrice(candidate)" class="num">原价 {{referencePrice(candidate)}} 元</small>
                       </td>
-                      <td class="col-board">{{ boardLabel(candidate.board_code) }}</td>
-                      <td class="col-reason">{{ namedText(candidate.reason ?? "") }}</td>
-                      <td class="col-inv">{{ namedText(candidate.invalidation ?? "") || "未记录" }}</td>
+                      <td class="col-board" data-label="板块">{{ boardLabel(candidate.board_code) }}</td>
+                      <td class="col-reason" data-label="介入条件"><strong>{{namedText(candidate.entry?.condition||'未记录介入条件')}}</strong>
+                        <details :key="runId+branch.branch_id+candidate.instrument_code" class="logic"><summary>入选理由、反证和指标</summary>
+                          <p>{{namedText(candidate.reason||'未记录理由')}}</p>
+                          <p v-for="r in candidate.counter_evidence" :key="r">反证 · {{namedText(r)}}</p>
+                          <div v-for="(m,i) in candidate.indicators" :key="i" class="num">{{m.name}} · {{m.value??'—'}} {{m.unit}}</div>
+                        </details>
+                        <small v-if="candidate.entry?.target_evidence && candidate.entry.target_price" class="quote-check">
+                          原分析 · 前复权强压力 {{ candidate.entry.target_price.toFixed(2) }} 元 · {{ candidate.entry.target_evidence }}
+                          <template v-if="candidate.entry.stop_price && candidate.entry.risk_reward != null"> · 止损 {{ candidate.entry.stop_price.toFixed(2) }} 元 · 原{{ ratioText(candidate.entry.risk_reward, Number(candidate.indicators.find(i => i.name === '最新价')?.value), candidate.entry.stop_price) }}</template>
+                          <template v-else> · 缺有效止损，不计算盈亏比</template>
+                        </small>
+                        <small v-if="published && priceCheck(poolItem(candidate))" class="quote-check">{{ priceCheck(poolItem(candidate)) }}</small>
+                      </td>
+                      <td class="col-inv" data-label="失效条件">{{ namedText(candidate.entry?.invalidation || candidate.invalidation || '未记录') }}<p v-if="candidate.entry?.invalidation && candidate.invalidation && candidate.entry.invalidation!==candidate.invalidation">{{namedText(candidate.invalidation)}}</p></td>
                       <td class="col-op">
-                        <span v-if="isEvidence2" class="muted">只读</span>
+                        <span v-if="!published" class="muted">仅供查阅</span>
+                        <template v-else-if="isEvidence2">
+                          <span v-if="!branch.completed" class="muted">分支未完成</span>
+                          <span v-else-if="unavailable(poolItem(candidate))" class="muted">{{ unavailable(poolItem(candidate)) }}</span>
+                          <button v-else type="button" class="btn small" data-testid="pool-add" :disabled="poolBusy" @click="openPool(candidate)">加入关注池</button>
+                        </template>
                         <button v-else type="button" class="btn small" data-testid="verify-open" @click="openVerify(branch, candidate)">核对</button>
                       </td>
                     </tr>
                   </tbody>
                 </table>
               </div>
-              <p class="mobile-scroll-hint muted">左右滑动表格可查看完整理由与操作 →</p>
+              <DialogRoot v-model:open="poolOpen">
+                <DialogPortal><DialogOverlay class="action-overlay" /><DialogContent class="action-panel">
+                  <DialogTitle>加入关注池 · {{ branchLabel(branch) }}</DialogTitle>
+                  <DialogDescription>{{ date }} 运行 #{{ runId }} · {{ quotaLabel }}剩余 {{ choices[0]?.remaining }} 只。{{ verification ? `${verification}，历史结论不代表当前行情。` : '' }}请核对标的后确认。</DialogDescription>
+                  <p v-if="intraday" class="stale-quote">{{ freshness.text }}。核价不更新原分析，加入关注池不代表当前适合入场。</p>
+                  <label v-for="item in choices" :key="`${item.board_code}:${item.instrument_code}`" class="choice">
+                    <UiCheckbox :model-value="checked.includes(item)" :disabled="!checked.includes(item) && !canSelect(checked, item)"
+                      :aria-label="item.instrument_code" @update:model-value="toggleChoice(item, $event)" />
+                    <span>{{ instrumentName(item.instrument_code, branch.candidates.find(c => c.instrument_code === item.instrument_code)?.name) }}
+                      <code>{{ item.instrument_code }}</code> · {{ boardLabel(item.board_code) }}{{ item.consumes_quota === false ? '（不占新增额度）' : '' }}
+                      <small v-if="priceCheck(item)" class="quote-check">{{ priceCheck(item) }}</small></span>
+                  </label>
+                  <p class="muted">{{ checked.length ? `已选：${checked.map(c => c.instrument_code).join('、')}` : '请选择要加入的标的，同一标的只选一个板块。' }}</p>
+                  <div class="form-actions"><DialogClose class="btn">取消</DialogClose>
+                    <button type="button" class="btn primary" data-testid="pool-confirm" :disabled="!canWrite || !checked.length || poolBusy" @click="submitPool">确认加入关注池</button></div>
+                </DialogContent></DialogPortal>
+              </DialogRoot>
             </div>
             <p v-else class="muted" data-testid="branch-empty">
               {{ branch.completed
@@ -573,11 +850,13 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
             <p v-if="!branch.completed" class="muted">其他已完成分支仍可正常查看；只重试未完成分支不会影响已成功结果。</p>
           </section>
 
-          <p v-if="detail.run.status === 'partial' || detail.run.status === 'failed'" class="muted retry-bar" data-testid="retry-bar">
-            <span v-if="isEvidence2">有分支未完成：可续跑未完成分支，只回放原证据、不重新取数；已成功分支的回执不变。</span>
+          </div>
+          <p v-if="!invalidScope && (detail.run.status === 'partial' || detail.run.status === 'failed')" class="muted retry-bar" data-testid="retry-bar">
+            <span v-if="detail.review?.status==='failed'">仅使用原候选重试主 Agent 复核，已完成派别不重跑，回放不会自动入池。</span>
+            <span v-else-if="isEvidence2">可续跑未完成分支，只回放原证据、不重新取数；已成功分支的回执不变。</span>
             <span v-else>有分支未完成：可只重试失败分支，成功分支的回执与快照保持不变。</span>
             <button type="button" class="btn small" data-testid="retry-failed" :disabled="!canWrite || retrying" @click="retryFailed">
-              {{ isEvidence2 ? "续未完成分支" : "只重试失败分支" }}
+              {{ detail.review?.status==='failed'?'重试精选':isEvidence2 ? "续未完成分支" : "只重试失败分支" }}
             </button>
           </p>
 
@@ -645,7 +924,17 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
           </Teleport>
         </template>
       </template>
-      <p v-else-if="!loading && !error" class="muted">该日还没有板块分析记录，换一天或发起盘中分析。</p>
+      <template v-else-if="!loading && !error">
+        <p v-if="planBusy" role="status">正在核对适用本日的正式计划…</p>
+        <p v-else-if="planError" role="alert">{{planError}} <button class="btn small" @click="loadDate(date)">重试</button></p>
+        <template v-else-if="applicable">
+          <SectorShortlist v-if="applicable.review" :review="applicable.review" :branches="applicable.branches" :applies="date" :run="applicable.run.run_id" />
+          <SectorOverview v-else :branches="applicable.branches" :run="applicable.run.run_id" :produced="applicable.run.target_date" :applies="date" readonly-plan @source="goToSource" />
+          <button class="btn" @click="goToSource(applicable.branches.find(b=>b.completed)?.branch_id??'')">查看原批次 #{{applicable.run.run_id}} 的全部派别 →</button>
+          <details v-if="applicable.gaps?.length" class="gap-banner"><summary>原计划数据缺项 · {{applicable.gaps.length}} 项</summary><p v-for="g in applicable.gaps" :key="g">{{parseGapItem(g).summary}}</p></details>
+        </template>
+        <p v-else class="muted">该日暂无适用的正式计划，可选择其他交易日查看。</p>
+      </template>
     </section>
   </div>
 </template>
@@ -654,11 +943,18 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
 @media(max-width:720px) {
   .kv div { display:block }
   .kv dd { display:block;margin-left:0 }
-  .table-wrap:after { content:"";position:absolute;top:0;right:0;bottom:26px;width:22px;pointer-events:none;background:linear-gradient(to right,transparent,var(--hs-bg-canvas)) }
-  .table-scroll table.table { min-width:680px }
-  .mobile-scroll-hint { display:block }
+  .table-scroll table.sector-table, .sector-table tbody, .sector-table tr { display:block;min-width:0 }
+  .sector-table thead { display:none }
+  .sector-table tr { padding:10px 0;border-top:1px solid var(--hs-border-subtle) }
+  .sector-table.table td { display:block;width:auto;min-width:0;padding:4px 0;white-space:normal;border:0;text-align:left;overflow-wrap:anywhere }
+  .sector-table td[data-label]::before { content:attr(data-label) ' · ';color:var(--hs-text-secondary) }
+  .sector-table .btn,.pool-actions .btn { min-height:44px }
+  .branch-block .card-head { flex-wrap:wrap }
 }
-.run-meta { display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;margin:8px 0;font-size:13px }
+.run-meta { display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;margin:8px 0;font-size:13px;font-variant-numeric:tabular-nums }
+.quote-check { display:block;white-space:normal;overflow-wrap:anywhere;margin-top:6px;padding:6px 8px;border-left:2px solid var(--hs-accent);background:var(--hs-accent-soft);color:var(--hs-text-primary);font-size:12px;font-variant-numeric:tabular-nums }
+.stale-quote { color:var(--hs-status-warn);font-variant-numeric:tabular-nums }
+.pool-actions { display:flex;flex-wrap:wrap;align-items:center;gap:8px }
 /* 运行号入口：行内可点，直开全站执行详情抽屉（§4.6） */
 .run-link {
   padding:0;border:0;background:none;font:inherit;font-weight:600;color:var(--hs-accent-text);
@@ -681,7 +977,7 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
 .raw-err-fold { margin-top:6px;font-size:12px;color:var(--ink-2) }
 .raw-err-fold summary { cursor:pointer }
 .raw-err-fold code { display:block;margin-top:6px;word-break:break-word;font-size:11px }
-.boards { margin:8px 0 10px;display:grid;gap:4px }
+.original{scroll-margin-top:68px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:13px}.original h2{font-size:17px;margin:0}.boards,.logic{font-size:13px;line-height:1.65;overflow-wrap:anywhere}.boards{margin:8px 0;padding:8px 10px;background:var(--hs-bg-inset);border-radius:var(--hs-radius-inset)}.boards summary,.logic summary{color:var(--hs-accent-text);cursor:pointer}.logic{margin-top:6px}.sector-table .col-reason,.sector-table .col-inv{white-space:normal;overflow-wrap:anywhere;line-height:1.65}.sector-table .col-inv{color:var(--hs-text-secondary)}.gap-banner{background:transparent;border:0;padding:0}.sector-table .col-stock small{display:block;margin-top:6px}
 .table-wrap { position:relative }
 .sector-table { width:100% }
 .sector-table th,.sector-table td { vertical-align:top }
@@ -690,10 +986,14 @@ onUnmounted(() => { window.removeEventListener("keydown", onKeydown); stopFollow
 .col-board { width:108px;min-width:92px;white-space:nowrap }
 .col-reason { min-width:240px }
 .col-inv { min-width:180px }
-.col-op { width:72px;white-space:nowrap;text-align:right }
+.col-op { min-width:108px;max-width:180px;overflow-wrap:anywhere;text-align:right }
 .code-sub { display:block;font-size:11px;margin-top:2px }
-.mobile-scroll-hint { display:none;margin:6px 0 0;font-size:12px }
-.readonly-note { margin:6px 0 0;font-size:12px }
+.pool-actions { margin:10px 0;font-size:13px }
+.action-overlay { position:fixed;inset:0;z-index:126;background:var(--hs-scrim) }
+.action-panel { position:fixed;z-index:127;top:50%;left:50%;transform:translate(-50%,-50%);width:min(460px,calc(100% - 24px));max-height:88dvh;overflow:auto;padding:18px;border:1px solid var(--hs-border-subtle);border-radius:var(--hs-radius-panel);background:var(--hs-bg-popover);color:var(--hs-text-primary);font-size:14px;overflow-wrap:anywhere }
+.action-panel h2 { margin:0;font-size:17px }
+.action-panel .form-actions { margin-top:14px;justify-content:flex-end }
+.choice { display:flex;align-items:center;gap:10px;padding:10px 0;min-height:44px;border-top:1px solid var(--hs-border-subtle) }
 .retry-bar { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);font-size:13px }
 .verify-backdrop { position:fixed;inset:0;z-index:125;background:#1f1d1a5c;display:flex;justify-content:flex-end }
 .verify-drawer { width:min(560px,100vw);height:100%;background:var(--panel);color:var(--ink);border-left:1px solid var(--line);display:flex;flex-direction:column;box-shadow:-8px 0 28px #1f1d1a29 }

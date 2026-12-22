@@ -4,8 +4,8 @@ import { NEWS_BIAS as BIAS_LABEL, linkedDay } from '../utils/briefing';
 import { useRoute } from 'vue-router';
 import UiInput from "../components/forms/UiInput.vue";
 import UiSelect from "../components/forms/UiSelect.vue";
-// 市场消息：只读已落库的盘前消息快照。来源、发布/获取时点、关联标的由采集阶段写死，本页不做采集。
-// 采集入口在任务页（market_news_preopen）：链已接但需要一次真实模型运行才转 ready，页面上如实说明。
+import ManualResearchPanel from '../components/ManualResearchPanel.vue';
+// 手动事件研究与下方已落库的盘前消息分开，历史筛选不改变手动研究日期。
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { today } from "@internationalized/date";
 import { instrumentName, namedText, resolveNames } from "../utils/instrument-names";
@@ -125,6 +125,7 @@ onMounted(() => { void loadDates(); void reload(); });
         <button type="button" class="btn" @click="selectDay('')">最新快照</button>
       </div>
     </header>
+    <ManualResearchPanel kind="events" subject="all" label="市场事件研究" />
     <p v-if="loading" role="status">正在读取消息快照…</p>
     <section v-else-if="error" class="card" role="alert"><h2>消息读取失败</h2><p>{{ error }}</p><button class="btn" @click="reload">重试</button></section>
     <section v-else-if="!data" class="card"><h2>{{ selectedDate || '当前' }} 暂无消息快照</h2><p>可切换到已有快照的日期，或查看盘前采集记录。</p><button class="btn" @click="selectDay('')">查看最新快照</button></section>

@@ -12,6 +12,19 @@ import (
 	"time"
 )
 
+func TestPartialUsageDoesNotInventTokens(t *testing.T) {
+	for _, raw := range []string{`{"prompt_tokens":0}`, `{"input_tokens":0}`} {
+		var parsed providerUsage
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		u := parsed.usage()
+		if !u.Reported() || !u.InputReported() || u.OutputReported() {
+			t.Fatalf("usage=%+v", u)
+		}
+	}
+}
+
 func TestOpenAIAgentLoopMultiStep(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

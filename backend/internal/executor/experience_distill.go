@@ -95,7 +95,6 @@ func runExperienceDistill(ctx context.Context, store *storage.Store, runID int64
 	tools := distillTools(store, run, feed, usage)
 	result, err := llm.RunAgentLoopWithOptions(ctx, distillClient(), cfg, experienceDistillSystemPrompt(feed), distillUserPrompt(feed), tools, llm.LoopOptions{
 		MaxSteps:           24,
-		TokenBudget:        1500000,
 		Timeout:            45 * time.Minute,
 		ModelTurnTimeout:   8 * time.Minute,
 		ModelOutputLimit:   16384,

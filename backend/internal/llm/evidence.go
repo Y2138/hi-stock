@@ -75,7 +75,9 @@ func EvidenceHook(store *storage.Store, scope EvidenceScope, submissionTool stri
 			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if scope.ReplayOnly || run.replayOnly {
+			// An unseen page of an already bound input is not a new acquisition.
+			// Keep normal provenance, time checks and audit on its first projection.
+			if (scope.ReplayOnly || run.replayOnly) && !(run.bound && tool.FrozenProjection) {
 				return evidenceError("EVIDENCE_NOT_FOUND")
 			}
 			if fresh == nil {
@@ -96,7 +98,10 @@ func EvidenceHook(store *storage.Store, scope EvidenceScope, submissionTool stri
 		} else if result == nil {
 			out, err := tool.Handler(ctx, request)
 			if err != nil {
-				outcome = "TOOL_READ_FAILED"
+				outcome = safeEvidenceError(err, "TOOL_READ_FAILED")
+				if errors.Is(err, context.DeadlineExceeded) {
+					outcome = "TOOL_TIMEOUT"
+				}
 				if submit {
 					outcome = "SUBMISSION_REJECTED"
 					rejectReason = err.Error()
@@ -140,6 +145,14 @@ func EvidenceHook(store *storage.Store, scope EvidenceScope, submissionTool stri
 }
 
 type evidenceError string
+
+const (
+	NoQualifiedData  evidenceError = "NO_QUALIFIED_DATA"
+	NoTextMatch      evidenceError = "NO_TEXT_MATCH"
+	UnverifiedReport evidenceError = "UNVERIFIED_REPORT_DATE"
+	OutsideScope     evidenceError = "OUT_OF_SCOPE"
+	InvalidQuery     evidenceError = "INVALID_QUERY"
+)
 
 func (e evidenceError) Error() string { return string(e) }
 
@@ -233,7 +246,7 @@ func (scope EvidenceScope) checkTimes(r EvidenceResult) error {
 		if r.AsOf.Equal(scope.AnchorAt) {
 			return nil
 		}
-	case "financial_snapshot", "valuation_snapshot":
+	case "financial_snapshot", "valuation_snapshot", "company_disclosure", "research_news":
 		if !r.AsOf.After(scope.AnchorAt) && !r.AvailableAt.Before(r.AsOf) {
 			return nil
 		}

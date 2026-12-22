@@ -14,7 +14,7 @@ import UiInput from "../components/forms/UiInput.vue";
 import UiSelect from "../components/forms/UiSelect.vue";
 import UiTimePicker from "../components/forms/UiTimePicker.vue";
 import {
-  clockText, executorText, executorTone, isLive, isRealtimeTask, runStatusText, runStatusTone, taskGroupOf,
+  canBindAgent, clockText, executorText, executorTone, isLive, isScheduledTask, runStatusText, runStatusTone, taskGroupOf, VALUE_RESEARCH,
 } from "../utils/task-status";
 import "../styles/agent-ui.css";
 
@@ -38,7 +38,20 @@ const detail = ref<TaskJob | null>(null);
 const notice = ref<string | null>(null);
 const runsFeedback = ref("");
 const agents = ref<AgentOption[]>([]);
-const agentBinding = ref<{ agent_ids: string[]; main_agent_id: string | null; owner_resolved?: boolean; owner_rule?: string; manage_path?: string; warnings?: string[] } | null>(null);
+const agentsError = ref("");
+const agentsLoading = ref(false);
+interface AgentBinding {
+  agent_ids: string[]; main_agent_id: string | null; owner_resolved?: boolean;
+  owner_rule?: string; manage_path?: string; warnings?: string[];
+  eligible_agent_ids?: string[]; updated_at?: string;
+}
+const agentBinding = ref<AgentBinding | null>(null);
+const valueJob = computed(() => detail.value?.code === VALUE_RESEARCH);
+const candidates = computed(() => {
+  const binding = agentBinding.value;
+  if (!binding) return [];
+  return agents.value.filter(a => canBindAgent(a, binding.eligible_agent_ids));
+});
 const agentBusy = ref(false);
 const agentError = ref<string | null>(null);
 const configUpdatedAt = ref("");
@@ -62,7 +75,7 @@ const schedulerState = computed(() => {
 });
 
 /** 本页任务：展示定时 Agent、数据与运维任务，剔除实时任务。 */
-const scheduledJobs = computed(() => jobs.value.filter((job) => !isRealtimeTask(job)));
+const scheduledJobs = computed(() => jobs.value.filter(isScheduledTask));
 const segmentOf = (job: TaskJob): Segment => job.job_type === "datasource" ? "data" : taskGroupOf(job) === "ops" ? "ops" : "agent";
 const SEGMENTS: Array<{ key: Segment; label: string }> = [
   { key: "agent", label: "Agent 任务" }, { key: "data", label: "数据任务" }, { key: "ops", label: "运维任务" },
@@ -104,34 +117,48 @@ const CRON_PRESETS = [
 ];
 
 async function loadAgents(): Promise<void> {
+  agentsLoading.value = true;
   const result = await apiClient.get<AgentOption[]>("/api/agents");
+  agentsLoading.value = false;
+  agentsError.value = result.ok ? "" : result.message;
   if (result.ok) agents.value = result.data.filter((agent) => !(agent as unknown as { is_main?: boolean }).is_main);
 }
 
 async function loadBinding(code: string): Promise<void> {
-  const result = await apiClient.get<{
-    agent_ids: string[]; main_agent_id: string | null; owner_resolved?: boolean;
-    owner_rule?: string; manage_path?: string; warnings?: string[];
-  }>(`/api/jobs/${encodeURIComponent(code)}/agents`);
-  if (detail.value?.code === code && panel.value === "config") agentBinding.value = result.ok ? result.data : null;
+  agentError.value = null;
+  const result = await apiClient.get<AgentBinding>(`/api/jobs/${encodeURIComponent(code)}/agents`);
+  if (detail.value?.code !== code || panel.value !== "config") return;
+  if (!result.ok) agentError.value = result.message;
+  else if (result.data.updated_at && result.data.updated_at !== configUpdatedAt.value) agentError.value = "任务已更新，请刷新任务列表后重新配置。";
+  else if ((valueJob.value || (code === 'workbench_sector_analysis' && scheduledJobs.value.some(j => j.code === VALUE_RESEARCH)))
+    && !Array.isArray(result.data.eligible_agent_ids)) agentError.value = "未取得可选流派，请重新读取。";
+  else agentBinding.value = result.data;
 }
 
 async function saveAgents(): Promise<void> {
-  if (!detail.value || !agentBinding.value) return;
+  if (!detail.value || !agentBinding.value || agentBusy.value || configBusy.value) return;
+  const job = detail.value;
   agentBusy.value = true;
   agentError.value = null;
-  const result = await apiClient.patch(`/api/jobs/${encodeURIComponent(detail.value.code)}/agents`, {
+  const result = await apiClient.patch<AgentBinding>(`/api/jobs/${encodeURIComponent(job.code)}/agents`, {
     agent_ids: agentBinding.value.agent_ids,
-    base_updated_at: detail.value.updated_at ?? "",
+    base_updated_at: configUpdatedAt.value,
   });
   agentBusy.value = false;
+  if (detail.value !== job || panel.value !== 'config') return;
   if (!result.ok) { agentError.value = `${result.message}（${result.code}）`; return; }
-  notice.value = `已保存「${detail.value.name}」的 Agent 绑定`;
+  notice.value = `已保存「${job.name}」的 Agent 绑定`;
+  if (result.data.updated_at) {
+    agentBinding.value = result.data;
+    configUpdatedAt.value = result.data.updated_at;
+    job.updated_at = result.data.updated_at;
+  }
   await load();
 }
 
 function toggleAgent(id: string): void {
   if (!agentBinding.value) return;
+  notice.value = null;
   const list = agentBinding.value.agent_ids;
   agentBinding.value.agent_ids = list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
 }
@@ -187,6 +214,7 @@ function composedCron(): string {
 }
 
 function openConfig(job: TaskJob): void {
+  notice.value = null;
   const parsed = parseCron(job.cron);
   config.value = { freqMode: parsed.mode, weekday: parsed.weekday, time: parsed.time, cron: job.cron, trading_day_only: job.trading_day_only, enabled: job.enabled };
   advancedCron.value = parsed.mode === "custom";
@@ -203,7 +231,7 @@ async function saveConfig(): Promise<void> {
   configBusy.value = true;
   configError.value = null;
   const result = await apiClient.patch(`/api/jobs/${encodeURIComponent(detail.value.code)}/schedule`, {
-    cron: composedCron(),
+    cron: valueJob.value ? detail.value.cron : composedCron(),
     trading_day_only: config.value.trading_day_only,
     enabled: config.value.enabled,
     base_updated_at: configUpdatedAt.value,
@@ -259,11 +287,14 @@ function onSubmitted(message: string): void {
 
 function openRouteTask(): void {
   const code = typeof route.query.code === "string" ? route.query.code : null;
-  const job = code ? jobs.value.find((item) => item.code === code) : null;
+  const job = code ? scheduledJobs.value.find((item) => item.code === code) : null;
   if (!job) return;
-  if (isRealtimeTask(job)) return;
   segment.value = segmentOf(job);
   if (typeof route.query.run === "string" && /^\d+$/u.test(route.query.run)) openRecords(job, undefined, "");
+  else if (route.query.config === '1' && canConfigure.value && job.registered) {
+    selectJob(job);
+    openConfig(job);
+  }
   else openDetail(job);
 }
 
@@ -377,6 +408,8 @@ watch(() => route.query.code, openRouteTask);
 
     <SideDrawer v-if="panel === 'config' && detail" :title="`配置排程 · ${detail.name}`" :subtitle="detail.code" @close="closePanel">
       <div class="config-body">
+        <p v-if="valueJob" class="muted small">开市日 11:40（北京时间）按流派计划执行正式研究，时间固定。手动试跑不替代正式研究。</p>
+        <template v-else>
         <div class="field"><span>执行时间（北京时间）</span>
           <div class="time-row">
             <UiSelect v-model="config.freqMode" class="control day-select" aria-label="执行日"
@@ -391,8 +424,9 @@ watch(() => route.query.code, openRouteTask);
         <div v-if="advancedCron" class="cron-presets">
           <button v-for="preset in CRON_PRESETS" :key="preset.cron" class="btn ghost small" type="button" @click="config.cron = preset.cron">{{ preset.label }}</button>
         </div>
+        </template>
         <div v-if="detail.job_type === 'analysis'" class="field">
-          <span>执行 Agent</span>
+          <span>{{ valueJob ? '参与价值研究的流派' : '执行 Agent' }}</span>
           <div v-if="detail.category === 'market'" class="agent-fixed">
             <span class="pill ok">固定系统主 Agent</span>
             <span>{{ agents.find((a) => a.id === agentBinding?.main_agent_id)?.name ?? "尚未指定主 Agent" }}</span>
@@ -403,18 +437,26 @@ watch(() => route.query.code, openRouteTask);
             <span>{{ agentBinding.owner_rule }}</span>
             <router-link class="btn ghost small" :to="agentBinding.manage_path ?? '/'">去管理</router-link>
           </div>
+          <div v-else-if="!agentBinding">
+            <button v-if="agentError" class="btn small" @click="loadBinding(detail.code)">重新读取绑定</button>
+            <span v-else role="status">正在读取绑定…</span>
+          </div>
+          <p v-else-if="agentsLoading" role="status">正在读取可选 Agent…</p>
+          <p v-else-if="agentsError" role="alert">{{ agentsError }} <button class="btn small" @click="loadAgents">重新读取 Agent</button></p>
           <div v-else class="agent-picker">
-            <label v-for="agent in agents.filter((a) => a.status === 'enabled')" :key="agent.id" class="check-line">
-              <UiCheckbox :model-value="agentBinding?.agent_ids.includes(agent.id)" @update:model-value="toggleAgent(agent.id)" />
+            <label v-for="agent in candidates" :key="agent.id" class="check-line">
+              <UiCheckbox :disabled="agentBusy || configBusy" :model-value="agentBinding.agent_ids.includes(agent.id)" @update:model-value="toggleAgent(agent.id)" />
               {{ agent.name }}
               <span class="muted small">{{ agent.current?.model_key ?? "未绑模型" }} · v{{ agent.current?.version_no ?? "—" }}</span>
             </label>
-            <p v-if="agents.filter((a) => a.status === 'enabled').length === 0" class="muted small">没有已启用的 Agent。</p>
-            <p class="muted small">可多选：每个 Agent 独立出结论与入池结果，保存只影响之后的运行。</p>
+            <p v-if="!candidates.length" class="muted small">暂无可选的已启用 Agent。</p>
+            <p v-if="valueJob" class="muted small">至少选择一派。保存绑定后，新的定时研究和手动试跑使用所选流派，不改变历史记录。</p>
+            <p v-else class="muted small">可多选：每个 Agent 独立出结论与入池结果，保存只影响之后的运行。</p>
           </div>
           <p v-for="warning in agentBinding?.warnings ?? []" :key="warning" class="capability-note"><span class="pill warn">待补授</span>{{ warning }}</p>
           <p v-if="agentError" class="capability-note" role="alert"><span class="pill bad">失败</span>{{ agentError }}</p>
-          <button v-if="detail.category !== 'market' && !agentBinding?.owner_resolved" class="btn ghost small" type="button" :disabled="agentBusy" @click="saveAgents">保存绑定</button>
+          <button v-if="detail.category !== 'market' && agentBinding && !agentBinding.owner_resolved" class="btn ghost small" type="button" :disabled="agentBusy || configBusy || agentsLoading || !!agentsError || !candidates.length || (valueJob && !agentBinding.agent_ids.length)" @click="saveAgents">{{ agentBusy ? '保存中…' : '保存绑定' }}</button>
+          <p v-if="notice" role="status">{{ notice }}</p>
         </div>
 
         <label class="check-line" :class="{ locked: detail.trading_day_only }">
@@ -429,7 +471,7 @@ watch(() => route.query.code, openRouteTask);
         <p v-if="configError" class="capability-note" role="alert"><span class="pill bad">失败</span>{{ configError }}</p>
       </div>
       <template #footer>
-        <button class="btn primary" type="button" :disabled="configBusy || !canConfigure" @click="saveConfig">保存</button>
+        <button class="btn primary" type="button" :disabled="agentBusy || configBusy || !canConfigure" @click="saveConfig">{{ valueJob ? '保存启停' : '保存' }}</button>
         <button class="btn ghost" type="button" @click="panel = 'detail'">取消</button>
       </template>
     </SideDrawer>

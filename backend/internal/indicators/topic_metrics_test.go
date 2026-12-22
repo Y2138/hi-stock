@@ -280,6 +280,58 @@ func TestComputeTopicMetricsFlatRangeGap(t *testing.T) {
 	}
 }
 
+func TestStrongResistanceConfirmedAndNewHigh(t *testing.T) {
+	bars := flatBars(12, 10, 1, 100)
+	bars[2].High = 15
+	bars[6].High = 12 // 普通区间震荡高点不作目标。
+	bars[8].High = 17
+	bars[11].High = 19
+	for _, tc := range []struct {
+		price, want float64
+		basis, date string
+	}{
+		{10, 15, "前高", "0002"}, {15, 17, "前高", "0008"}, {17, 19, "新高", "0011"}, {19, 0, "", ""}, {math.NaN(), 0, "", ""},
+	} {
+		got, basis, why := StrongResistance(bars, tc.price)
+		if got != tc.want || basis != tc.basis || !contains(why, tc.date) || got == 0 && why != "" {
+			t.Fatalf("%+v: %v %s %s", tc, got, basis, why)
+		}
+	}
+	bars[1] = TopicBar{}
+	if target, _, _ := StrongResistance(bars[:5], 10); target != 0 {
+		t.Fatal("缺少分型左侧确认")
+	}
+}
+
+func TestStrongResistanceVolumeRequiresContinuousEvidence(t *testing.T) {
+	bars := flatBars(27, 10, 1, 100)
+	bars[2].High = 20
+	for i := 20; i <= 22; i++ {
+		bars[i].High = 14
+		bars[i].Low = 12
+		bars[i].Open = 13
+		bars[i].Close = 13
+		bars[i].Volume = 200
+	}
+	bars[22].Close = 14
+	got, basis, why := StrongResistance(bars, 10)
+	if got != 13.11 || basis != "连续放量交易日价格中枢" || !contains(why, "0020") || !contains(why, "0022") || !contains(why, "1.5") {
+		t.Fatalf("%v %s %s", got, basis, why)
+	}
+	for _, i := range []int{12, 21} {
+		old := bars[i]
+		bars[i].Volume = 0
+		if got, _, _ := StrongResistance(bars, 10); got != 20 {
+			t.Fatalf("第 %d 日缺量仍拼出中枢: %v", i, got)
+		}
+		bars[i] = TopicBar{}
+		if got, _, _ := StrongResistance(bars, 10); got != 20 {
+			t.Fatalf("第 %d 日中断仍拼出中枢: %v", i, got)
+		}
+		bars[i] = old
+	}
+}
+
 func TestComputeTopicMetricsPriorHighResistance(t *testing.T) {
 	// 构造：前段抬高到 122 的确认前高，随后回落至现价 100。
 	count := 120

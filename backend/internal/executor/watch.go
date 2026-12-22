@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"hi-stock/backend/internal/httpserver"
 	"hi-stock/backend/internal/scheduler"
@@ -149,7 +150,22 @@ func (w *WatchExecutors) trigger(ctx context.Context, s *scheduler.Scheduler, pa
 	if err != nil {
 		return nil, err
 	}
+	// Acquire before the scheduler records the immutable creation cutoff. A
+	// replay goes through Retry and must not access live sources.
+	var refreshGaps []ResearchDataGap
+	if day == time.Now().In(marketTZ).Format(time.DateOnly) && params["simulation"] != true && params["replay_only"] != true {
+		if ts, e := manualWatchTargets(ctx, w.store, manualRequest{Subject: strconv.FormatInt(item, 10), AgentIDs: ids, Day: day}); e == nil && len(ts) > 0 && ts[0].Code == code {
+			targets := researchTargets(ts)
+			refreshGaps = prepareResearchSources(ctx, w.store, day, ts)
+			refreshGaps = append(refreshGaps, ensurePanelHistory(ctx, w.store, day, targets)...)
+			refreshGaps = append(refreshGaps, prepareOperatingText(ctx, w.store, day, targets)...)
+			refreshGaps = append(refreshGaps, EnsureResearchData(ctx, w.store, day, targets)...)
+		}
+	}
 	input := map[string]any{"target_date": day, "item_id": strconv.FormatInt(item, 10), "instrument_code": code, "agent_ids": ids, "trigger": trigger, "trigger_kind": kind, "question": watchString(params, "question"), "rerun_token": rerun, "scope_key": key, "formal": false, "pipeline_protocol": EvidenceProtocol, "side_effect_policy": "none", "async": async}
+	if len(refreshGaps) > 0 {
+		input["refresh_gaps"] = refreshGaps
+	}
 	result, runErr := s.Trigger(ctx, watchResearchCode, input)
 	runID, _ := result["run_id"].(int64)
 	if runID <= 0 {

@@ -12,6 +12,7 @@ import (
 
 	"hi-stock/backend/internal/httpserver"
 	"hi-stock/backend/internal/indicators"
+	"hi-stock/backend/internal/llm"
 )
 
 const researchInstruction = "只读目标日及此前已有数据；各证据日期独立，财报按数据截至的报告日和报告期双重过滤，估值不得晚于目标日。fundamental_periods[].as_of_date 是数据截至的报告日，即最近一份包含该报告期的财报日期，不是首次披露日（仅最新一期等于实际披露日），不得表述为披露日。画像只在 profile_status=ready 时可作行情截止日的正式阶段；缺失不补零。fundamental为保留的兼容字段（最新一期），仅fundamental_disclosure_verified=true时可作已核实报告日证据；多期财务只收录带真实报告日凭据的记录；累计同比用去年同期绝对值作分母，缺少同期或零基数返回null。估值分位只基于本地正值历史（经验分布<=当前值占比），每项少于60条返回null；不是全历史市场分位。行情与财务缺数需经服务同步，不用联网数字补齐。"
@@ -138,6 +139,21 @@ func (a *API) marketResearch(r *http.Request) (any, error) {
 	olap, err := a.olap()
 	if err != nil {
 		return nil, err
+	}
+	if firstQuery(q, "view") == "financial_panel" {
+		if len(codes) > 5 {
+			return nil, httpserver.BadRequest("财务对照最多5只股票")
+		}
+		day, _ := time.ParseInLocation(time.DateOnly, asOf, shanghaiLocation)
+		cutoff := day.AddDate(0, 0, 1).Add(-time.Nanosecond)
+		if now := time.Now(); now.Before(cutoff) {
+			cutoff = now
+		}
+		result, err := llm.FinancialPanel(r.Context(), olap, llm.ToolScope{TradeDate: asOf, CutoffAt: cutoff, AuthorizedCodes: codes}, codes)
+		if ev, ok := result.(llm.EvidenceResult); ok {
+			return ev.Payload, err
+		}
+		return result, err
 	}
 	items := make([]any, 0, len(codes))
 	for _, code := range codes {
@@ -513,7 +529,7 @@ func (a *API) researchLatestValuation(
 		SELECT CAST(as_of_date AS VARCHAR), pe_ttm, pb, ps_ttm, dividend_yield, market_cap, source
 		  FROM valuation_snapshot
 		 WHERE instrument_id = ? AND as_of_date <= ?::DATE
-		 ORDER BY as_of_date DESC, id DESC LIMIT 1`, instrumentID, asOf)
+		 ORDER BY as_of_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1`, instrumentID, asOf)
 	var item valuationRecord
 	var asOfDate, source sql.NullString
 	var pe, pb, ps, dividend, cap sql.NullFloat64
@@ -613,7 +629,8 @@ func (a *API) researchValuationHistory(
 		SELECT CAST(as_of_date AS VARCHAR), pe_ttm, pb, source
 		  FROM valuation_snapshot
 		 WHERE instrument_id = ? AND as_of_date <= ?::DATE
-		 ORDER BY as_of_date, id`, instrumentID, asOf)
+		 QUALIFY row_number() OVER (PARTITION BY as_of_date ORDER BY created_at DESC NULLS LAST, id DESC)=1
+		 ORDER BY as_of_date`, instrumentID, asOf)
 	if err != nil {
 		return nil, err
 	}

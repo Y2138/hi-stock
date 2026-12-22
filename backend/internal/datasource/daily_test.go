@@ -9,6 +9,31 @@ import (
 	"time"
 )
 
+func TestAllASnapshot(t *testing.T) {
+	const day = "2026-12-14"
+	now := time.Date(2026, 12, 14, 14, 7, 0, 0, shanghaiLoc)
+	row := map[string]any{"thscode": "600001.sh", "open_price": 9, "high_price": 11, "low_price": 8, "last_price": 10, "prev_price": 9}
+	for _, tc := range []struct {
+		total int
+		rows  []any
+		valid bool
+	}{
+		{1, []any{row}, true}, {2, []any{row}, false}, {2, []any{row, row}, false}, {0, nil, false},
+	} {
+		raw, _ := json.Marshal(map[string]any{"timestamp": now.UnixMilli(), "total": tc.total, "item": tc.rows})
+		bars, err := ParseAllASnapshot(raw, day, now)
+		if (err == nil) != tc.valid {
+			t.Fatalf("%v: %v", tc, err)
+		}
+		if tc.valid {
+			b := bars["600001.SH"]
+			if b.BarTime != now.Format(time.RFC3339Nano) || b.Freq != "quote" || b.PrevClose == nil || *b.PrevClose != 9 {
+				t.Fatal(b)
+			}
+		}
+	}
+}
+
 func TestCollectionSnapshotRejectsUnverifiedQuotes(t *testing.T) {
 	const day = "2026-12-08"
 	now := time.Date(2026, 12, 8, 17, 15, 0, 0, shanghaiLoc)

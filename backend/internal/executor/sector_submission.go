@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,11 +33,16 @@ type sectorCandidate struct {
 		Ref   string  `json:"evidence_ref"`
 	} `json:"indicators"`
 	Entry struct {
-		Date         string  `json:"target_date"`
-		Status       string  `json:"status"`
-		Zone         *string `json:"price_zone"`
-		Condition    string  `json:"condition"`
-		Invalidation string  `json:"invalidation"`
+		Date         string   `json:"target_date"`
+		Status       string   `json:"status"`
+		Zone         *string  `json:"price_zone"`
+		Condition    string   `json:"condition"`
+		Invalidation string   `json:"invalidation"`
+		Stop         *float64 `json:"stop_price,omitempty"`
+		Target       *float64 `json:"target_price,omitempty"`
+		Basis        string   `json:"target_basis,omitempty"`
+		Evidence     string   `json:"target_evidence,omitempty"`
+		RiskReward   *float64 `json:"risk_reward,omitempty"`
 	} `json:"entry"`
 }
 type sectorState struct {
@@ -81,28 +88,65 @@ func readSectorState(ctx context.Context, db interface {
 			state.Completed = true
 			state.EmptyReason = val.EmptyReason
 		}
+		// New receipts store the cumulative picks after each accepted batch.
+		// Already published legacy branches remain readable at their original size.
+		if branch.BoardLimit != 0 || branch.StockLimit != 0 {
+			if err := branch.limits().checkCounts(state); err != nil {
+				return sectorState{}, err
+			}
+		}
 	}
 	return state, rows.Err()
 }
 
-var sectorSubmitSpec = llm.ToolSpec{Name: sectorSubmit, Description: "分阶段提交板块、候选和完成回执。", Parameters: sectorSchema(`{
+const sectorCandidateRule = "同一标的只选一个板块。先比较全部候选再择优提交；无合适标的跳过 candidates，在 complete 写明 empty_reason。"
+
+const sectorSubmitSchema = `{
  "type":"object","required":["stage"],"additionalProperties":false,"properties":{
  "stage":{"type":"string","enum":["boards","candidates","complete"]},"empty_reason":{"type":"string"},
  "boards":{"type":"array","items":{"type":"object","required":["board_code","reason","evidence_refs"],"properties":{"board_code":{"type":"string"},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}}}}},
- "candidates":{"type":"array","items":{"type":"object","required":["code","board_code","reason","evidence_refs","indicators","entry"],"properties":{"code":{"type":"string"},"board_code":{"type":"string"},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}},"indicators":{"type":"array","items":{"type":"object","required":["name","value","observed_at","evidence_ref"],"properties":{"name":{"type":"string"},"value":{"type":"string"},"unit":{"type":["string","null"]},"observed_at":{"type":"string"},"evidence_ref":{"type":"string"}}}},"entry":{"type":"object","required":["target_date","status","condition","invalidation"],"properties":{"target_date":{"type":"string"},"status":{"type":"string","enum":["到位","待触发"]},"price_zone":{"type":["string","null"]},"condition":{"type":"string"},"invalidation":{"type":"string"}}}}}}
- }}`)}
+ "candidates":{"type":"array","minItems":1,"items":{"type":"object","required":["code","board_code","reason","evidence_refs","indicators","entry"],"properties":{"code":{"type":"string"},"board_code":{"type":"string"},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}},"indicators":{"type":"array","items":{"type":"object","required":["name","value","observed_at","evidence_ref"],"properties":{"name":{"type":"string"},"value":{"type":"string"},"unit":{"type":["string","null"]},"observed_at":{"type":"string"},"evidence_ref":{"type":"string"}}}},"entry":{"type":"object","required":["target_date","status","condition","invalidation"],"properties":{"target_date":{"type":"string"},"status":{"type":"string","enum":["到位","待触发"]},"price_zone":{"type":["string","null"]},"condition":{"type":"string"},"invalidation":{"type":"string"},"stop_price":{"type":"number","exclusiveMinimum":0},"target_price":{"type":"number","exclusiveMinimum":0},"target_basis":{"type":"string","enum":["前高"]}}}}}}
+ }}`
+
+var sectorSubmitSpec = sectorIdentity{}.submissionSpec(sectorRun{})
+
+func (branch sectorIdentity) submissionSpec(run sectorRun) llm.ToolSpec {
+	limits := branch.limits()
+	spec := llm.ToolSpec{Name: sectorSubmit, Description: "分阶段提交板块、候选和完成回执。" + limits.rule() + sectorCandidateRule, Parameters: sectorSchema(sectorSubmitSchema)}
+	props := spec.Parameters["properties"].(map[string]any)
+	props["boards"].(map[string]any)["maxItems"] = float64(limits.Boards)
+	props["candidates"].(map[string]any)["maxItems"] = float64(limits.Stocks)
+	for _, key := range []string{"candidates", "items", "properties", "entry", "properties"} {
+		props = props[key].(map[string]any)
+	}
+	if run.Live == nil || run.Live.PriceBasis != "" {
+		delete(props, "target_price")
+		delete(props, "target_basis")
+	}
+	if run.Live == nil {
+		delete(props, "stop_price")
+	}
+	return spec
+}
 
 func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIdentity, state *sectorState, visible map[string]bool) llm.RegisteredTool {
-	return llm.RegisteredTool{Spec: sectorSubmitSpec, Version: "v1", Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	spec := sectorSubmitSpec
+	if run.Live != nil || branch.BoardLimit != 0 || branch.StockLimit != 0 {
+		spec = branch.submissionSpec(run)
+	}
+	return llm.RegisteredTool{Spec: spec, Version: "v1", Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var req sectorStageRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, errors.New("SECTOR_STAGE_PAYLOAD: " + err.Error())
 		}
-		value, next, err := validateSectorStage(run, *state, req, visible)
+		if err := validateMarketText(nil, marketJSONString(req)); err != nil {
+			return nil, err
+		}
+		value, next, err := branch.limits().validateStage(run, *state, req, visible)
 		if err != nil {
 			return nil, err
 		}
-		tool := llm.SubmissionTool(store, llm.SubmissionScope{RunID: run.ID, TaskCode: sectorTask, BranchID: branch.Branch, Stage: "sector_" + req.Stage, SchemaVersion: "v1", AgentID: branch.Agent, AgentVersionID: branch.Version, ModelID: branch.Model, Attempt: run.Attempt}, sectorSubmitSpec, func(json.RawMessage) (any, error) { return value, nil })
+		tool := llm.SubmissionTool(store, llm.SubmissionScope{RunID: run.ID, TaskCode: sectorTask, BranchID: branch.Branch, Stage: "sector_" + req.Stage, SchemaVersion: "v1", AgentID: branch.Agent, AgentVersionID: branch.Version, ModelID: branch.Model, Attempt: run.Attempt}, spec, func(json.RawMessage) (any, error) { return value, nil })
 		out, err := tool.Handler(ctx, raw)
 		if err == nil {
 			*state = next
@@ -112,15 +156,36 @@ func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIden
 }
 
 func validateSectorStage(run sectorRun, state sectorState, req sectorStageRequest, visible map[string]bool) (map[string]any, sectorState, error) {
+	return sectorIdentity{}.limits().validateStage(run, state, req, visible)
+}
+
+func (limits sectorLimits) checkCounts(state sectorState) error {
+	if !limits.valid() {
+		return errors.New("SECTOR_LIMITS_INVALID")
+	}
+	if len(state.Boards) > limits.Boards {
+		return fmt.Errorf("SECTOR_BOARD_LIMIT: 已接收板块超过上限 %d 个，不能继续提交", limits.Boards)
+	}
+	if len(state.Candidates) > limits.Stocks {
+		return fmt.Errorf("SECTOR_CANDIDATE_LIMIT: 已接收候选超过上限 %d 只，不能继续提交", limits.Stocks)
+	}
+	return nil
+}
+
+func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req sectorStageRequest, visible map[string]bool) (map[string]any, sectorState, error) {
 	reject := func(code string) (map[string]any, sectorState, error) { return nil, state, errors.New(code) }
 	refsValid := func(refs []string, must string) bool {
 		return len(refs) > 0 && slices.Contains(refs, must) && !slices.ContainsFunc(refs, func(ref string) bool { return !visible[ref] })
 	}
 	day := run.Anchor.Format(time.DateOnly)
+	snapshot := run.snapshot()
 	next := state
 	value := map[string]any{"stage": req.Stage}
 	if state.Completed {
 		return reject("BRANCH_COMPLETED")
+	}
+	if err := limits.checkCounts(state); err != nil {
+		return nil, state, err
 	}
 	if req.Stage != "boards" && state.Boards == nil {
 		return reject("BOARDS_NOT_SUBMITTED")
@@ -130,12 +195,15 @@ func validateSectorStage(run sectorRun, state sectorState, req sectorStageReques
 		if state.Boards != nil {
 			return reject("SUBMISSION_CONFLICT")
 		}
-		if req.Boards == nil || len(req.Candidates) > 0 || (req.EmptyReason != nil && strings.TrimSpace(*req.EmptyReason) != "") || len(req.Boards) > 30 {
-			return reject("SECTOR_STAGE_PAYLOAD: boards stage requires boards array (0-30 items) and no candidates/empty_reason")
+		if req.Boards == nil || len(req.Candidates) > 0 || (req.EmptyReason != nil && strings.TrimSpace(*req.EmptyReason) != "") {
+			return reject("SECTOR_STAGE_PAYLOAD: boards 阶段仅提交 boards 数组，无合适板块提交空数组。")
+		}
+		if len(req.Boards) > limits.Boards {
+			return reject(fmt.Sprintf("SECTOR_BOARD_LIMIT: 本批全部拒绝，本派别最多选 %d 个板块，请择优重新提交。", limits.Boards))
 		}
 		seen := map[string]bool{}
 		for _, b := range req.Boards {
-			if _, ok := run.Boards[b.BoardCode]; !ok || seen[b.BoardCode] || strings.TrimSpace(b.Reason) == "" {
+			if _, ok := run.Boards[b.BoardCode]; !ok || seen[b.BoardCode] || strings.TrimSpace(b.Reason) == "" || snapshot != nil && !snapshot.Eligible[b.BoardCode] {
 				return reject("INVALID_SECTOR_BOARD")
 			}
 			if !refsValid(b.Refs, "sector:"+b.BoardCode+":"+day) {
@@ -147,8 +215,11 @@ func validateSectorStage(run sectorRun, state sectorState, req sectorStageReques
 		value["boards"] = req.Boards
 		value["request"] = map[string]any{"boards": req.Boards}
 	case "candidates":
-		if len(req.Boards) > 0 || len(req.Candidates) < 1 || len(req.Candidates) > 10 || (req.EmptyReason != nil && strings.TrimSpace(*req.EmptyReason) != "") {
-			return reject("SECTOR_STAGE_PAYLOAD: candidates stage requires 1-10 candidates and no boards/empty_reason")
+		if len(req.Boards) > 0 || len(req.Candidates) < 1 || (req.EmptyReason != nil && strings.TrimSpace(*req.EmptyReason) != "") {
+			return reject("SECTOR_STAGE_PAYLOAD: candidates 阶段只提交非空候选列表，不要附带 boards 或 empty_reason。" + sectorCandidateRule)
+		}
+		if len(state.Candidates)+len(req.Candidates) > limits.Stocks {
+			return reject(fmt.Sprintf("SECTOR_CANDIDATE_LIMIT: 本批全部拒绝，本派别跨板块、跨批次最多 %d 只，已接收 %d 只。请在剩余额度内重新择优提交；已满则直接提交 complete。", limits.Stocks, len(state.Candidates)))
 		}
 		merged := slices.Clone(state.Candidates)
 		for _, c := range req.Candidates {
@@ -158,23 +229,65 @@ func validateSectorStage(run sectorRun, state sectorState, req sectorStageReques
 			if run.Boards[c.BoardCode].Members[c.Code] <= 0 {
 				return reject("BOARD_MEMBERSHIP_MISMATCH")
 			}
-			if slices.ContainsFunc(merged, func(p sectorCandidate) bool { return p.Code == c.Code && p.BoardCode == c.BoardCode }) {
-				return reject("CANDIDATE_ALREADY_RECEIVED")
+			if slices.ContainsFunc(merged, func(p sectorCandidate) bool { return p.Code == c.Code }) {
+				return reject("CANDIDATE_ALREADY_RECEIVED: 本批全部拒绝，同一标的不可跨板块或跨批次重复提交。")
 			}
 			if strings.TrimSpace(c.Reason) == "" || len(c.Indicators) == 0 || (c.Entry.Status != "到位" && c.Entry.Status != "待触发") {
 				return reject("CANDIDATE_INCOMPLETE")
 			}
 			ref := "market_bar:" + c.Code + ":" + day
+			c.Entry.Evidence, c.Entry.RiskReward = "", nil
+			if run.Daily != nil && (!run.Daily.Eligible[c.BoardCode] || run.Daily.Stocks[c.Code].Ref != ref) {
+				return reject("SECTOR_QUOTE_MISSING")
+			}
+			if run.Live != nil {
+				stock, ok := run.Live.Stocks[c.Code]
+				if !ok || !run.Live.Eligible[c.BoardCode] {
+					return reject("SECTOR_QUOTE_MISSING")
+				}
+				ref = stock.Ref
+				if run.Live.PriceBasis != "" {
+					c.Entry.Target, c.Entry.Basis = nil, ""
+					if c.Entry.Stop != nil && !(*c.Entry.Stop > 0 && *c.Entry.Stop < stock.Price) {
+						c.Entry.Stop = nil
+					}
+					if stock.Resistance > stock.Price && stock.Evidence != "" && stock.Basis != "" {
+						c.Entry.Target, c.Entry.Basis, c.Entry.Evidence = &stock.Resistance, stock.Basis, stock.Evidence
+						if c.Entry.Stop != nil {
+							ratio := (stock.Resistance - stock.Price) / (stock.Price - *c.Entry.Stop)
+							c.Entry.RiskReward = &ratio
+						}
+					}
+				} else if c.Entry.Stop != nil || c.Entry.Target != nil || c.Entry.Basis != "" {
+					if c.Entry.Stop == nil || c.Entry.Target == nil || c.Entry.Basis != "前高" || stock.PriorHigh == nil || *stock.PriorHigh != *c.Entry.Target || !(*c.Entry.Stop > 0 && *c.Entry.Stop < stock.Price && *c.Entry.Target > stock.Price) {
+						return reject("ENTRY_RISK_INVALID: 止损、前高目标无可靠依据时请省略 stop_price、target_price、target_basis")
+					}
+				}
+			} else if c.Entry.Stop != nil || c.Entry.Target != nil || c.Entry.Basis != "" {
+				return reject("ENTRY_RISK_INVALID: 请省略盘中专用字段")
+			}
 			for rIdx, r := range c.Refs {
 				c.Refs[rIdx] = strings.TrimPrefix(strings.TrimSpace(r), c.BoardCode+"/")
+				parts := strings.Split(c.Refs[rIdx], ":")
+				if (parts[0] == "fundamental_snapshot" || parts[0] == "valuation_snapshot" || parts[0] == "disclosure" || parts[0] == "research_news") && (len(parts) != 3 || parts[1] != c.Code) {
+					return reject("FINANCE_REFERENCE_OUT_OF_SCOPE")
+				}
 			}
 			if !refsValid(c.Refs, ref) || !visible[c.BoardCode+"/"+ref] {
 				return reject("EVIDENCE_NOT_DELIVERED: expected " + ref)
 			}
+			priceConfirmed := false
 			for idx := range c.Indicators {
 				i := &c.Indicators[idx]
+				if run.Live != nil && i.Name == "最新价" || run.Daily != nil && (i.Name == "收盘价" || i.Name == "收盘") {
+					v, err := strconv.ParseFloat(strings.TrimSpace(i.Value), 64)
+					if err != nil || v != snapshot.Stocks[c.Code].Price {
+						return reject("CANDIDATE_PRICE_INVALID: 请提交冻结 price 原值")
+					}
+					priceConfirmed = true
+				}
 				if strings.TrimSpace(i.At) == "" || strings.TrimSpace(i.At) == day {
-					i.At = run.Anchor.Format(time.RFC3339)
+					i.At = run.Anchor.Format(time.RFC3339Nano)
 				}
 				i.Ref = strings.TrimPrefix(strings.TrimSpace(i.Ref), c.BoardCode+"/")
 				if i.Ref == "" {
@@ -182,8 +295,11 @@ func validateSectorStage(run sectorRun, state sectorState, req sectorStageReques
 				}
 				stamp, err := time.Parse(time.RFC3339, i.At)
 				if strings.TrimSpace(i.Name) == "" || strings.TrimSpace(i.Value) == "" || err != nil || !stamp.Equal(run.Anchor) || i.Ref != ref {
-					return reject("CANDIDATE_INDICATOR_INVALID: observed_at must be " + run.Anchor.Format(time.RFC3339) + " and evidence_ref must be " + ref)
+					return reject("CANDIDATE_INDICATOR_INVALID: observed_at must be " + run.Anchor.Format(time.RFC3339Nano) + " and evidence_ref must be " + ref)
 				}
+			}
+			if snapshot != nil && !priceConfirmed {
+				return reject("CANDIDATE_PRICE_INVALID: 请提供与冻结 price 相同的盘中最新价或盘后收盘价指标")
 			}
 			if c.Entry.Date != run.ForDate {
 				return reject("TARGET_DATE_MISMATCH")

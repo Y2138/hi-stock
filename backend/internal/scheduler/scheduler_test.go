@@ -36,6 +36,50 @@ func TestCronScheduleMatches(t *testing.T) {
 	}
 }
 
+func TestValueResearchTrialSingleFlight(t *testing.T) {
+	ctx := t.Context()
+	store, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.OLTP.Exec(ctx, `INSERT INTO job_definition(code, job_type, enabled) VALUES (?, 'analysis', 0)`, ValueResearchJobCode); err != nil {
+		t.Fatal(err)
+	}
+	s := New(store)
+	defer s.Stop()
+	release := make(chan struct{})
+	defer close(release)
+	s.Register(ValueResearchJobCode, func(_ context.Context, _ int64, input map[string]any) (string, error) {
+		if input["formal"] != false || input["side_effect_policy"] != "none" || input["trigger_kind"] != "manual" {
+			t.Error(input)
+		}
+		<-release
+		return "", nil
+	})
+	for _, input := range []map[string]any{{"trigger_kind": "cron"}, {"target_date": "2000-01-01"}, {"formal": true}, {"side_effect_policy": "full"}, {"scope_key": "other"}, {"agents": []int{1}}, {"planned": "true"}, {"planned": true}, {"value_presets": []string{"A股-价值派"}}, {"value_planned": true}} {
+		input["async"] = true
+		if _, err := s.Trigger(ctx, ValueResearchJobCode, input); err == nil {
+			t.Fatal(input)
+		}
+	}
+	first, err := s.Trigger(ctx, ValueResearchJobCode, map[string]any{"async": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.Trigger(ctx, ValueResearchJobCode, map[string]any{"async": true, "formal": false, "scope_key": "global"})
+	if err != nil || second["reused"] != true || first["run_id"] != second["run_id"] {
+		t.Fatal(first, second, err)
+	}
+	var n int
+	if err := store.OLTP.Reader.QueryRow(`SELECT count(*) FROM job_run WHERE formal=0 AND trigger_kind='manual' AND side_effect_policy='none' AND target_date=? AND session_phase IN ('intraday','postclose') AND pipeline_protocol=?`, time.Now().In(s.loc).Format(time.DateOnly), EvidenceProtocol).Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if _, err := s.Retry(ctx, ValueResearchJobCode, first["run_id"].(int64)); !errors.Is(err, ErrRunNotRetryable) {
+		t.Fatal(err)
+	}
+}
+
 func TestSchedulerTriggerAndRecord(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, t.TempDir())

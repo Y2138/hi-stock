@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 工作台外壳：hi-stock 2.0 交易席驾驶舱骨架（DESIGN.md · 方向 C）。
 // 左侧 206px 模块化导航 + 顶部状态条 + 流式业务主区；明暗双主题只切 data-theme，不重建组件。
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { shanghaiClock, sessionOfClock } from "./utils/analysis-format";
 import { RouterView, useRoute } from "vue-router";
 import MarketDrawerHost from "./components/MarketDrawerHost.vue";
 import TaskRunDrawerHost from "./components/TaskRunDrawerHost.vue";
@@ -11,7 +12,9 @@ type Theme = "dark" | "light";
 const route = useRoute();
 const menuOpen = ref(false);
 const theme = ref<Theme>("light");
-const today = ref(shanghaiToday());
+const clock = ref(shanghaiClock());
+const today = computed(() => clock.value.date);
+let clockTimer: number;
 
 /** 侧栏三段分组：工作区 / 市场数据 / 控制面。未接入的模块按设计保留为规划态。 */
 const groups = [
@@ -21,7 +24,9 @@ const groups = [
       { to: "/", label: "首页驾驶舱" },
       { to: "/expectation", label: "大盘结论" },
       { to: "/sectors", label: "板块分析" },
+      { to: "/value", label: "价值研究" },
       { to: "/pool", label: "关注池" },
+      { to: "/entry", label: "买点检查" },
       { to: "/watch", label: "自选研究" },
       { to: "/topics", label: "主题研究" },
     ],
@@ -46,10 +51,6 @@ const groups = [
   },
 ] as const;
 
-function shanghaiToday(): string {
-  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(new Date());
-}
-
 function weekdayOf(date: string): string {
   const at = new Date(`${date}T12:00:00+08:00`);
   return Number.isFinite(at.getTime())
@@ -58,16 +59,7 @@ function weekdayOf(date: string): string {
 }
 
 /** 交易状态只按本机时钟给出粗粒度提示，不替代交易日历与行情时点。 */
-const sessionLabel = computed(() => {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).formatToParts(new Date());
-  const pick = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0);
-  const minutes = pick("hour") * 60 + pick("minute");
-  if (minutes >= 9 * 60 + 30 && minutes <= 11 * 60 + 30) return "交易中";
-  if (minutes >= 13 * 60 && minutes <= 15 * 60) return "交易中";
-  return "已收盘";
-});
+const sessionLabel = computed(() => sessionOfClock(clock.value));
 
 function applyTheme(next: Theme): void {
   theme.value = next;
@@ -90,13 +82,14 @@ onMounted(() => {
   applyTheme(saved === "dark" || saved === "light"
     ? saved
     : window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-  today.value = shanghaiToday();
+  clockTimer = window.setInterval(() => { clock.value = shanghaiClock(); }, 10000);
   void nextTick(() => document.querySelector<HTMLElement>("a.side-link.router-link-active")?.scrollIntoView({ block: "nearest" }));
 });
+onUnmounted(() => window.clearInterval(clockTimer));
 
 watch(() => route.path, () => {
   menuOpen.value = false;
-  today.value = shanghaiToday();
+  clock.value = shanghaiClock();
 });
 </script>
 

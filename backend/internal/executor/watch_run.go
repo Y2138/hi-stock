@@ -24,16 +24,17 @@ type watchArtifact struct {
 	Slots       map[string]watchSlot `json:"slots"`
 }
 type watchSlot struct {
-	AgentID   string          `json:"agent_id"`
-	VersionID string          `json:"agent_version_id"`
-	Version   int             `json:"version_no"`
-	Status    string          `json:"status"`
-	Attempts  int             `json:"attempts"`
-	Updated   time.Time       `json:"updated_at"`
-	Output    *watchOutput    `json:"output"`
-	Error     *string         `json:"error"`
-	Model     json.RawMessage `json:"model"`
-	Workflow  string          `json:"workflow,omitempty"`
+	RefreshGaps []string        `json:"refresh_gaps,omitempty"`
+	AgentID     string          `json:"agent_id"`
+	VersionID   string          `json:"agent_version_id"`
+	Version     int             `json:"version_no"`
+	Status      string          `json:"status"`
+	Attempts    int             `json:"attempts"`
+	Updated     time.Time       `json:"updated_at"`
+	Output      *watchOutput    `json:"output"`
+	Error       *string         `json:"error"`
+	Model       json.RawMessage `json:"model"`
+	Workflow    string          `json:"workflow,omitempty"`
 }
 
 func (w *WatchExecutors) findWatch(ctx context.Context, day, key string) (int64, error) {
@@ -205,6 +206,12 @@ func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[st
 			return "", errors.New("可信交易日历不可用")
 		}
 		a.PreviousDay = prev.String
+		var refreshGaps []ResearchDataGap
+		if input["refresh_gaps"] != nil {
+			if err := json.Unmarshal(agentTaskJSON(input["refresh_gaps"]), &refreshGaps); err != nil {
+				return "", err
+			}
+		}
 		err = w.store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
 			for _, id := range ids {
 				v, e := helper.resolveAgentTaskVersion(ctx, tx, id, jobID)
@@ -215,6 +222,7 @@ func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[st
 					s.Error = &msg
 				} else {
 					versions[id] = v
+					s.RefreshGaps = researchGapReasons(code, v.tools, refreshGaps)
 				}
 				a.Slots[id] = s
 			}
@@ -243,6 +251,11 @@ func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[st
 		out := append([]string{}, baseGaps...)
 		for _, k := range slices.Sorted(maps.Keys(a.Slots)) {
 			s := a.Slots[k]
+			for _, g := range s.RefreshGaps {
+				if !slices.Contains(out, g) {
+					out = append(out, g)
+				}
+			}
 			if s.Output != nil {
 				for _, g := range s.Output.Gaps {
 					if !slices.Contains(out, g) {

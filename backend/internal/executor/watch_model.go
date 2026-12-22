@@ -79,6 +79,11 @@ func (w *WatchExecutors) watchTools(day, code string, cutoff time.Time, grants [
 			if err = rows.Err(); err != nil {
 				return nil, err
 			}
+			if len(data.Rows) > 0 {
+				if gap := financeAgeGap(grant, data.Rows[0], day, cutoff); gap != "" {
+					data.Gaps = append(data.Gaps, gap)
+				}
+			}
 			if len(data.Rows) == 0 {
 				data.Gaps = append(data.Gaps, description+"：可信截止前无数据")
 				maxAsOf, maxAvailable = cutoff, cutoff
@@ -92,14 +97,18 @@ func (w *WatchExecutors) watchTools(day, code string, cutoff time.Time, grants [
 	}
 	add("read_instrument_bars", "本标的最近 120 条目标日及以前日线", "market_bar", "market", `SELECT concat('bar:',i.code,':',b.bar_date,':',COALESCE(b.adjustment,'')) AS ref,b.bar_time AS as_of,b.fetched_at AS available_at,CAST(b.bar_date AS VARCHAR) AS trade_date,b.open,b.high,b.low,b.close,b.prev_close,b.volume,b.volume_unit,b.turnover,b.adjustment,b.channel FROM market_bar b JOIN market_instrument i ON i.id=b.instrument_id WHERE i.code=? AND b.freq='day' AND b.bar_date<=?::DATE AND b.bar_time<=? AND b.fetched_at<=? AND b.fetched_at>=b.bar_time AND b.close>0 QUALIFY row_number() OVER(PARTITION BY b.bar_date,b.adjustment ORDER BY b.fetched_at DESC,b.bar_time DESC,b.channel)=1 ORDER BY b.bar_date DESC,b.adjustment LIMIT 120`, code, day, cutoff, cutoff)
 	add("read_watch_intraday", "本标的目标日 30/60 分钟行情", "market_bar", "market", `SELECT concat('intraday:',i.code,':',b.freq,':',b.bar_time) AS ref,b.bar_time AS as_of,b.fetched_at AS available_at,b.freq,b.open,b.high,b.low,b.close,b.volume,b.volume_unit,b.turnover,b.adjustment,b.channel FROM market_bar b JOIN market_instrument i ON i.id=b.instrument_id WHERE i.code=? AND b.freq IN ('30m','60m') AND b.bar_date=?::DATE AND b.bar_time<=? AND b.fetched_at<=? AND b.fetched_at>=b.bar_time AND b.close>0 QUALIFY row_number() OVER(PARTITION BY b.bar_time,b.freq ORDER BY b.fetched_at DESC,b.channel)=1 ORDER BY b.bar_time DESC,b.freq LIMIT 32`, code, day, cutoff, cutoff)
-	valuationGrant := "valuation"
-	if !slices.Contains(grants, valuationGrant) {
-		valuationGrant = "financial"
-	}
-	add("read_watch_valuation", "本标的估值及其独立时点", "valuation_snapshot", valuationGrant, `SELECT concat('valuation:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,v.pe_ttm,v.pb,v.ps_ttm,v.dividend_yield,v.market_cap,v.source FROM valuation_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.created_at<=? ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC LIMIT 6`, code, day, cutoff)
-	add("read_watch_financials", "本标的财报及其公开/入库时点", "fundamental_snapshot", "financial", `SELECT concat('financial:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,CAST(v.report_period AS VARCHAR) AS report_period,v.revenue,v.net_profit,v.operating_cashflow,v.roe,v.gross_margin,v.debt_ratio,v.source FROM fundamental_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.report_period<=?::DATE AND v.created_at<=? QUALIFY row_number() OVER(PARTITION BY v.report_period ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC)=1 ORDER BY v.report_period DESC LIMIT 8`, code, day, day, cutoff)
+	add("read_watch_valuation", "本标的估值及其独立时点", "valuation_snapshot", "valuation", `SELECT concat('valuation:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,v.pe_ttm,v.pb,v.ps_ttm,v.dividend_yield,v.market_cap,v.source FROM valuation_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.created_at<=? AND v.created_at>=(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') QUALIFY row_number() OVER(PARTITION BY v.as_of_date ORDER BY v.created_at DESC,v.id DESC)=1 ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC LIMIT 6`, code, day, cutoff)
+	add("read_watch_financials", "本标的财报及其公开/入库时点", "fundamental_snapshot", "financial", `SELECT concat('financial:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,CAST(v.report_period AS VARCHAR) AS report_period,v.revenue,v.net_profit,v.operating_cashflow,v.roe,v.gross_margin,v.debt_ratio,v.source FROM fundamental_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.report_period<=?::DATE AND v.report_period<=v.as_of_date AND v.created_at<=? AND v.created_at>=(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') QUALIFY row_number() OVER(PARTITION BY v.report_period ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC)=1 ORDER BY v.report_period DESC LIMIT 8`, code, day, day, cutoff)
 	add("read_watch_industry", "本标的目标日有效行业及当日日线", "market_bar+market_board_membership", "board", `SELECT concat('industry:',board.code,':',b.bar_date) AS ref,b.bar_time AS as_of,greatest(b.fetched_at,m.created_at) AS available_at,board.code,board.name,b.close,b.prev_close,b.turnover,b.adjustment,b.channel FROM market_board_membership m JOIN market_instrument i ON i.id=m.member_instrument_id JOIN market_instrument board ON board.id=m.board_instrument_id JOIN market_bar b ON b.instrument_id=board.id WHERE i.code=? AND board.kind='industry' AND b.freq='day' AND b.bar_date=?::DATE AND m.effective_from<=b.bar_date AND (m.effective_to IS NULL OR m.effective_to>b.bar_date) AND b.bar_time<=? AND b.fetched_at<=? AND b.fetched_at>=b.bar_time AND m.created_at<=? QUALIFY row_number() OVER(PARTITION BY board.code ORDER BY b.fetched_at DESC,b.channel)=1 ORDER BY board.code LIMIT 12`, code, day, cutoff, cutoff, cutoff)
-	return tools
+	if slices.Contains(grants, "financial") {
+		tools = append(tools, llm.RegisteredTool{Version: "read_watch_panel@v1", Spec: llm.ToolSpec{Name: "read_watch_panel", Description: "本标的多年财务、单季和营运余额同比相对营收增速差（百分点），结合经营事实解释，不作自动判定", Parameters: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			if string(raw) != "{}" {
+				return nil, errors.New("this scoped tool takes no arguments")
+			}
+			return stockPanel(ctx, w.store, day, code, cutoff)
+		}})
+	}
+	return append(tools, researchSourceTools(w.store, day, cutoff, cutoff, grants, func(stock string) bool { return stock == code })...)
 }
 
 func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int, day, previousDay, code, key string, cutoff time.Time, replay bool, question *string, v agentTaskVersion) (*watchOutput, string) {
@@ -164,6 +173,9 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 		if d.Decode(&out) != nil || d.Decode(new(any)) != io.EOF || strings.TrimSpace(out.Summary) == "" || strings.TrimSpace(out.Invalidation) == "" || len(out.Points) == 0 || len(out.Evidence) == 0 || out.Counter == nil || out.Gaps == nil {
 			return nil, errors.New("watch submission incomplete")
 		}
+		if err := validateMarketText(nil, marketJSONString(out)); err != nil {
+			return nil, err
+		}
 		if len(out.Summary) > 12000 || len(out.Invalidation) > 12000 {
 			return nil, errors.New("watch submission too large")
 		}
@@ -190,6 +202,10 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 	prompt := fmt.Sprintf("研究自选标的 %s，目标交易日 %s，可信截止 %s。依据已读本地行情，并按授权查阅日内量价、行业、估值、财报。先回答问题，再根据行情位置、强压力与风险写结论及失效条件，区分判断和已核事实；别将不同复权基准混用。不可补造缺项、新闻、数值或来源。最后调用 %s；evidence 只填写已经看到的精确 ref。\n研究问题：%s\n已知缺项：%s\n本地行情：%s", code, day, cutoff.Format(time.RFC3339Nano), watchSubmit, agentTaskJSON(question), strings.Join(standardGaps, "；"), raw)
 	if experience != "" {
 		prompt += "\n\n" + experience + "\n需要更多历史规则时可调用 search_experiences；经验只作参考，与本轮可信行情冲突时以行情为准并写明失效条件。"
+	}
+	ctx, err = BranchUsage(ctx, id, fmt.Sprintf("%s_%s", v.id, code), attempt, v.modelID)
+	if err != nil {
+		return nil, "模型用量计量不可用"
 	}
 	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(v.prompt+"\n\n"+v.workflow), prompt, tools, llm.LoopOptions{RequiredSubmission: watchSubmit, SubmissionComplete: func() bool { return accepted != nil }, BeforeModel: func(ctx context.Context) (func(), error) {
 		for r := range pending {

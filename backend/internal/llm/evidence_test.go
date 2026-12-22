@@ -97,6 +97,27 @@ func TestEvidenceReadThrough(t *testing.T) {
 	}
 }
 
+func TestReplayProjectsOnlyBoundFrozenInput(t *testing.T) {
+	store, scope, exec := newEvidenceTestStore(t)
+	exec(`UPDATE job_run SET evidence_replay_only=1 WHERE id=1`)
+	calls := 0
+	tool := RegisteredTool{Spec: ToolSpec{Name: "members"}, Version: "v1", FrozenProjection: true, Handler: func(context.Context, json.RawMessage) (any, error) {
+		calls++
+		return EvidenceResult{AsOf: scope.AnchorAt, AvailableAt: scope.CutoffAt, DataKind: "quote", Source: "frozen", DataVersion: "v1", Payload: []int{1}}, nil
+	}}
+	read := EvidenceHook(store, scope, "")
+	args := json.RawMessage(`{"page":2}`)
+	if _, err := read(context.Background(), tool, args); !errors.Is(err, evidenceError("EVIDENCE_NOT_FOUND")) || calls != 0 {
+		t.Fatalf("unbound projection: calls=%d err=%v", calls, err)
+	}
+	exec(`UPDATE job_run SET evidence_scope_key=?, evidence_anchor_at=?, evidence_cutoff_at=? WHERE id=1`, scope.ScopeKey, evidenceTime(scope.AnchorAt), evidenceTime(scope.CutoffAt))
+	for range 2 {
+		if _, err := read(context.Background(), tool, args); err != nil || calls != 1 {
+			t.Fatalf("frozen projection: calls=%d err=%v", calls, err)
+		}
+	}
+}
+
 func TestEvidenceRejectsUnboundFactsAndRollsBackOnAuditFailure(t *testing.T) {
 	store, scope, exec := newEvidenceTestStore(t)
 	ctx := context.Background()
@@ -115,6 +136,9 @@ func TestEvidenceRejectsUnboundFactsAndRollsBackOnAuditFailure(t *testing.T) {
 		{mismatched, nil, "CROSS_SECTION_MISMATCH"},
 		{valid.Payload, nil, "EVIDENCE_PROVENANCE_REQUIRED"},
 		{nil, errors.New("private driver failure"), "TOOL_READ_FAILED"},
+		{nil, NoQualifiedData, "NO_QUALIFIED_DATA"},
+		{nil, OutsideScope, "OUT_OF_SCOPE"},
+		{nil, context.DeadlineExceeded, "TOOL_TIMEOUT"},
 	} {
 		tool.Handler = func(context.Context, json.RawMessage) (any, error) { return tc.result, tc.err }
 		if out, err := invoke(ctx, tool, json.RawMessage(`{}`)); out != nil || !errors.Is(err, tc.want) {

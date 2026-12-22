@@ -68,29 +68,17 @@ let clockTimer: ReturnType<typeof setInterval> | null = null;
 
 const nowClock = computed(() => shanghaiClock(new Date(clockTick.value)));
 const isTodaySelected = computed(() => !props.date || props.date === nowClock.value.date);
-const isFutureSelected = computed(() => Boolean(props.date) && props.date > nowClock.value.date);
 const isIntradayWindow = computed(() =>
   isTodaySelected.value
   && nowClock.value.isWeekday
   && nowClock.value.minutes >= 9 * 60 + 30
-  && nowClock.value.minutes <= 15 * 60,
+  && nowClock.value.minutes < 15 * 60,
 );
-const canPostcloseRerun = computed(() => {
-  if (isFutureSelected.value) return false;
-  if (isTodaySelected.value && nowClock.value.minutes < 15 * 60) return false;
-  return true;
-});
 const intradayDisabledReason = computed(() => {
   if (!canWrite.value) return writeReason.value || "当前实例为只读，不能触发分析";
   if (!isTodaySelected.value) return "仅当日交易时段可发起盘中实时分析";
   if (!nowClock.value.isWeekday) return "非交易日不能发起盘中实时分析";
   if (!isIntradayWindow.value) return "当前不在交易时段（09:30–15:00），请改用盘后补跑";
-  return "";
-});
-const postcloseDisabledReason = computed(() => {
-  if (!canWrite.value) return writeReason.value || "当前实例为只读，不能触发分析";
-  if (isFutureSelected.value) return "所选日期尚未到达，不能发起补跑";
-  if (isTodaySelected.value && nowClock.value.minutes < 15 * 60) return "当日 15:00 收盘后可发起盘后补跑";
   return "";
 });
 const activeRunId = computed(() => props.selected || detail.value?.run.run_id || "");
@@ -149,10 +137,13 @@ function clockOf(iso: string): string {
     timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).format(date);
 }
-const label = (point: AnalysisTimePoint): string =>
-  `${clockOf(point.analysis_at)} · ${phaseLabels[point.session_phase ?? ""] ?? "分析"}${point.formal ? " · 正式" : ""}`;
+const label = (point: AnalysisTimePoint): string => {
+  const day = shanghaiClock(new Date(point.analysis_at)).date;
+  const prefix = day !== props.date ? `${day.slice(5)} ` : '';
+  return `${prefix}${clockOf(point.analysis_at)} · ${phaseLabels[point.session_phase ?? ""] ?? "分析"}${point.formal && point.published ? " · 正式" : ""}`;
+};
 
-async function load(): Promise<void> {
+async function load(listOnly = false): Promise<void> {
   if (props.domain === "market") return;
   if (!props.date) return;
   const token = ++requestSeq;
@@ -169,6 +160,7 @@ async function load(): Promise<void> {
     return;
   }
   items.value = result.data.items;
+  if (listOnly) { loading.value = false; return; }
   // 地址里指定的 run 优先：刷新后必须保持同一条，不被默认时点顶掉
   const fromRoute = typeof route.query.run === "string" ? route.query.run : undefined;
   const wanted = [props.selected, fromRoute].find((id) => id && items.value.some((item) => item.run_id === id));
@@ -181,7 +173,7 @@ async function load(): Promise<void> {
 async function select(runId: string, options: { syncRoute?: boolean; user?: boolean } = {}): Promise<void> {
   const token = ++requestSeq;
   emit("select", runId, { user: options.user !== false });
-  if (props.domain === "market") return;
+  if (props.domain === "market" || !props.showSnapshot) return;
   // 地址由父页统一维护（单一选择源）：这里只上报选中的运行，不改路由
   openPart.value = null;
   const result = await apiClient.get<RunDetail>(`/api/workbench/analysis/${props.domain}/runs/${runId}`);
@@ -261,6 +253,17 @@ function startFollow(runId: string): void {
   followTimer = setInterval(() => { void followTick(runId); }, 6000);
 }
 
+function followAccepted(id: string) {
+  // 板块页本身会跟随原号逐派刷新；此处只同步时点条，不另起轮询或重选默认运行。
+  if (props.domain === "sector") {
+    emit("select", id, { user: true });
+    void load(true);
+    return;
+  }
+  void select(id, { user: false });
+  startFollow(id);
+}
+
 async function trigger(mode: "intraday" | "postclose_rerun"): Promise<void> {
   notice.value = "";
   const result = await apiClient.post<{ run_id: string; analysis_at: string; session_phase: string }>(
@@ -276,8 +279,7 @@ async function trigger(mode: "intraday" | "postclose_rerun"): Promise<void> {
         : "同任务同范围已有在途运行，先看那条";
       // 回到同一条在途 run：直接跟随，不再新建
       if (typeof active === "string" || typeof active === "number") {
-        await select(String(active), { user: false });
-        startFollow(String(active));
+        followAccepted(String(active));
       }
       return;
     }
@@ -286,9 +288,8 @@ async function trigger(mode: "intraday" | "postclose_rerun"): Promise<void> {
       : result.message;
     return;
   }
-  notice.value = `已受理（运行 #${result.data.run_id}），时点以冻结为准`;
-  await select(result.data.run_id, { user: false });
-  startFollow(result.data.run_id);
+  notice.value = `已受理（运行 #${result.data.run_id}），行情以报告截至时间为准`;
+  followAccepted(String(result.data.run_id));
   // 不再 load()：重新拉目录会把选中退回默认时点，导致完成时判定"用户已换走"而不切换
 }
 
@@ -371,7 +372,7 @@ defineExpose({ reload: load, current: () => detail.value });
     </div>
     <p v-else-if="!loading" class="muted">该日还没有分析时点。</p>
 
-    <div class="points-actions">
+    <div v-if="isIntradayWindow || snapshotAvailable" class="points-actions">
       <button type="button" class="btn" :class="{ primary: isIntradayWindow }"
               :disabled="!canWrite || !isIntradayWindow" :title="intradayDisabledReason"
               :aria-disabled="!canWrite || !isIntradayWindow" data-testid="trigger-intraday"
@@ -382,12 +383,14 @@ defineExpose({ reload: load, current: () => detail.value });
       </button>
       <label class="muted force-toggle" :class="{ muted: !isIntradayWindow }"
              :title="isIntradayWindow ? '跳过盘中短缓存，重新拉取最新行情' : '仅盘中实时分析生效'">
-        <UiCheckbox v-model="forceRefresh" :disabled="!canWrite || !isIntradayWindow" data-testid="force-refresh" />
+        <UiCheckbox v-model="forceRefresh" aria-label="强制刷新行情" :disabled="!canWrite || !isIntradayWindow" data-testid="force-refresh" />
         强制刷新行情
       </label>
     </div>
-    <p v-if="!isIntradayWindow && canWrite && isTodaySelected" class="muted phase-hint">
-      当前已收盘（仅交易日 09:30–15:00 支持盘中实时分析），如需重算盘后任务请前往「定时任务」触发。
+    <p v-if="isIntradayWindow && nowClock.minutes >= 690 && nowClock.minutes < 780" class="muted phase-hint">
+      {{ domain === 'sector'
+        ? '午休仅接受可核实的 11:30 板块和个股行情。若取不到，请在 13:00 复市后重试；不以午休刷新时间或昨收替代。'
+        : '午休指数按截至 11:30 的已完成分时分析。若缺少同时点的全市场行情，不判断市场广度。' }}
     </p>
     <p v-if="notice" class="muted" role="status">{{ notice }}</p>
     <p v-if="followNote" class="muted" role="status" data-testid="follow-note">{{ followNote }}</p>

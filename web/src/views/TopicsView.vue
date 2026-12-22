@@ -1,8 +1,9 @@
 <script setup lang="ts">
 // 主题研究（/topics）：商品与行业双维度的盘后研究结论页。
 // 口径见 specs/主题研究/评审说明.md 第 5 节：顶部当日汇总简报条 → 主题切换栏 + 操作区 → 主区上栏双图 → 下栏结论表，点行开三层抽屉。
-// 只读展示已落库结论与本地行情；唯一写操作是手动触发主题任务（受理后打开全局执行抽屉）。
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+// 手动分析与下方正式归档分开，不触发正式发布和邮件。
+import { computed, onMounted, ref } from "vue";
+import ManualResearchPanel from "../components/ManualResearchPanel.vue";
 import { useRoute, useRouter } from "vue-router";
 import { apiClient } from "../api/client";
 import SideDrawer from "../components/SideDrawer.vue";
@@ -135,16 +136,6 @@ interface TopicDetailResponse {
   gaps: string[];
 }
 
-interface RunAccept {
-  run_id: string;
-  job_code: string;
-  topic_code: string;
-  date: string;
-  status: string;
-  reused: boolean;
-  run_table: string;
-}
-
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
@@ -174,12 +165,8 @@ const detailLoading = ref(false);
 const detailError = ref<string | null>(null);
 const detail = ref<TopicDetailResponse | null>(null);
 
-const runningCode = ref("");
-const runNotice = ref<{ tone: "ok" | "warn" | "danger"; text: string; runId?: string } | null>(null);
-
 let listSeq = 0;
 let detailSeq = 0;
-let pollingTimer: ReturnType<typeof setInterval> | null = null;
 
 // ---------------------------------------------------------------------------
 // 取数
@@ -247,7 +234,6 @@ function selectTopic(code: string): void {
   if (activeCode.value === code) return;
   activeCode.value = code;
   selectedRow.value = null;
-  runNotice.value = null;
   syncUrlQuery();
   void fetchDetail();
 }
@@ -271,65 +257,6 @@ onMounted(async () => {
   syncUrlQuery();
   await fetchDetail();
 });
-
-onBeforeUnmount(() => stopPolling());
-
-// ---------------------------------------------------------------------------
-// 手动触发
-// ---------------------------------------------------------------------------
-
-/** 受理后在途轮询：主题任务跑完自动重读，用户不必手动刷新。 */
-function startPolling(): void {
-  stopPolling();
-  let ticks = 0;
-  pollingTimer = setInterval(() => {
-    ticks += 1;
-    if (ticks > 60) {
-      stopPolling();
-      return;
-    }
-    void fetchList().then(() => {
-      const stillActive = topics.value.some((item) => isRunActive(item.run_status));
-      if (!stillActive) {
-        stopPolling();
-        runningCode.value = "";
-        void fetchDetail();
-      }
-    });
-  }, 15000);
-}
-
-function stopPolling(): void {
-  if (pollingTimer) clearInterval(pollingTimer);
-  pollingTimer = null;
-}
-
-async function triggerRun(): Promise<void> {
-  const code = activeCode.value;
-  if (!code || runningCode.value) return;
-  runningCode.value = code;
-  runNotice.value = null;
-  const body = pickedDate.value ? { date: pickedDate.value } : {};
-  const res = await apiClient.post<RunAccept>(`/api/workbench/topics/${encodeURIComponent(code)}/run`, body);
-  runningCode.value = "";
-  if (!res.ok) {
-    runNotice.value = {
-      tone: res.code === "EXECUTOR_NOT_CONFIGURED" ? "warn" : "danger",
-      text: `未能受理：${res.message}`,
-    };
-    return;
-  }
-  const runId = String(res.data.run_id || "").trim();
-  runNotice.value = {
-    tone: "ok",
-    text: res.data.reused
-      ? `已复用运行 #${runId}，未重复调用模型`
-      : `已受理运行 #${runId}，后台开始执行`,
-    runId,
-  };
-  startPolling();
-  void fetchList();
-}
 
 function openRun(runId: string | number | null | undefined): void {
   if (!runId) return;
@@ -631,25 +558,11 @@ function openDrawerRun(): void {
           />
           <button v-if="pickedDate" type="button" class="tp-btn" @click="resetToLatest">回到最新</button>
         </div>
-        <button
-          type="button"
-          class="tp-btn tp-btn-primary"
-          :disabled="!activeCode || Boolean(runningCode)"
-          @click="triggerRun"
-        >
-          {{ runningCode ? "提交中…" : "立即研究" }}
-        </button>
       </div>
     </section>
 
-    <!-- 触发结果反馈 -->
-    <div v-if="runNotice" class="tp-notice" :class="`tone-${runNotice.tone}`" role="status">
-      <span class="tp-notice-tag">{{ runNotice.tone === "ok" ? "已受理" : runNotice.tone === "warn" ? "未配置" : "失败" }}</span>
-      <span class="tp-notice-text">{{ runNotice.text }}</span>
-      <button v-if="runNotice.runId" type="button" class="tp-run-link num" @click="openRun(runNotice.runId)">
-        查看执行 #{{ runNotice.runId }}
-      </button>
-    </div>
+    <ManualResearchPanel v-if="activeTopic" kind="topic" :subject="activeTopic.topic_code" :label="`单主题 · ${activeTopic.name}`" />
+    <ManualResearchPanel kind="digest" subject="all" label="全部主题汇总 · 不发邮件" />
 
     <!-- 3. 主区上栏：双图 -->
     <section class="tp-charts">
@@ -698,7 +611,6 @@ function openDrawerRun(): void {
           <p class="tp-state-desc">
             走势取自本地行情库的近 60 个交易日收盘；主题尚未跑出结论或当日标的与行业均无可信日线时为空。
           </p>
-          <button v-if="activeCode" type="button" class="tp-btn" :disabled="Boolean(runningCode)" @click="triggerRun">立即研究</button>
         </div>
       </article>
 
@@ -740,7 +652,6 @@ function openDrawerRun(): void {
         <div v-else class="tp-state">
           <p class="tp-state-title">上线后首次执行将开始累积推荐度曲线</p>
           <p class="tp-state-desc">推荐度由主题研究员按四面证据综合给出，每日一条；历史按交易日自然累积，不导入旧数据。</p>
-          <button v-if="activeCode" type="button" class="tp-btn" :disabled="Boolean(runningCode)" @click="triggerRun">立即研究</button>
         </div>
       </article>
     </section>
@@ -773,12 +684,9 @@ function openDrawerRun(): void {
       <div v-else-if="verdictRows.length === 0" class="tp-state">
         <p class="tp-state-title">该主题{{ detail?.date ? `在 ${detail.date}` : "" }}暂无结论</p>
         <p class="tp-state-desc">
-          主题研究自上线日起自然累积：交易日 20:00 由定时任务跑批产出，也可点「立即研究」手动触发当日研究。
+          正式结论由交易日 20:00 定时任务产出。上方手动研究独立保存，不写入正式记录。
         </p>
         <div class="tp-state-actions">
-          <button v-if="activeCode" type="button" class="tp-btn tp-btn-primary" :disabled="Boolean(runningCode)" @click="triggerRun">
-            {{ runningCode ? "提交中…" : "立即研究" }}
-          </button>
           <button v-if="pickedDate" type="button" class="tp-btn" @click="resetToLatest">回到最新有结论日期</button>
         </div>
       </div>
@@ -1175,26 +1083,6 @@ function openDrawerRun(): void {
 
 .tp-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .tp-date-nav { display: inline-flex; align-items: center; gap: 6px; }
-
-/* ---- 反馈条 ---- */
-.tp-notice {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: var(--hs-radius-inset);
-  border: 1px solid var(--hs-border-subtle);
-  font-size: 12.5px;
-}
-.tp-notice.tone-ok { background: var(--hs-ok-soft); border-color: var(--hs-accent-border); }
-.tp-notice.tone-warn { background: var(--hs-warn-soft); }
-.tp-notice.tone-danger { background: var(--hs-danger-soft); }
-.tp-notice-tag { font-weight: 600; flex: none; }
-.tp-notice.tone-ok .tp-notice-tag { color: var(--hs-status-ok); }
-.tp-notice.tone-warn .tp-notice-tag { color: var(--hs-status-warn); }
-.tp-notice.tone-danger .tp-notice-tag { color: var(--hs-status-danger); }
-.tp-notice-text { color: var(--hs-text-primary); }
 
 /* ---- 3. 双图 ---- */
 .tp-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

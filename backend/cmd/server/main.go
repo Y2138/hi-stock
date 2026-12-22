@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,6 +38,7 @@ func main() {
 	staticDir := flag.String("static", defaultStatic, "built Vue 3 SPA static directory")
 	enableCron := flag.Bool("cron", envBool("WORKBENCH_SCHEDULER", true), "enable background cron scheduler")
 	checkOnly := flag.Bool("check", false, "run storage and static asset preflight check and exit")
+	initOnly := flag.Bool("init-empty", false, "initialize an absent or empty data directory without starting the service")
 	resetTasks := flag.Bool("reset-tasks", false, "clear task run records (job_run, data_job_run, outputs, timeline, readiness, submissions) and restart run numbering at #1, then exit")
 	flag.Parse()
 
@@ -50,6 +52,15 @@ func main() {
 		log.Fatalf("resolve data dir: %v", err)
 	}
 	absStatic, _ := filepath.Abs(*staticDir)
+	if *initOnly {
+		if *checkOnly || *resetTasks {
+			log.Fatal("-init-empty must be used alone")
+		}
+		if err := initEmpty(absData); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *checkOnly {
 		if err := runPreflightCheck(absData, absStatic); err != nil {
@@ -89,7 +100,14 @@ func main() {
 	mux := http.NewServeMux()
 	market.Register(mux, store)
 	watch := executor.NewWatchExecutors(store, sched)
-	workbench.Register(mux, store, executor.WorkbenchTrigger(sched, watch))
+	wb := workbench.Register(mux, store, executor.WorkbenchTrigger(sched, watch))
+	var refresh sync.WaitGroup
+	defer refresh.Wait()
+	wb.OnStockAdded = func(code string) {
+		refresh.Go(func() {
+			executor.RefreshAddedStocks(ctx, store, []string{code})
+		})
+	}
 	tasks := executor.NewAgentTasks(store)
 	defer tasks.Close()
 	opsAPI := ops.Register(mux, store, ops.Hooks{
@@ -117,11 +135,24 @@ func main() {
 	sched.Register("data_value_candidate", executor.NewValueCandidateHandler(store))
 	sched.Register("ops_private_backup", executor.PrivateBackup(opsAPI.ExportVerifiedSnapshot))
 	sched.Register("workbench_memory_cleanup", executor.MemoryCleanup(store))
+	// All admitted scheduler routes share the frozen-attempt meter, including
+	// AgentTasks/daemon and dynamically registered realtime handlers below.
+	sched.WrapHandler(func(handler scheduler.JobHandler) scheduler.JobHandler {
+		return executor.RunUsage(store, handler)
+	})
 	sched.Register("workbench_sector_analysis", executor.NewSectorAnalysisHandler(store))
+	sched.Register(scheduler.ValueResearchJobCode, executor.NewValueResearchHandler(store))
+	if err := scheduler.EnsureEntryCheck(ctx, store); err != nil {
+		log.Fatalf("买点检查任务初始化失败: %v", err)
+	}
+	sched.Register(scheduler.EntryCheckJobCode, executor.NewEntryCheckHandler(store))
 	sched.Register("workbench_pool_review", executor.NewPoolReviewHandler(store))
 	sched.Register("workbench_watch_daily", watch.Daily)
 	sched.Register("workbench_watch_research", watch.Research)
 	sched.Register("workbench_experience_distill", executor.ExperienceDistill(store))
+	if err := executor.RegisterManualResearch(ctx, store, sched); err != nil {
+		log.Fatalf("manual research: %v", err)
+	}
 
 	// 主题研究：2 个内置 Agent 与 6 条任务定义都在每次启动时幂等补齐，
 	// 汇总邮件复用系统已配置的 SMTP 与默认收件人。
@@ -138,7 +169,10 @@ func main() {
 	// The 经验提炼 form needs an enabled definition row before it can feed a
 	// viewpoint; seed it on every boot so both an empty库 and an existing
 	// oltp.db upgrade get it without a manual "register tasks" click.
-	if err := executor.EnsureJobDefinitions(ctx, store, executor.ExperienceDistillSeed()); err != nil {
+	if err := executor.EnsureJobDefinitions(ctx, store, executor.ExperienceDistillSeed(), executor.JobSeed{
+		Code: scheduler.ValueResearchJobCode, Name: "价值研究", JobType: "analysis", Category: "value", TriggerMode: "scheduled",
+		Config: map[string]any{"category": "value"},
+	}); err != nil {
 		log.Printf("seed job definitions failed: %v", err)
 	}
 	marketHandlers := executor.NewMarketAnalysisHandlers(store)
@@ -254,6 +288,21 @@ func runResetTasks(ctx context.Context, absData string) error {
 		"sequence_restart": storage.TaskRunSequenceTables,
 	}
 	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
+func initEmpty(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("数据目录非空，拒绝初始化，请检查路径及原库完整性：%s", dir)
+	}
+	s, err := storage.Open(context.Background(), dir)
+	if err != nil {
+		return err
+	}
+	return s.Close()
 }
 
 func runPreflightCheck(absData, absStatic string) error {

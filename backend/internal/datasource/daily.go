@@ -34,31 +34,56 @@ func (c *HithinkClient) fetchStrictSnapshot(ctx context.Context, codes []string,
 	if err != nil {
 		return nil, err
 	}
+	return parseSnapshotBars(data, day, now.Add(time.Since(started)), closing, false, !stock && !closing)
+}
+
+// ParseAllASnapshot rejects a partial page instead of stitching multiple source times.
+func ParseAllASnapshot(data json.RawMessage, day string, now time.Time) (map[string]BarRecord, error) {
+	return parseSnapshotBars(data, day, now, false, true, false)
+}
+
+func parseSnapshotBars(data json.RawMessage, day string, now time.Time, closing, allA, intradayIndex bool) (map[string]BarRecord, error) {
 	var payload struct {
 		Timestamp any              `json:"timestamp"`
+		Total     int              `json:"total"`
 		Item      []map[string]any `json:"item"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return nil, fmt.Errorf("快照解析: %w", err)
 	}
 	ms, ok := anyFloat(payload.Timestamp)
-	if !ok || ms <= 0 || ms > float64(now.Add(time.Since(started)).UnixMilli()) {
+	if !ok || ms <= 0 || ms > float64(now.UnixMilli()) {
 		return nil, errors.New("快照缺少可信行情时点")
+	}
+	if allA && (payload.Total <= 0 || payload.Total != len(payload.Item)) {
+		return nil, errors.New("全 A 快照为空或被截断")
 	}
 	at := time.UnixMilli(int64(ms)).In(shanghaiLoc)
 	if at.Format(time.DateOnly) != day || (at.Hour() >= 15) != closing {
 		return nil, errors.New("快照不属于目标日指定交易阶段")
 	}
 	out := make(map[string]BarRecord, len(payload.Item))
+	end := time.Date(at.Year(), at.Month(), at.Day(), 11, 30, 0, 0, shanghaiLoc)
+	lunch := intradayIndex && !now.Before(end) && now.Before(end.Add(90*time.Minute))
 	seen := make(map[string]bool, len(payload.Item))
 	for _, row := range payload.Item {
 		code := strings.ToUpper(strings.TrimSpace(anyStr(row["thscode"])))
+		if allA && (seen[code] || !aShareCodeRe.MatchString(code)) {
+			return nil, errors.New("全 A 快照代码重复或无效")
+		}
 		bar, valid := dailyProviderBar(row, day, "last_price", "none")
+		stamp := at
+		if value, present := row["timestamp"]; lunch || (intradayIndex && present) {
+			// A batch clock cannot prove the morning close or freshen a stale row.
+			rowMS, ok := anyFloat(value)
+			stamp = time.UnixMilli(int64(rowMS)).In(shanghaiLoc)
+			valid = valid && ok && rowMS <= ms && stamp.Format(time.DateOnly) == day && (!lunch || rowMS == float64(end.UnixMilli()))
+		}
 		if seen[code] {
 			delete(out, code)
 		} else if valid {
 			if !closing {
-				bar.Freq, bar.BarTime = "quote", at.Format(time.RFC3339Nano)
+				bar.Freq, bar.BarTime = "quote", stamp.Format(time.RFC3339Nano)
 			}
 			out[code] = bar
 		}

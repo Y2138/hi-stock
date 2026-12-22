@@ -32,6 +32,8 @@ type marketRotation struct {
 	Rising     int               `json:"rising"`
 	Leaders    []marketBoardFact `json:"leaders"`
 	Laggards   []marketBoardFact `json:"laggards"`
+
+	Lunch *boardLunchComparison `json:"since_1130,omitempty"`
 }
 
 type marketStructureFact struct {
@@ -211,6 +213,9 @@ func readMarketStructure(ctx context.Context, s *storage.Store, date string, cut
 }
 
 type storedMarketArtifact struct {
+	TargetDate  string                `json:"target_date"`
+	Generator   string                `json:"generator"`
+	Class       string                `json:"artifact_class"`
 	Schema      string                `json:"schema"`
 	Kind        string                `json:"kind"`
 	Formal      bool                  `json:"formal"`
@@ -243,40 +248,6 @@ func readMarketArtifact(s *storage.Store, raw, kind string, cutoff time.Time) (s
 		return result, nil
 	}
 	return a, nil
-}
-
-func readLegacyMarketPrior(ctx context.Context, s *storage.Store, kind, date, forDate string, cutoff time.Time) (marketPrior, error) {
-	code := "market_postclose_expectation"
-	if kind == "preopen" {
-		code = "market_preopen_adjust"
-	}
-	rows, err := s.OLTP.Reader.QueryContext(ctx, `SELECT r.id,COALESCE(r.artifacts,'') FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE d.code=? AND r.target_date=? AND r.status IN ('success','partial') AND COALESCE(r.evidence_replay_only,0)=0 AND julianday(r.created_at)<=julianday(?) ORDER BY r.id DESC`, code, date, cutoff.Format(time.RFC3339Nano))
-	if err != nil {
-		return marketPrior{}, err
-	}
-	defer rows.Close()
-	var out marketPrior
-	var published time.Time
-	for rows.Next() {
-		var id int64
-		var raw string
-		if err = rows.Scan(&id, &raw); err != nil {
-			return out, err
-		}
-		a, err := readMarketArtifact(s, raw, kind, cutoff)
-		if err != nil {
-			return out, err
-		}
-		if a.ForDate != forDate || len(a.Indices) < 2 || a.Indices[0] != '[' {
-			continue
-		}
-		at, _ := time.Parse(time.RFC3339Nano, a.Created)
-		if at.After(published) {
-			published = at
-			out = marketPrior{Ref: fmt.Sprintf("%s:run:%d", kind, id), Kind: kind, Version: a.Version, Indices: a.Indices}
-		}
-	}
-	return out, rows.Err()
 }
 
 func readMarketRecaps(ctx context.Context, s *storage.Store, date string, cutoff time.Time) ([]marketPrior, error) {

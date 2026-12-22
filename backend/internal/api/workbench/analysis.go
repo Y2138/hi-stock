@@ -442,6 +442,8 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 		"run_id": strconvFormat(run.ID), "status": run.Status, "target_date": run.TargetDate,
 		"session_phase":      nilIfEmpty(run.SessionPhase),
 		"analysis_at":        isoOrEmpty(firstNonEmpty(run.AnalysisAt, run.CreatedAt)),
+		"started_at":         nilIfEmpty(isoOrEmpty(run.StartedAt)),
+		"finished_at":        nilIfEmpty(isoOrEmpty(run.FinishedAt)),
 		"side_effect_policy": run.SideEffectPolicy, "formal": run.Formal,
 		"trigger_kind": run.TriggerKind, "scope_key": run.ScopeKey,
 		"data_mode": "snapshot", "gaps": ensureNonNilStrings(run.Gaps),
@@ -451,6 +453,7 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 		if envelope := expectationEnvelope(run.Artifacts); envelope != nil && (run.Status == "success" || run.Status == "partial") {
 			report := cloneMap(envelope)
 			report["run_id"] = strconvFormat(run.ID)
+			w.attachRecapDecisions(ctx, run.ID, report)
 			runView["formal"] = asBool(envelope["formal"])
 			runView["data_mode"] = "legacy"
 			return map[string]any{
@@ -467,6 +470,16 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 	if run.PipelineProtocol == evidenceSchema {
 		runView["data_mode"] = "tool_evidence"
 		if domain == "market" {
+			if result == nil && run.Status == "partial" && (run.Code == "market_preopen_adjust" || run.Code == "market_postclose_expectation") {
+				indices, err := w.marketReceiptPreview(ctx, run)
+				if err != nil {
+					return nil, err
+				}
+				runView["formal"] = false
+				return map[string]any{"run": runView, "unpublished": true, "conclusion": map[string]any{
+					"indices": indices, "index_values": []any{}, "gaps": ensureNonNilStrings(run.Gaps), "as_of": nil, "for_date": nil,
+				}}, nil
+			}
 			recap := asMap(result["recap_json"])
 			gaps := append([]string{}, run.Gaps...)
 			if _, ok := recap["gaps"]; ok {
@@ -491,19 +504,29 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 			}, nil
 		}
 		branches, candidates := w.readAnalysisSectorBranches(ctx, run, true)
+		var review any
+		if domain == "sector" && asMap(run.RunSnapshot["sector_runtime"])["reviewer"] != nil {
+			review = map[string]any{"status": "pending", "items": []any{}, "shortfall": ""}
+			if run.Status == "success" || run.Status == "partial" {
+				if saved := findArtifact(run.Artifacts, branchArtifactKind)["review"]; saved != nil {
+					review = saved
+				}
+			}
+		}
 		sectorGaps := append([]string{}, run.Gaps...)
-		if sectorGaps == nil {
-			sectorGaps = []string{}
+		if isActiveStatus(run.Status) {
+			sectorGaps = uniqueStrings(append(sectorGaps, stringSlice(asMap(run.RunSnapshot["sector_runtime"])["gaps"])...))
 		}
 		return map[string]any{
 			"run":          runView,
 			"branches":     branches,
+			"review":       review,
 			"candidates":   candidates,
 			"market_as_of": nilIfEmpty(run.EvidenceAnchorAt),
 			"for_date":     nilIfEmpty(runSnapshotForDate(run.RunSnapshot)),
 			"adopt":        nil,
 			"error_code":   nil,
-			"gaps":         sectorGaps,
+			"gaps":         ensureNonNilStrings(sectorGaps),
 		}, nil
 	}
 
@@ -535,6 +558,39 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 		out["adopt"] = nil
 	}
 	return out, nil
+}
+
+// Only project accepted receipts belonging to this run's frozen analyst. A
+// preview is never added to the published timeline or formal prior selectors.
+func (w *Workbench) marketReceiptPreview(ctx context.Context, run *jobRun) ([]map[string]any, error) {
+	out := []map[string]any{}
+	agents := asSlice(run.RunSnapshot["agents"])
+	if len(agents) != 1 {
+		return out, nil
+	}
+	a := asMap(agents[0])
+	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `SELECT content FROM task_submission WHERE run_id=? AND task_code=? AND stage='market_conclusion' AND schema_version='submission.v1' AND branch_id=? AND agent_id=? AND agent_version_id=? AND model_id=? ORDER BY id`, run.ID, run.Code, asString(a["branch_id"]), asInt(a["agent_id"]), asInt(a["agent_version_id"]), asInt(a["model_id"]))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byCode := map[string]map[string]any{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		item := asMap(w.decodeLooseJSON(raw))
+		if len(asSlice(item["scenarios"])) == 3 {
+			byCode[asString(item["index_code"])] = item
+		}
+	}
+	for _, code := range []string{"000001.SH", "000300.SH", "399006.SZ", "000688.SH"} {
+		if item := byCode[code]; item != nil {
+			out = append(out, item)
+		}
+	}
+	return out, rows.Err()
 }
 
 func (w *Workbench) readDomainResult(ctx context.Context, domain string, runID int64) (map[string]any, error) {
@@ -975,8 +1031,9 @@ func (w *Workbench) readAnalysisSectorBranches(
 			nameRows.Close()
 		}
 	}
+	preview := evidenceOnly && isActiveStatus(run.Status)
 	published := true
-	if evidenceOnly {
+	if evidenceOnly && !preview {
 		published = false
 		var count int
 		if err := w.store.OLTP.Reader.QueryRowContext(ctx,
@@ -990,16 +1047,28 @@ func (w *Workbench) readAnalysisSectorBranches(
 		agent := asMap(item)
 		branchID := asString(agent["branch_id"])
 		versionID := asString(agent["agent_version_id"])
-		submissions, err := w.readTaskSubmissions(ctx, run.ID, branchID)
+		submissions, err := w.readTaskSubmissions(ctx, run.ID, agent, preview)
 		if err != nil {
+			continue
+		}
+		// A branch receipt is durable before the final report exists. Never expose a draft
+		// or rely on artifact slots left over from an earlier attempt during a retry.
+		if preview && (len(submissions) == 0 || submissions[len(submissions)-1]["stage"] != "sector_complete") {
 			continue
 		}
 		var boards []map[string]any
 		var candidates []map[string]any
-		var submissionID, versionNo any
+		var submissionID, versionNo, emptyReason any
 		for _, submission := range submissions {
 			content := asMap(submission["content"])
+			if submission["stage"] == "sector_complete" {
+				emptyReason = content["empty_reason"]
+			}
 			if asString(submission["stage"]) == "sector_candidates" {
+				// Tool-evidence receipts contain the cumulative selection, not a delta.
+				if evidenceOnly {
+					candidates = nil
+				}
 				submissionID = strconvFormat(asInt(submission["id"]))
 				versionNo = asInt(submission["version_no"])
 			}
@@ -1031,7 +1100,9 @@ func (w *Workbench) readAnalysisSectorBranches(
 		}
 		status := "unknown"
 		completed := false
-		if artifact := findArtifact(run.Artifacts, branchArtifactKind); artifact != nil {
+		if preview {
+			status, completed = "success", true
+		} else if artifact := findArtifact(run.Artifacts, branchArtifactKind); artifact != nil {
 			if slot := asMap(asMap(artifact["slots"])[versionID]); slot != nil {
 				status = asString(slot["status"])
 				completed = status == "success"
@@ -1042,7 +1113,7 @@ func (w *Workbench) readAnalysisSectorBranches(
 				status = "unpublished"
 			}
 			if !completed {
-				boards, candidates = nil, nil
+				boards, candidates, emptyReason = nil, nil, nil
 			}
 		}
 		for _, board := range boards {
@@ -1057,7 +1128,7 @@ func (w *Workbench) readAnalysisSectorBranches(
 			"branch_id": branchID, "agent_id": asString(agent["agent_id"]),
 			"agent_name": nilIfEmpty(agentNames[asString(agent["agent_id"])]), "version_no": asInt(agent["version_no"]),
 			"status": status, "error": nil, "completed": completed,
-			"empty_reason": nil, "read_only": evidenceOnly,
+			"empty_reason": emptyReason, "read_only": evidenceOnly,
 			"boards": defaultEmptySlice(boards), "candidates": defaultEmptySlice(candidates),
 		})
 	}
@@ -1070,11 +1141,21 @@ func (w *Workbench) readAnalysisSectorBranches(
 	return branches, allCandidates
 }
 
-func (w *Workbench) readTaskSubmissions(ctx context.Context, runID int64, branchID string) ([]map[string]any, error) {
-	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `SELECT id, COALESCE(stage, ''),
+func (w *Workbench) readTaskSubmissions(ctx context.Context, runID int64, agent map[string]any, preview bool) ([]map[string]any, error) {
+	query := `SELECT id, COALESCE(stage, ''),
 		COALESCE(version_no, 0), COALESCE(content, '') FROM task_submission
-		WHERE run_id = ? AND branch_id = ?
-		ORDER BY version_no, id`, runID, branchID)
+		WHERE run_id = ? AND branch_id = ?`
+	args := []any{runID, asString(agent["branch_id"])}
+	if preview {
+		// Match the frozen identity and receipt order used by executor.readSectorState.
+		query += ` AND task_code='workbench_sector_analysis' AND schema_version='v1'
+			AND agent_id=? AND agent_version_id=? AND model_id=?
+			AND stage IN ('sector_boards','sector_candidates','sector_complete') ORDER BY id`
+		args = append(args, asInt(agent["agent_id"]), asInt(agent["agent_version_id"]), asInt(agent["model_id"]))
+	} else {
+		query += ` ORDER BY version_no, id`
+	}
+	rows, err := w.store.OLTP.Reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1091,7 +1172,9 @@ func (w *Workbench) readTaskSubmissions(ctx context.Context, runID int64, branch
 			return nil, err
 		}
 		var content any
-		_ = json.Unmarshal([]byte(text), &content)
+		if err := json.Unmarshal([]byte(text), &content); preview && err != nil {
+			return nil, err
+		}
 		out = append(out, map[string]any{
 			"id": id.Int64, "stage": stage.String, "version_no": version.Int64,
 			"content": content,

@@ -36,7 +36,7 @@ func TestJobsGroupFilterAndTaskGroups(t *testing.T) {
 		}
 	}
 
-	for group, wantCount := range map[string]int{"realtime": 5, "data": groups["data"], "scheduled": groups["scheduled"]} {
+	for group, wantCount := range map[string]int{"realtime": len(realtimeTasks), "data": groups["data"], "scheduled": groups["scheduled"]} {
 		status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/jobs?group="+group, nil)
 		requireStatus(t, status, http.StatusOK, raw)
 		items := asSlice(t, raw)

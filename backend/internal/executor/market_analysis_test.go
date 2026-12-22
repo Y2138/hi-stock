@@ -13,6 +13,44 @@ import (
 	"hi-stock/backend/internal/storage"
 )
 
+func TestMarketCompletedTurnover(t *testing.T) {
+	at := time.Date(2026, 12, 14, 10, 0, 0, 0, marketTZ).UTC()
+	last := at.Add(30 * time.Minute)
+	a, b, c := 120., 80., 100.
+	bars := map[time.Time]marketBar{at: {Turnover: &a}, last: {Turnover: &b}}
+	prior := map[uint8]*float64{1: &c, 2: &c}
+	if !compareCompletedTurnover(bars, prior, "2026-12-11", last.Add(28*time.Minute)) {
+		t.Fatal("完整时段未比较")
+	}
+	x := bars[last].TurnoverComparison
+	if x == nil || x.Today != 200 || x.Previous != 200 || x.Change != 0 || *bars[at].PriorTurnover != 100 {
+		t.Fatal(x)
+	}
+	delete(prior, 1)
+	bars[last] = marketBar{Turnover: &b}
+	if compareCompletedTurnover(bars, prior, "2026-12-11", last) || bars[last].TurnoverComparison != nil {
+		t.Fatal("不应比较缺段数据")
+	}
+}
+
+func TestMarketIntradayBreadth(t *testing.T) {
+	at := time.Date(2026, 12, 14, 10, 28, 0, 0, marketTZ)
+	raw := fmt.Sprintf(`{"timestamp":%d,"total":4,"item":[{"thscode":"A","price_change":1},{"thscode":"B","price_change":-1},{"thscode":"C","price_change":0},{"thscode":"D","price_change":null}]}`, at.UnixMilli())
+	if got := intradayBreadth([]byte(raw), at); got["rising"] != 1 || got["falling"] != 1 || got["ref"] != "breadth:2026-12-14" {
+		t.Fatal(got)
+	}
+	for _, bad := range []string{strings.Replace(raw, `"total":4`, `"total":5`, 1), strings.Replace(raw, `"B"`, `"A"`, 1), `{}`} {
+		if intradayBreadth([]byte(bad), at) != nil {
+			t.Fatal(bad)
+		}
+	}
+	for _, delta := range []time.Duration{-time.Second, 5 * time.Minute} {
+		if intradayBreadth([]byte(raw), at.Add(delta)) != nil {
+			t.Fatal(delta)
+		}
+	}
+}
+
 func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	ctx := t.Context()
 	s, err := storage.Open(ctx, t.TempDir())
@@ -39,17 +77,22 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 		duck(`INSERT INTO market_instrument (id,code,name,kind) VALUES (?,?,?,'index')`, i+1, code, code)
 		duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,open,high,low,close,prev_close,adjustment) VALUES (?,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T08:00:00Z',100,110,95,105,100,'none'),(?,'30m','2026-01-05','2026-01-05T06:00:00Z','2026-01-05T08:00:00Z',101,104,100,103,100,'none'),(?,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T10:00:00Z',100,999,95,999,100,'none')`, i+1, i+1, i+1)
 	}
+	// A later fetch with an after-close source timestamp must not supersede
+	// the real daily close when the snapshot normalizes its label to 15:00.
+	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,prev_close,adjustment) VALUES (1,'day','2026-01-05','2026-01-05T07:01:00Z','2026-01-05T08:30:00Z',999,100,'none'),(1,'day','2026-01-02','2026-01-02T00:00:00Z','2026-01-02T06:59:00Z',999,100,'none')`)
 	duck(`UPDATE market_bar SET bar_time='2026-01-05T02:00:00Z' WHERE instrument_id=1 AND freq='30m'`)
 	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,turnover,adjustment) VALUES (1,'30m','2026-01-02','2026-01-02T02:00:00Z','2026-01-02T08:00:00Z',99,42,'none')`)
 	duck(`INSERT INTO market_instrument (id,code,name,kind) VALUES (10,'600519.SH','fixture','stock'),(11,'600000.SH','late','stock')`)
 	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,prev_close) VALUES (10,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T08:00:00Z',105,NULL),(10,'day','2026-01-02','2026-01-02T07:00:00Z','2026-01-02T08:00:00Z',100,NULL),(11,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T10:00:00Z',95,100)`)
+	duck(`UPDATE market_bar SET adjustment='none' WHERE instrument_id=10`)
 	exec(`INSERT INTO market_instrument(id,code,name,kind) VALUES (20,'IND','行业','board'),(21,'CON','概念','board')`)
 	exec(`INSERT INTO market_board(instrument_id,board_type,active,created_at) VALUES (20,'industry',1,'2026-01-01'),(21,'concept',1,'2026-01-01')`)
 	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,prev_close) VALUES (20,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T08:00:00Z',105,100),(21,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T08:00:00Z',95,100),(21,'day','2026-01-05','2026-01-05T07:00:00Z','2026-01-05T10:00:00Z',999,100)`)
 	for _, dataset := range []string{"limit_up", "limit_down", "limit_break", "limit_ladder", "dragon_tiger_all"} {
 		exec(`INSERT INTO market_special_sync_run(dataset,target_date,status,row_count,finished_at) VALUES (?,'2026-01-05','ok',0,'2026-01-05T08:00:00Z')`, dataset)
 	}
-	var calls atomic.Int32
+	exec(`INSERT INTO agent_memory_artifact(id,title,content,scope,status,memory_version,created_at,updated_at,last_verified_at) VALUES (1,'frozen-memory','frozen-memory','market_sector','active',1,'2026-01-02','2026-01-02','2026-01-02')`)
+	var calls, studies atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []struct{ Role, Content string }
@@ -66,10 +109,29 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
+		if len(req.Tools) > 1 {
+			for _, tool := range req.Tools {
+				if !strings.HasPrefix(tool.Function.Name, "query_") {
+					t.Errorf("research exposed %s", tool.Function.Name)
+				}
+			}
+			if studies.Add(1) == 1 {
+				fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"q1","type":"function","function":{"name":"query_market","arguments":"{\"kind\":\"breadth\"}"}}]}}]}`)
+			} else {
+				fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}`)
+			}
+			return
+		}
 		if len(req.Messages) == 0 || strings.Contains(req.Messages[0].Content, `"close":999`) || !strings.Contains(req.Messages[0].Content, `"close":105`) || !strings.Contains(req.Messages[0].Content, `"comparable":1`) || !strings.Contains(req.Messages[0].Content, `"falling":0`) {
 			t.Error("model saw wrong cutoff")
 		}
-		if !strings.Contains(req.Messages[0].Content, `board:CON:2026-01-05`) || !strings.Contains(req.Messages[0].Content, `structure:limit_up:2026-01-05`) {
+		if !strings.Contains(req.Messages[0].Content, `"refs":["breadth:2026-01-05"]`) {
+			t.Error("shared evidence missing")
+		}
+		if calls.Load() == 0 && !strings.Contains(req.Messages[0].Content, "frozen-memory") {
+			t.Error("approved market context lost without optional memory search grant")
+		}
+		if calls.Load() == 0 && (!strings.Contains(req.Messages[0].Content, `board:CON:2026-01-05`) || !strings.Contains(req.Messages[0].Content, `structure:limit_up:2026-01-05`)) {
 			t.Error("market context missing")
 		}
 		if calls.Load() == 0 && (!strings.Contains(req.Messages[0].Content, `"interval_shanghai":"09:30–10:00"`) || !strings.Contains(req.Messages[0].Content, `"prior_day_same_interval_turnover":42`)) {
@@ -90,7 +152,17 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 			if len(req.Tools) != 1 || !strings.Contains(req.Messages[0].Content, "只提交指数 "+code) || !strings.Contains(req.Messages[0].Content, "按时点解释") {
 				t.Errorf("missing scoped context for %s", code)
 			}
-			args = map[string]any{"index_code": code, "trend_summary": "震荡", "facts_refs": []string{"market_bar:" + code + ":" + date}, "scenarios": []map[string]any{testMarketScenario("base", 50), testMarketScenario("bull", 25), testMarketScenario("bear", 25)}}
+			fields := req.Tools[0].Function.Parameters["properties"].(map[string]any)
+			if fields["judgement"] == nil || !strings.Contains(marketJSONString(fields["scenarios"]), `"title"`) || !strings.Contains(req.Messages[0].Content, "judgement") {
+				t.Error("missing structured forecast contract")
+			}
+			scenarios := []map[string]any{testMarketScenario("base", 50), testMarketScenario("bull", 25), testMarketScenario("bear", 25)}
+			item := map[string]any{"index_code": code, "trend_summary": "震荡", "facts_refs": []string{"market_bar:" + code + ":" + date}, "scenarios": scenarios}
+			if n == 3 {
+				scenarios[0]["title"] = "回踩前低企稳"
+				item["judgement"] = marketJudgement{Outlook: "区间震荡", Action: "等待止跌", Risk: "跌破前低", Drivers: []string{"尾盘回升"}, Levels: []marketLevel{{"支撑", 95, 95, "当日最低价"}, {"压力", 999, 999, "不可用的晚到数据"}}}
+			}
+			args = item
 		}
 		if len(req.Tools) != 1 || req.Tools[0].Function.Name != name || req.ToolChoice.Function.Name != name {
 			t.Errorf("wrong forced tool: %+v, expected %s", req.ToolChoice, name)
@@ -101,7 +173,7 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	exec(`INSERT INTO llm_provider(id,provider_key,api_protocol,base_url,api_key,enabled) VALUES (1,'fixture','openai-completions',?,'fixture-only',1)`, model.URL)
 	exec(`INSERT INTO llm_model(id,provider_id,model_key,enabled) VALUES (1,1,'fixture',1)`)
 	exec(`INSERT INTO job_definition(id,code,name) VALUES (1,'market_postclose_expectation','postclose')`)
-	exec(`INSERT INTO job_run(id,job_id,target_date,status,analysis_at,trigger_kind,attempt_count,formal,side_effect_policy,run_snapshot) VALUES (1,1,?,'running',?,'cron',1,1,'full','{"agents":[{"branch_id":"main","agent_id":1,"agent_version_id":1,"model_id":1}]}')`, date, cutoff)
+	exec(`INSERT INTO job_run(id,job_id,target_date,status,analysis_at,trigger_kind,attempt_count,formal,side_effect_policy,run_snapshot) VALUES (1,1,?,'running',?,'cron',1,1,'full','{"agents":[{"branch_id":"main","agent_id":1,"agent_version_id":1,"model_id":1,"tools":["market"]}]}')`, date, cutoff)
 	h := NewMarketAnalysisHandlers(s)["market_postclose_expectation"]
 	if md, err := h(ctx, 1, nil); err != nil || !strings.Contains(md, "按时点解释") {
 		t.Fatalf("run = %q %v", md, err)
@@ -112,9 +184,105 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	if err != nil || formal != 1 || next != "2026-01-06" || count != 4 || calls.Load() != 6 {
 		t.Fatalf("publish = %d %s %d (%d calls), %v", formal, next, count, calls.Load(), err)
 	}
+	checkPublication := func() {
+		t.Helper()
+		var raw string
+		if err := s.OLTP.Reader.QueryRowContext(ctx, `SELECT indices_json FROM market_analysis_result WHERE run_id=1`).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var rows []marketConclusion
+		if err := json.Unmarshal([]byte(raw), &rows); err != nil || len(rows) != 4 || rows[0].Judgement == nil || len(rows[0].Judgement.Levels) != 1 || rows[0].Judgement.Levels[0].Low != 95 || rows[0].Scenarios[0].Title != "回踩前低企稳" || rows[1].Judgement != nil || rows[1].Scenarios[0].Title != "" {
+			t.Fatal(raw, err)
+		}
+	}
+	checkPublication()
+	duck(`UPDATE market_bar SET close=1 WHERE instrument_id=10`)
 	exec(`UPDATE job_run SET attempt_count=2,evidence_replay_only=1 WHERE id=1`)
-	if _, err := h(ctx, 1, nil); err != nil || calls.Load() != 6 {
+	if _, err := h(ctx, 1, nil); err != nil || calls.Load() != 6 || studies.Load() != 2 {
 		t.Fatalf("receipt replay called model or failed: %d %v", calls.Load(), err)
+	}
+	checkPublication()
+	exec(`UPDATE analysis_snapshot_part SET payload_sha256='broken' WHERE part_key='research.v1'`)
+	if _, err := h(ctx, 1, nil); err == nil || calls.Load() != 6 {
+		t.Fatal("corrupt research part accepted or model invoked")
+	}
+}
+
+func TestMarketJudgementOnlyUsesCitedIndexLevels(t *testing.T) {
+	at := time.Now()
+	late := at.Add(time.Second)
+	code := marketCore[0]
+	f := marketFacts{Cutoff: at, Indices: []marketBar{{Code: code, Ref: "today", Close: 105.123}, {Code: marketCore[1], Ref: "other", Close: 110}}, History: []marketBar{{Code: code, Ref: "history", Close: 95}, {Code: code, Ref: "uncited", Close: 94}, {Code: code, Ref: "late", Close: 93, AvailableAt: &late}}, Intraday: []marketBar{{Code: code, Ref: "intraday", Close: 102}}}
+	c := marketConclusion{IndexCode: code, FactsRefs: []string{"today", "other", "history", "late", "intraday"}, Judgement: &marketJudgement{Drivers: []string{" 量能回落 ", "量能回落", " "}, Levels: []marketLevel{
+		{"支撑", 95, 102, "前收至分时确认位"}, {"支撑", 95, 102, "同一区间重复"}, {"确认", 105.12, 105.12, "收复前收"},
+		{"压力", 105.12, 110, "外指数"}, {"支撑", 94, 95, "未引用"}, {"支撑", 93, 95, "晚到"}, {"压力", 102, 95, "倒置"}, {"目标", 95, 95, "未知类别"}, {"失效", 95, 95, " "}, {"支撑", 0, 95, "缺价"},
+	}}}
+	c.cleanJudgement(f)
+	if len(c.Judgement.Levels) != 2 || len(c.Judgement.Drivers) != 1 || c.Judgement.Levels[1].Low != 105.12 || c.Judgement.Drivers[0] != "量能回落" {
+		t.Fatal(c.Judgement)
+	}
+	c.Judgement = &marketJudgement{Levels: []marketLevel{{"压力", 8, 8, "不可核"}}}
+	c.cleanJudgement(f)
+	if c.Judgement != nil || strings.Contains(marketJSONString(c), `"judgement"`) {
+		t.Fatal("invalid optional content replaced an absent legacy field")
+	}
+}
+
+func TestMarketPreopenPublishesJudgementAlongsideOldReceipts(t *testing.T) {
+	ctx := t.Context()
+	store := maintenanceTestStore(t)
+	if _, err := store.OLTP.Exec(ctx, `INSERT INTO job_run(id,status,attempt_count) VALUES(910,'running',2)`); err != nil {
+		t.Fatal(err)
+	}
+	day := "2026-01-05"
+	r := marketRun{id: 910, kind: "preopen", phase: "preopen", date: day, attempt: 2, at: time.Now(), replay: true}
+	result := marketResult{Indices: map[string]marketConclusion{}}
+	for i, code := range marketCore {
+		c := marketConclusion{IndexCode: code, TrendSummary: "震荡", Decision: "maintain", AdjustReason: "无新增证据"}
+		if i == 3 {
+			c.Decision, c.AdjustReason, c.TrendSummary = "adjust", "海外科技股回落", "低开后观察承接"
+			c.Judgement = &marketJudgement{Outlook: "等待方向", Drivers: []string{}, Levels: []marketLevel{}}
+		}
+		result.Indices[code] = c
+	}
+	if _, err := publishMarketResult(ctx, store, r, marketFacts{TradeDate: "2026-01-02", ForDate: day, AsOf: r.at}, result); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	var original, after string
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT artifacts FROM job_run WHERE id=910`).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	result.Indices[marketCore[0]] = marketConclusion{IndexCode: marketCore[0], TrendSummary: "不得覆盖原预测"}
+	if _, err := publishMarketResult(ctx, store, r, marketFacts{ForDate: day, AsOf: r.at}, result); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT artifacts FROM job_run WHERE id=910`).Scan(&after); err != nil || after != original {
+		t.Fatal("forecast overwritten", err)
+	}
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT json_extract(artifacts,'$[0].forecast_freeze.replay')=1 AND json_extract(artifacts,'$[0].forecast_freeze.run_id')=910 FROM job_run WHERE id=910`).Scan(&ok); err != nil || !ok {
+		t.Fatal("missing forecast freeze", err)
+	}
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT json_extract(artifacts,'$[0].decision')='adjust' AND json_extract(artifacts,'$[0].indices[0].decision')='maintain' AND json_extract(artifacts,'$[0].adjust_reason') LIKE '%低开后观察承接%' FROM job_run WHERE id=910`).Scan(&ok); err != nil || !ok {
+		t.Fatal("盘前摘要遗漏后续指数调整", err)
+	}
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT json_extract(artifacts,'$[0].formal')=0 AND json_type(artifacts,'$[0].indices[0].judgement') IS NULL AND json_extract(artifacts,'$[0].indices[3].judgement.outlook')='等待方向' AND json_array_length(artifacts,'$[0].indices[3].judgement.levels')=0 FROM job_run WHERE id=910`).Scan(&ok); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+}
+
+func TestRecapMemoryReviewMustBeVisible(t *testing.T) {
+	memories := []marketMemory{{Ref: "memory:5:v1"}}
+	row := memoryReview{Ref: "memory:5:v1", Decision: "不适用", Reason: "条件不成立"}
+	if err := validateMemoryReview([]memoryReview{row}, memories); err != nil {
+		t.Fatal(err)
+	}
+	if validateMemoryReview([]memoryReview{row, row}, memories) == nil {
+		t.Fatal("duplicate review")
+	}
+	row.Ref = "memory:5:v2"
+	if validateMemoryReview([]memoryReview{row}, memories) == nil {
+		t.Fatal("unseen version")
 	}
 }
 
@@ -172,6 +340,19 @@ func TestMarketNewsPublishesOnlyFrozenSource(t *testing.T) {
 	err = s.OLTP.Reader.QueryRowContext(ctx, `SELECT n.title,n.source_url,q.status FROM market_news_item n JOIN market_news_snapshot q ON q.id=n.snapshot_id WHERE q.run_id=1`).Scan(&title, &url, &status)
 	if err != nil || title != "源标题" || url != marketNewsFeed || status != "partial" {
 		t.Fatalf("news = %s %s %s %v", title, url, status, err)
+	}
+	cut := time.Now().UTC()
+	if _, err := s.OLTP.Exec(ctx, `UPDATE market_news_item SET impact_level='high'`); err != nil {
+		t.Fatal(err)
+	}
+	if messages, err := marketReadMessages(ctx, s, r.date, cut, false); err != nil || len(messages) != 1 {
+		t.Fatalf("eligible event %v %v", messages, err)
+	}
+	if _, err := s.OLTP.Exec(ctx, `UPDATE market_news_item SET fetched_at=?`, cut.Add(time.Nanosecond).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if messages, err := marketReadMessages(ctx, s, r.date, cut, false); err != nil || len(messages) != 0 {
+		t.Fatalf("too late event %v %v", messages, err)
 	}
 }
 

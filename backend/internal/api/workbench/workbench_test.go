@@ -294,6 +294,28 @@ func TestInstanceHomeReadinessCoverage(t *testing.T) {
 	}
 }
 
+func TestRecapDecisionProjectionIsRunScoped(t *testing.T) {
+	h := newHarness(t)
+	w := &Workbench{store: h.store}
+	ctx := t.Context()
+	if _, err := h.store.OLTP.Exec(ctx, `INSERT INTO experience_proposal(run_id,source_type,title,action,status,created_at) VALUES (66,'recap','same','create','pending','2026-12-14'),(67,'recap','same','create','rejected','2026-12-15')`); err != nil {
+		t.Fatal(err)
+	}
+	aka := map[string]any{"title": "same"}
+	report := map[string]any{"kind": "recap", "memory_candidates": []any{aka}}
+	w.attachRecapDecisions(ctx, 66, report)
+	if report["proposal_states"].(map[string]string)["same"] != "待审批" {
+		t.Fatal(report)
+	}
+	if _, err := h.store.OLTP.Exec(ctx, `UPDATE experience_proposal SET status='approved' WHERE run_id=66`); err != nil {
+		t.Fatal(err)
+	}
+	w.attachRecapDecisions(ctx, 66, report)
+	if report["proposal_states"].(map[string]string)["same"] != "已批准" || len(aka) != 1 {
+		t.Fatal(report)
+	}
+}
+
 func TestExpectationsListNextOpenAndQueuedFallback(t *testing.T) {
 	h := newHarness(t)
 	w := &Workbench{store: h.store}
@@ -408,6 +430,26 @@ func TestPipelineExpectationsAndHomeReport(t *testing.T) {
 	}
 }
 
+func TestSectorFormalRerunRequiresConfirmedEligibleSource(t *testing.T) {
+	h := newHarness(t)
+	const path = "/api/workbench/sectors/formal-rerun"
+	status, data, _ := h.do(t, http.MethodGet, path, nil)
+	if status != http.StatusOK || mapValue(t, data, "source_run_id") != "" || mapValue(t, data, "reason") == "" {
+		t.Fatalf("preview: %d %v", status, data)
+	}
+	for _, tc := range []struct {
+		body   map[string]any
+		status int
+	}{
+		{map[string]any{"source_run_id": "43"}, http.StatusBadRequest},
+		{map[string]any{"source_run_id": "43", "confirm": true, "scheduled_for": "2026-12-11T09:55:00Z", "trigger_kind": "cron", "formal": true}, http.StatusConflict},
+	} {
+		if code, _, raw := h.do(t, http.MethodPost, path, tc.body); code != tc.status {
+			t.Fatalf("response: %d %s", code, raw)
+		}
+	}
+}
+
 func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -427,7 +469,7 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 		(run_id, domain, sub_kind, target_date, analysis_at, session_phase, trigger_kind, scope_key,
 		 snapshot_id, formal, status, headline_json, published_at, data_mode)
 		VALUES (?, 'sector', 'analysis', '2025-01-02', ?, 'postclose', 'manual', 'global',
-		        NULL, 1, 'complete', '{"title":"板块结论"}', ?, 'snapshot')`,
+		        NULL, 0, 'complete', '{"title":"板块结论"}', ?, 'snapshot')`,
 		runID, nowISO(time.Now()), nowISO(time.Now())); err != nil {
 		t.Fatalf("insert analysis index: %v", err)
 	}
@@ -466,6 +508,9 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 		t.Fatalf("timeline items = %#v", timeline)
 	}
 	detail := h.get(t, "/api/workbench/analysis/sector/runs/"+strconvFormat(runID))
+	if got := mapValue(t, detail, "run", "formal"); got != false {
+		t.Fatalf("sector detail should reflect published status, not job intent: %v", got)
+	}
 	if mapValue(t, detail, "snapshot") == nil {
 		t.Fatal("run detail snapshot is nil")
 	}
@@ -525,6 +570,35 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 		return map[string]any{"run_id": params["run_id"], "status": "running"}, nil
 	})
 	h.post(t, "/api/workbench/analysis/market/runs/"+strconvFormat(marketID)+"/retry", nil, http.StatusAccepted)
+}
+
+func TestSectorDetailUsesLatestCumulativeCandidates(t *testing.T) {
+	h := newHarness(t)
+	w := &Workbench{store: h.store}
+	ctx := context.Background()
+	id, _, err := w.insertRun(ctx, insertRunInput{
+		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
+		TargetDate: "2026-12-11", TriggerKind: "manual", Status: "success", PipelineProtocol: evidenceSchema,
+		RunSnapshot: map[string]any{"agents": []any{map[string]any{"branch_id": "agent:2", "agent_version_id": "20"}}},
+		Artifacts:   []any{map[string]any{"kind": branchArtifactKind, "slots": map[string]any{"20": map[string]any{"status": "success"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, content := range []string{`{"candidates":[{"code":"600000.SH"}]}`, `{"candidates":[{"code":"600000.SH"},{"code":"600001.SH"}]}`} {
+		if _, err := h.store.OLTP.Exec(ctx, `INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,content,received_at)
+			VALUES (?, 'workbench_sector_analysis','agent:2','sector_candidates','v1',?,?,?)`, id, i+1, content, nowISO(time.Now())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, err := w.loadRunByID(ctx, id, []string{"workbench_sector_analysis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, picks := w.readAnalysisSectorBranches(ctx, run, true)
+	if len(picks) != 2 || picks[0]["submission_id"] != picks[1]["submission_id"] {
+		t.Fatalf("expected only latest cumulative receipt: %+v", picks)
+	}
 }
 
 func TestAnalysisIntradayAdoptCandidate(t *testing.T) {
@@ -600,6 +674,33 @@ func TestAnalysisIntradayAdoptCandidate(t *testing.T) {
 	quota := h.get(t, "/api/workbench/analysis/runs/"+strconvFormat(runID)+"/adopt")
 	if got := mapValue(t, quota, "used"); int(got.(float64)) != 1 {
 		t.Fatalf("adopt quota used = %v", got)
+	}
+}
+
+func TestWatchRefreshAfterCommittedAddition(t *testing.T) {
+	h := newHarness(t)
+	h.mux = http.NewServeMux()
+	w := Register(h.mux, h.store, nil)
+	calls := 0
+	w.OnStockAdded = func(code string) {
+		var n int
+		if err := h.store.OLTP.Reader.QueryRow(`SELECT count(*) FROM workbench_watch_item WHERE instrument_code=? AND active=1`, code).Scan(&n); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		calls++
+	}
+	add := func() any {
+		return h.post(t, "/api/workbench/watch/items", map[string]any{"instrument_code": "600000.SH"}, http.StatusCreated)
+	}
+	id := stringValue(t, mapValue(t, add(), "item", "id"))
+	add()
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	h.post(t, "/api/workbench/watch/items/"+id+"/remove", nil, http.StatusOK)
+	add()
+	if calls != 2 {
+		t.Fatal(calls)
 	}
 }
 

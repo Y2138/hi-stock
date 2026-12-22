@@ -64,6 +64,9 @@ func EnsureJobDefinitions(ctx context.Context, store *storage.Store, seeds ...Jo
 			); err != nil {
 				return fmt.Errorf("seed job definition %s: %w", seed.Code, err)
 			}
+			if seed.TriggerMode != "realtime" && seed.TriggerMode != "" {
+				continue // Scheduled definitions keep their operator-controlled schedule.
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE job_definition
 				   SET updated_at = ?, cron = ''
 				 WHERE code = ? AND COALESCE(cron,'') <> ''`,

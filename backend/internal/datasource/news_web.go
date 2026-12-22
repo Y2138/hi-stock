@@ -197,6 +197,8 @@ var newsScript = regexp.MustCompile(`(?is)<(?:script|style|noscript)\b[^>]*>.*?<
 var newsParagraph = regexp.MustCompile(`(?is)<p\b[^>]*>.*?</p>`)
 var newsHTMLTag = regexp.MustCompile(`(?s)<[^>]*>`)
 var newsDate = regexp.MustCompile(`(?i)(?:发布日期|发布时间|发表时间|datePublished["']\s*:\s*["'])\s*[:：]?\s*(\d{4}[-年/]\d{1,2}[-月/]\d{1,2}日?(?:T|\s+)\d{1,2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)`)
+var eastmoneyPublished = regexp.MustCompile(`(?is)<div\s+class="infos">\s*<div\s+class="\s*item">\s*(\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?)\s*</div>`)
+var stcnPublished = regexp.MustCompile(`(?is)<div\s+class="detail-info">\s*(?:<span>[^<]*</span>\s*){0,4}<span>\s*(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)\s*</span>`)
 
 // FetchWebNewsBody confirms article text and publication timestamp using only
 // trusted public sites. Search snippets remain usable as unverified evidence.
@@ -252,13 +254,26 @@ func parseWebNewsBody(raw string, item *WebNews) error {
 		}
 	}
 	plain := newsScript.ReplaceAllString(raw, " ")
+	// Only look in known article headers, never in related stories or quotes.
+	if published.IsZero() {
+		var stamp []string
+		switch item.Domain {
+		case "finance.eastmoney.com":
+			stamp = eastmoneyPublished.FindStringSubmatch(plain)
+		case "stcn.com", "www.stcn.com":
+			stamp = stcnPublished.FindStringSubmatch(plain)
+		}
+		if len(stamp) == 2 {
+			published = parseNewsPublished(stamp[1])
+		}
+	}
+	if !published.IsZero() {
+		item.Published = published
+	}
 	paragraphs := strings.Join(newsParagraph.FindAllString(plain, -1), " ")
 	text := newsText(html.UnescapeString(newsHTMLTag.ReplaceAllString(paragraphs, " ")), 1600)
 	if len([]rune(text)) < 100 {
 		return errors.New("网页正文没有可核实段落")
-	}
-	if !published.IsZero() {
-		item.Published = published
 	}
 	item.Snippet = text
 	item.BodyVerified = !published.IsZero()

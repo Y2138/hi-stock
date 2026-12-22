@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -116,6 +117,71 @@ func TestFormalSectorAutoAdoption(t *testing.T) {
 			_, err := publishSectorRun(ctx, store, r, nil)
 			if (err != nil) != (tc.name == "partial") || count(`SELECT count(*) FROM analysis_run_index WHERE run_id=? AND formal=0`, id) != 1 || count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, id) != 0 {
 				t.Fatalf("unexpected write or publish error: %v", err)
+			}
+		})
+	}
+
+	t.Run("value adoption shares daily quota", func(t *testing.T) {
+		r := newRun(40)
+		r.Agents = []sectorIdentity{{Branch: "agent:9", Agent: 9, Version: 90, Model: 9}}
+		exec(`INSERT INTO workbench_pool_entry(pool,instrument_code,agent_id,entry_date,entry_origin,status,source_ref) VALUES ('attention','600099.SH',9,?,'value_confirmed','active','value:9')`, day)
+		submit(r.ID, r.Agents[0], "sector_candidates", picks)
+		submit(r.ID, r.Agents[0], "sector_complete", `{}`)
+		if _, err := publishSectorRun(ctx, store, r, nil); err != nil {
+			t.Fatal(err)
+		}
+		if n := count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, r.ID); n != 1 {
+			t.Fatalf("expected one remaining automatic entry, got %d", n)
+		}
+	})
+
+	// Test with a clean daily quota. A changed receipt or missing decision must
+	// never fall through to the legacy all-candidates publication path.
+	for i, mode := range []string{"missing", "changed", "empty", "selected"} {
+		t.Run("review/"+mode, func(t *testing.T) {
+			id := int64(50 + i)
+			r := newRun(id)
+			r.Reviewer = &sectorIdentity{Agent: 1, Version: 2, VersionNo: 1, Model: 9, Branch: sectorReviewBranch}
+			r.Agents = []sectorIdentity{{Branch: "agent:17", Agent: 17, Version: 170, Model: 9}, {Branch: "agent:18", Agent: 18, Version: 180, Model: 9}}
+			submit(id, r.Agents[0], "sector_candidates", `{"candidates":[{"code":"600001.SH","board_code":"A"},{"code":"600002.SH","board_code":"A"}]}`)
+			submit(id, r.Agents[1], "sector_candidates", `{"candidates":[{"code":"600002.SH","board_code":"B"},{"code":"600003.SH","board_code":"B"},{"code":"600004.SH","board_code":"B"}]}`)
+			var states []sectorState
+			for _, agent := range r.Agents {
+				submit(id, agent, "sector_complete", `{}`)
+				s, err := loadSectorState(ctx, store, id, agent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				states = append(states, s)
+			}
+			r.ReviewHash = sha256.Sum256([]byte(marketJSONString(states)))
+			if mode != "missing" {
+				r.Review = &sectorReview{Shortfall: "其余风险大"}
+				for i, code := range []string{"600001.SH", "600002.SH", "600003.SH", "600004.SH"} {
+					rank := 0
+					if mode != "empty" && i == 1 {
+						rank = 1
+					}
+					r.Review.Items = append(r.Review.Items, sectorReviewItem{Code: code, Rank: rank, Reason: "比较依据", Condition: "等待确认", Risk: "跌破"})
+				}
+			}
+			if mode == "changed" {
+				exec(`UPDATE task_submission SET content=replace(content,'600004.SH','600005.SH') WHERE run_id=?`, id)
+			}
+			report, err := publishSectorRun(ctx, store, r, nil)
+			failed := mode == "missing" || mode == "changed"
+			if (err != nil) != failed || count(`SELECT count(*) FROM analysis_run_index WHERE run_id=? AND formal=?`, id, !failed) != 1 {
+				t.Fatal(report, err)
+			}
+			want := 0
+			if mode == "selected" {
+				want = 2
+			}
+			if count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, id) != want || count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=? AND instrument_code<>'600002.SH'`, id) != 0 {
+				t.Fatal("unexpected pool selection", report)
+			}
+			if !failed && count(`SELECT count(*) FROM job_run WHERE id=? AND json_extract(artifacts,'$[0].review.status')='complete' AND json_array_length(artifacts,'$[0].review.items')=4`, id) != 1 {
+				t.Fatal("incomplete persisted review")
 			}
 		})
 	}

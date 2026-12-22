@@ -248,7 +248,7 @@ func syncValueCandidates(ctx context.Context, store *storage.Store, client *data
 			return "", ctx.Err()
 		}
 		var fresh bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fundamental_snapshot WHERE instrument_id=? AND source='hithink' AND as_of_date<=CAST(? AS DATE) AND (as_of_date>=CAST(? AS DATE) OR created_at>=CAST(? AS TIMESTAMPTZ)))`, c.ID, target, date.AddDate(0, 0, -180).Format(time.DateOnly), date.AddDate(0, 0, -35).Format(time.RFC3339)).Scan(&fresh); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM fundamental_snapshot WHERE instrument_id=? AND source='hithink' AND as_of_date<=CAST(? AS DATE) AND report_period<=as_of_date AND created_at BETWEEN (as_of_date::TIMESTAMP AT TIME ZONE 'Asia/Shanghai') AND ? AND (report_period>=?::DATE OR created_at>=(?::DATE::TIMESTAMP AT TIME ZONE 'Asia/Shanghai')))`, c.ID, target, now, lastCompletedQuarter(date), target).Scan(&fresh); err != nil {
 			return "", err
 		}
 		if fresh {
@@ -262,7 +262,7 @@ func syncValueCandidates(ctx context.Context, store *storage.Store, client *data
 			add(c.Code, "fundamental", err)
 			continue
 		}
-		if err := storeValueFundamental(ctx, db, c.ID, q, ts); err != nil {
+		if err := storeValueFundamental(ctx, db, c.ID, q, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			add(c.Code, "fundamental", err)
 			continue
 		}
@@ -302,7 +302,7 @@ func syncValueCandidates(ctx context.Context, store *storage.Store, client *data
 				add(c.Code, "valuation", errors.New("缺失或估值来源日期未覆盖目标交易日"))
 				continue
 			}
-			if err := storeValueValuation(ctx, db, c.ID, q, ts); err != nil {
+			if err := storeValueValuation(ctx, db, c.ID, q, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 				add(c.Code, "valuation", err)
 				continue
 			}

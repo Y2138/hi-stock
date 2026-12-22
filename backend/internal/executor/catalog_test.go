@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,31 @@ import (
 	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/storage"
 )
+
+func TestCollectionGapsNeverOverwriteSameNumberedAgent(t *testing.T) {
+	ctx := t.Context()
+	s := maintenanceTestStore(t)
+	now := time.Now()
+	for _, q := range []string{
+		`INSERT INTO job_definition(id,code) VALUES (901,'workbench_collect_daily'),(902,'data_market_catalog'),(903,'workbench_watch_daily')`,
+		`INSERT INTO job_run(id,job_id,data_gaps) VALUES(901,903,'["original"]'),(902,903,'["original"]')`,
+		`INSERT INTO data_job_run(id,job_id,job_code,target_date,status,created_at,updated_at) SELECT id,id,code,'2026-12-16','running','2026-12-16','2026-12-16' FROM job_definition WHERE id IN (901,902)`,
+	} {
+		if _, err := s.OLTP.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := recordDailyCollection(ctx, s, 901, "2026-12-16", now, nil, nil, 0, 0, []dailyGap{{}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordCatalogFetch(ctx, s, 902, map[string]any{"pipeline": "market_catalog_sync"}, 1, []catalogGap{{"fund", "conflict"}}, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.OLTP.Reader.QueryRowContext(ctx, `SELECT count(*) FROM job_run a JOIN data_job_run d ON d.id=a.id WHERE a.id IN (901,902) AND a.data_gaps='["original"]' AND json_array_length(d.data_gaps)=1`).Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+}
 
 func TestCatalogIdentityAndMembership(t *testing.T) {
 	ctx := context.Background()
@@ -67,6 +93,53 @@ func TestCatalogIdentityAndMembership(t *testing.T) {
 	}
 	if err := s.OLAP.DB.QueryRowContext(ctx, `SELECT id FROM market_instrument WHERE code=?`, b.Code).Scan(&did); err != nil || sid != did {
 		t.Fatalf("id: %d/%d err=%v", sid, did, err)
+	}
+}
+
+func TestCatalogKeepsExistingETFOnOTCConflict(t *testing.T) {
+	ctx := t.Context()
+	s := maintenanceTestStore(t)
+	now := time.Now()
+	f := datasource.TickerIdentity{Code: "159999.SZ", Name: "测试ETF", Kind: "etf", AssetType: "fund-etf"}
+	old, err := storeCatalogIdentities(ctx, s, map[string]datasource.TickerIdentity{f.Code: f}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Kind, f.AssetType = "fund", "fund-otc"
+	input := map[string]datasource.TickerIdentity{f.Code: f, "600001.SH": {Code: "600001.SH", Name: "测试股票", Kind: "stock"}}
+	var gaps []catalogGap
+	ids, err := storeCatalogWithGaps(ctx, s, input, now, &gaps)
+	if err != nil || len(ids) != 1 || ids["600001.SH"] == 0 || len(gaps) != 1 || gaps[0].Code != f.Code {
+		t.Fatal(ids, gaps, err)
+	}
+	for _, db := range []*sql.DB{s.OLTP.Reader, s.OLAP.DB} {
+		var kind string
+		if err := db.QueryRowContext(ctx, `SELECT kind FROM market_instrument WHERE code=? AND id=?`, f.Code, old[f.Code]).Scan(&kind); err != nil || kind != "etf" {
+			t.Fatal(kind, err)
+		}
+	}
+	if _, err = storeCatalogIdentities(ctx, s, input, now); err == nil {
+		t.Fatal("silent non-directory conflict")
+	}
+	reverse := f
+	reverse.Code = "159998.SZ"
+	if _, err = storeCatalogIdentities(ctx, s, map[string]datasource.TickerIdentity{reverse.Code: reverse}, now); err != nil {
+		t.Fatal(err)
+	}
+	reverse.Kind, reverse.AssetType = "etf", "fund-etf"
+	reverse.Name = "改名后的ETF"
+	var reverseGaps []catalogGap
+	if got, err := storeCatalogWithGaps(ctx, s, map[string]datasource.TickerIdentity{reverse.Code: reverse}, now, &reverseGaps); err != nil || len(got) != 0 || len(reverseGaps) != 1 {
+		t.Fatal(got, reverseGaps, err)
+	}
+	var unchanged bool
+	if err := s.OLTP.Reader.QueryRowContext(ctx, `SELECT name=? AND kind='fund' AND NOT EXISTS(SELECT 1 FROM market_instrument_alias WHERE instrument_id=i.id) FROM market_instrument i WHERE code=?`, f.Name, reverse.Code).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatal(unchanged, err)
+	}
+	f.Kind, f.AssetType = "stock", "a-share"
+	input[f.Code] = f
+	if _, err = storeCatalogWithGaps(ctx, s, input, now, &gaps); err == nil {
+		t.Fatal("stock conflict ignored")
 	}
 }
 

@@ -15,6 +15,7 @@ import UiSelect from '../components/forms/UiSelect.vue';
 import UiInput from '../components/forms/UiInput.vue';
 import UiDatePicker from '../components/forms/UiDatePicker.vue';
 import SideDrawer from '../components/SideDrawer.vue';
+import ManualResearchPanel from '../components/ManualResearchPanel.vue';
 import {boardNames, changeCell, runPrefill} from '../components/watch/watch-format';
 interface Quote {close:number;date:string;change_pct:number|null}
 interface Item {id:string;instrument_code:string;instrument_name?:string;instrument_kind?:string;note:string|null;active:boolean;daily_enabled:boolean;daily_agent_ids:string[];updated_at:string;latest_research_date?:string|null;quote:Quote|null;change_pct_60d:number|null;boards:{code:string;name:string}[]}
@@ -114,6 +115,7 @@ onMounted(async()=>{await load();const id=route.query.item,requested=route.query
 </script>
 <template><div class="watch">
   <header class="card card-head"><h1 class="page-title">自选研究</h1><span class="muted">{{ allActive.length }} 个自选</span></header>
+  <ManualResearchPanel kind="watch" subject="all" label="批量复核 · 已启用每日复核的自选" :disabled="!allActive.some(i => i.daily_enabled)" />
   <div class="card search-card"><UiInstrumentSearch ref="picker" :existing="allActive.map(i=>i.instrument_code)" :can-write="canWrite && !listError && !listLoading" :busy="busy" @choose="pick" /></div>
   <p v-if="notice&&!reading" role="status">{{ notice }}</p><p v-if="error&&!reading" role="alert">{{ error }}</p>
   <section class="card roster"><div class="card-head"><h2>{{ archived?'已移出':'自选列表' }}</h2><button v-if="items.some(i=>!i.active)||archived" class="btn small" @click="toggleArchive">{{ archived?'返回自选':'已移出' }}</button></div>
@@ -137,6 +139,7 @@ onMounted(async()=>{await load();const id=route.query.item,requested=route.query
     <template #meta><span class="pill" :class="{ok:current.daily_enabled}">{{ dailyPill(current) }}</span>
       <button class="btn ghost small" @click="openMarketDrawer({code:current.instrument_code,name:title(current),kind:current.instrument_kind||'auto'})">查看行情</button></template>
     <div class="watch-drawer"><p v-if="notice" role="status">{{ notice }}</p><p v-if="error" role="alert">{{ error }}</p>
+    <ManualResearchPanel kind="watch" :subject="current.id" :label="`单股研究 · ${title(current)}`" :disabled="!current.active" :agents="available" :initial-agents="current.daily_agent_ids" />
     <div class="hs-tiers">
       <section class="hs-tier"><h3 class="hs-tier-title">研究结论</h3>
         <p v-if="historyBusy&&!history.length" role="status">正在读取研究记录…</p>

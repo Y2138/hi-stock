@@ -223,6 +223,30 @@ export function shanghaiClock(now = new Date()): { date: string; minutes: number
   return { date, minutes, isWeekday };
 }
 
+export function sessionOfClock({ minutes, isWeekday }: ReturnType<typeof shanghaiClock>) {
+  if (!isWeekday) return '休市';
+  if (minutes < 570) return '盘前';
+  if (minutes >= 900) return '已收盘';
+  if (minutes >= 690 && minutes < 780) return '午休';
+  return '交易中';
+}
+
+/** 北京时间同一交易日内的有效行情年龄，午休期间停表，不能把昨收标成刚更新。 */
+export function intradayAge(asOf: string | null | undefined, now: Date) {
+  const at = Date.parse(asOf ?? "");
+  if (!Number.isFinite(at) || at > now.getTime()) return { text: "行情时效待核实", warn: true };
+  const clock = shanghaiClock(now);
+  if (shanghaiClock(new Date(at)).date !== clock.date || clock.minutes >= 15 * 60) {
+    return { text: "历史行情 · 原判断仅供参考", warn: true };
+  }
+  const morningEnd = Date.parse(`${clock.date}T11:30:00+08:00`);
+  const afternoonStart = Date.parse(`${clock.date}T13:00:00+08:00`);
+  const lunch = Math.max(0, Math.min(now.getTime(), afternoonStart) - Math.max(at, morningEnd));
+  const age = Math.floor((now.getTime() - at - lunch) / 60_000);
+  const note = age >= 20 ? " · 原判断仅供参考" : age >= 10 ? " · 入场条件待核价" : age >= 3 ? " · 行情可能已变化" : "";
+  return { text: `已过 ${age} 个交易分钟${note}`, warn: age >= 3 };
+}
+
 export interface EvidenceHighlight {
   summary: string;
   fields: Array<{ label: string; value: string }>;
