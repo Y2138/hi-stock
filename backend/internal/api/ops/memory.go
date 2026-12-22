@@ -34,6 +34,9 @@ type memoryView struct {
 	SourceSessionID      any            `json:"source_session_id"`
 	SourceRunType        any            `json:"source_run_type"`
 	SourceRunID          any            `json:"source_run_id"`
+	SourceType           string         `json:"source_type"`
+	SourceLabel          string         `json:"source_label"`
+	Domain               string         `json:"domain,omitempty"`
 	ReviewRef            any            `json:"review_ref"`
 	RefutedByRef         any            `json:"refuted_by_ref"`
 	RefutationConflict   any            `json:"refutation_conflict"`
@@ -82,11 +85,15 @@ func (a *API) memoryList(_ http.ResponseWriter, r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.queryMemories(context.Background(), status, kind, r.URL.Query().Get("keyword"), limit)
+	ctx := r.Context()
+	return a.queryMemories(ctx, status, kind, r.URL.Query().Get("keyword"), limit, func(item *memoryView) {
+		item.Domain = experienceDomainFromApplies(item.AppliesTo, item.Category, item.Scope)
+		a.experienceSourceFor(ctx, item)
+	})
 }
 
 func (a *API) memoryDetail(_ http.ResponseWriter, r *http.Request) (any, error) {
-	item, err := a.getMemory(context.Background(), strings.TrimSpace(r.PathValue("id")))
+	item, err := a.getMemory(r.Context(), strings.TrimSpace(r.PathValue("id")))
 	if err != nil {
 		return nil, err
 	}
@@ -559,7 +566,7 @@ func clampInt(value, min, max int64) int64 {
 	return value
 }
 
-func (a *API) queryMemories(ctx context.Context, status, kind, keyword string, limit int) ([]memoryView, error) {
+func (a *API) queryMemories(ctx context.Context, status, kind, keyword string, limit int, withSource func(*memoryView)) ([]memoryView, error) {
 	query := "SELECT " + memorySelect + " FROM agent_memory_artifact"
 	where := make([]string, 0, 1)
 	args := make([]any, 0, 1)
@@ -594,6 +601,9 @@ func (a *API) queryMemories(ctx context.Context, status, kind, keyword string, l
 			!strings.Contains(strings.ToLower(item.Content), keyword) {
 			continue
 		}
+		if withSource != nil {
+			withSource(&item)
+		}
 		out = append(out, item)
 		if len(out) >= limit {
 			break
@@ -613,6 +623,8 @@ func (a *API) getMemory(ctx context.Context, id string) (*memoryView, error) {
 	if err != nil {
 		return nil, err
 	}
+	item.Domain = experienceDomainFromApplies(item.AppliesTo, item.Category, item.Scope)
+	a.experienceSourceFor(ctx, &item)
 	return &item, nil
 }
 
@@ -680,6 +692,10 @@ func (a *API) scanMemoryRow(row rowScanner) (memoryView, error) {
 	item.SupersedesID = nullIntString(supersedesID)
 	if item.SourceRunType, err = resolveAny(sourceRunType); err != nil {
 		return item, err
+	}
+	sourceType, _ := item.SourceRunType.(string)
+	if sourceType == "manual" {
+		item.SourceType = sourceType
 	}
 	if item.ReviewRef, err = resolveAny(reviewRef); err != nil {
 		return item, err

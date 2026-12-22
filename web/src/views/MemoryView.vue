@@ -29,6 +29,7 @@ import {
   type ExperienceProposal,
   type ProposalResolution,
 } from "../api/experiences";
+import { experienceSourceText } from "../utils/experience-source";
 import SideDrawer from "../components/SideDrawer.vue";
 import UiDatePicker from "../components/forms/UiDatePicker.vue";
 import UiInput from "../components/forms/UiInput.vue";
@@ -446,7 +447,7 @@ onUnmounted(() => {
                 <div class="exp-name">{{ namedText(item.content || item.title) }}</div>
               </td>
               <td data-label="版本" class="num-col num">v{{ item.memory_version }}</td>
-              <td data-label="来源" class="muted-code">{{ item.review_ref || "无来源引用" }}</td>
+              <td data-label="来源">{{ experienceSourceText(item) }}</td>
               <td data-label="最近验证" class="num-col num">{{ when(item.last_verified_at) }}</td>
               <td data-label="状态"><span class="pill" :class="statusTone(item)">{{ statusText(item) }}</span></td>
             </tr>
@@ -668,7 +669,7 @@ onUnmounted(() => {
       <section class="drawer-block">
         <p class="drawer-lead">{{ namedText(detail.summary) || "（无摘要）" }}</p>
         <dl class="hs-facts">
-          <dt>来源</dt><dd>{{ detail.review_ref || "无来源引用" }}</dd>
+          <dt>来源</dt><dd>{{ experienceSourceText(detail) }}</dd>
           <dt>首次写入</dt><dd class="num">{{ when(detail.created_at) }}</dd>
           <dt>最近验证</dt><dd class="num">{{ when(detail.last_verified_at) }}</dd>
         </dl>
@@ -776,6 +777,7 @@ onUnmounted(() => {
 .state.err { border-color: var(--hs-status-danger); color: var(--hs-status-danger); background: var(--hs-danger-soft); }
 
 .exp-row { cursor: pointer; }
+.exp-table td[data-label="来源"] { white-space: nowrap; }
 /* 窄屏（DESIGN.md §4.7 / §5.2）：表格改为一条一卡的堆叠，不出现横向滚动条。
    列头进表头 aria 保留语义，卡片内用 data-label 还原字段名。 */
 @media (max-width: 767px) {

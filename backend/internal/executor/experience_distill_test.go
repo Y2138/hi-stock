@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/storage"
 )
@@ -425,6 +426,9 @@ func TestDistillToolsContract(t *testing.T) {
 		if tool.Spec.Name == "" || tool.Version == "" || tool.Handler == nil {
 			t.Fatalf("invalid tool registration: %+v", tool.Spec.Name)
 		}
+		if _, dup := byName[tool.Spec.Name]; dup {
+			t.Fatalf("duplicate tool: %s", tool.Spec.Name)
+		}
 		byName[tool.Spec.Name] = tool
 	}
 	for _, actionName := range []string{
@@ -453,6 +457,161 @@ func TestDistillToolsContract(t *testing.T) {
 	invoke := llm.EvidenceHook(f.store, distillEvidenceScope(run), "complete_experience_distill")
 	if _, err := invoke(t.Context(), byName["search_experiences"], json.RawMessage(`{}`)); err != nil {
 		t.Fatalf("search_experiences via EvidenceHook failed: %v", err)
+	}
+}
+
+func TestDistillWithoutMarketKeepsManualProposal(t *testing.T) {
+	f := newDistillFixture(t, "先写下判断依据，事后再核对。")
+	ctx := t.Context()
+	run, feed, err := loadDistillRun(ctx, f.store, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &storage.Store{OLTP: f.store.OLTP, Blobs: f.store.Blobs}
+	run.freezeMarket(ctx, store, func() time.Time { return run.cutoff }, nil)
+	usage := &distillUsage{}
+	invoke := llm.EvidenceHook(store, distillEvidenceScope(run), "complete_experience_distill")
+	for _, tool := range distillTools(store, run, feed, usage) {
+		if tool.Spec.Name != "propose_experience_create" {
+			continue
+		}
+		if _, err := invoke(ctx, tool, json.RawMessage(`{"title":"先记录后核对","summary":"判断留痕","content":"先记录依据，再核对实际结果。","invalidation":"没有原始记录时不核验","rationale":"依据投喂观点，行情未核实"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows := readProposals(t, store); len(rows) != 1 || rows[0].Status != "pending" {
+		t.Fatalf("proposals: %+v", rows)
+	}
+}
+
+func TestDistillFrozenMarket(t *testing.T) {
+	f := newDistillFixture(t, "观点。")
+	ctx := t.Context()
+	day := "2026-12-08"
+	at := time.Date(2026, 12, 8, 14, 1, 0, 0, marketTZ)
+	now := at.Add(time.Second)
+	clock := func() time.Time { return now }
+	run := distillRun{id: 1, scope: "global", day: day, cutoff: at, symbols: []string{"600519.SH"}}
+	bar := func(mins int, price float64) datasource.BarRecord {
+		return datasource.BarRecord{BarDate: day, BarTime: at.Add(time.Duration(mins) * time.Minute).Format(time.RFC3339), Freq: "30m", Close: price, Open: price, Low: price, High: price}
+	}
+	prev := 100.0
+	board := bar(-1, 102)
+	board.PrevClose = &prev
+	q := &intradayQuotes{CapturedAt: now, AsOf: now,
+		Indices: map[string]datasource.BarRecord{marketFive[0]: bar(-1, 3020), marketFive[1]: bar(-4, 9999)},
+		Stocks:  map[string]datasource.BarRecord{"600519.SH": bar(-1, 1525)},
+		Boards:  map[string]datasource.BarRecord{"BK": board}, catalog: []intradayBoard{{fact: marketBoardFact{Code: "BK", Kind: "industry"}}},
+		breadth: map[string]any{"bar_time": board.BarTime, "rising": 1234},
+	}
+	calls := 0
+	run.freezeMarket(ctx, f.store, clock, func(context.Context, *storage.Store, string) (*intradayQuotes, [][]datasource.BarRecord) {
+		calls++
+		return q, [][]datasource.BarRecord{{bar(-1, 3019), bar(29, 9999)}}
+	})
+	tools := distillMarketTools(f.store, run, distillInput{})
+	invoke := llm.EvidenceHook(f.store, distillEvidenceScope(run), "complete_experience_distill")
+	for _, tool := range tools {
+		if tool.Spec.Name == "read_market_breadth" {
+			if _, err := invoke(ctx, tool, json.RawMessage(`{}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	read := func(name string) string {
+		t.Helper()
+		for _, tool := range tools {
+			if tool.Spec.Name != name {
+				continue
+			}
+			out, err := tool.Handler(ctx, json.RawMessage(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(raw)
+		}
+		t.Fatalf("missing %s", name)
+		return ""
+	}
+	want := map[string]string{"read_index_intraday": "3019", "read_limit_structure": "NO_LIMIT_EVENT", "read_market_breadth": "1234", "read_symbol_technicals": "1525", "read_sector_digest": "BK"}
+	before := map[string]string{}
+	for name, marker := range want {
+		before[name] = read(name)
+		if !strings.Contains(before[name], marker) || !strings.Contains(before[name], `"as_of":"2026-12-08T14:00:00+08:00"`) || strings.Contains(before[name], "9999") {
+			t.Fatalf("%s: %s", name, before[name])
+		}
+	}
+	now = at.Add(2 * time.Hour)
+	clear(q.Indices)
+	clear(q.Stocks)
+	clear(q.Boards)
+	clear(q.breadth)
+	f.execOLAP(`UPDATE market_limit_event SET fetched_at='2026-12-08 05:30:00+00'`)
+	f.execOLAP(`UPDATE market_bar SET close=9999 WHERE instrument_id=2`)
+	for name, original := range before {
+		if got := read(name); got != original {
+			t.Fatalf("%s changed: %s", name, got)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("fetched %d times", calls)
+	}
+}
+
+func TestDistillColdBatchFreezesAtSourceTime(t *testing.T) {
+	f := newDistillFixture(t, "观点。")
+	start := time.Date(2026, 12, 8, 13, 2, 0, 0, marketTZ)
+	now := start
+	run := distillRun{day: "2026-12-08", cutoff: start, attempt: 1}
+	stamp := start.Add(2 * time.Second)
+	run.freezeMarket(t.Context(), f.store, func() time.Time { return now }, func(context.Context, *storage.Store, string) (*intradayQuotes, [][]datasource.BarRecord) {
+		now = start.Add(3 * time.Second)
+		return &intradayQuotes{CapturedAt: now, AsOf: stamp, Indices: map[string]datasource.BarRecord{
+			marketFive[0]: {BarDate: run.day, BarTime: stamp.Format(time.RFC3339), Close: 123},
+			marketFive[1]: {BarDate: run.day, BarTime: now.Format(time.RFC3339), Close: 999},
+		}, breadth: map[string]any{"bar_time": stamp.Format(time.RFC3339), "rising": 1234}}, nil
+	})
+	if run.live == nil || !run.cutoff.Equal(stamp) || len(run.live.indices) != 1 || run.live.indices[marketFive[0]].Close != 123 || run.live.breadth["rising"] != 1234 {
+		t.Fatalf("bad freeze: %+v", run.live)
+	}
+}
+
+func TestDistillRejectsCrossSessionAndHistoricalFetch(t *testing.T) {
+	f := newDistillFixture(t, "观点。")
+	ctx := t.Context()
+	for _, tc := range []struct {
+		start, end string
+		calls      int
+	}{
+		{"2026-12-08T11:29:59", "2026-12-08T11:30:00", 1},
+		{"2026-12-08T12:59:59", "2026-12-08T13:00:00", 1},
+		{"2026-12-08T14:59:59", "2026-12-08T15:00:00", 1},
+		{"2026-12-09T10:00:00", "2026-12-09T10:00:01", 0},
+	} {
+		now, _ := time.Parse(time.RFC3339, tc.start+"+08:00")
+		run := distillRun{day: "2026-12-08", cutoff: now}
+		calls := 0
+		run.freezeMarket(ctx, f.store, func() time.Time { return now }, func(context.Context, *storage.Store, string) (*intradayQuotes, [][]datasource.BarRecord) {
+			calls++
+			now, _ = time.Parse(time.RFC3339, tc.end+"+08:00")
+			return &intradayQuotes{}, nil
+		})
+		if calls != tc.calls {
+			t.Fatalf("%s: calls=%d", tc.start, calls)
+		}
+		if tc.calls > 0 && (run.live == nil || !run.live.asOf.IsZero() || run.live.gaps[0] != "INTRADAY_UNAVAILABLE") {
+			t.Fatalf("%s: %+v", tc.start, run.live)
+		}
+		if tc.calls == 0 && run.live != nil {
+			t.Fatal("historical run used live market")
+		}
+		if _, err := distillSymbolBarsTool(f.store, run).Handler(ctx, json.RawMessage(`{"codes":["999999.SH"]}`)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

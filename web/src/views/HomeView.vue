@@ -1,5 +1,11 @@
 <script setup lang="ts">
-// 首页的报告、消息和行情各自标明时点。盘中只轮询指数行情。
+import HomeBreadth from '../components/HomeBreadth.vue';
+import HomeForecast from '../components/HomeForecast.vue';
+import HomeBoards from '../components/HomeBoards.vue';
+import HomeStocks from '../components/HomeStocks.vue';
+import HomeEvents from '../components/HomeEvents.vue';
+import {shanghaiClock} from '../utils/analysis-format';
+import {homePhase,signedPct,boardLeaders,type Pulse} from '../utils/home-market';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { today } from "@internationalized/date";
@@ -14,15 +20,8 @@ interface IndexRow {
   code: string; name: string; price: number | null; change_pct: number | null;
   bar_date: string | null; as_of: string | null; fetched_at: string | null;
   price_source: "close" | "intraday" | "quote" | "day" | null; points: Point[]; segments: Point[][];
-  freq: "5m" | "30m" | "60m" | null; coverage: Coverage | null; gap: string | null;
-}
-interface GapItem { code: string; label: string; impact: string | null }
-interface Report {
-  run_id: string; status: string; formal: boolean; trigger_kind: string;
-  target_date: string; for_date: string | null; session_phase: string | null;
-  analysis_at: string; market_as_of: string | null;
-  headline: string | null; commentary: string | null; findings: string[];
-  status_label: string; material_gaps: GapItem[]; source: "pipeline" | "legacy";
+  freq: "1m" | "5m" | "30m" | "60m" | null; coverage: Coverage | null; gap: string | null;
+  quote_provider?:string; chart_provider?:string;
 }
 interface Failure {
   run_id: string; status: string; target_date: string | null;
@@ -73,7 +72,7 @@ interface Briefing extends IndexBoardView {
     market: BlockStatus; indices: BlockStatus; news: BlockStatus; sector_today: BlockStatus;
     recap: BlockStatus; pool_review: BlockStatus; watch_research: BlockStatus;
   };
-  latest_market: Report | null; latest_failure: Failure | null;
+  latest_failure: Failure | null;
   news_bias: NewsBias; quick_entries: Quick[];
   sector_today: SectorToday | null;
   daily_results: { recap: RecapRow | null; pool_review: PoolRow | null; watch_research: WatchRow | null } | null;
@@ -106,7 +105,7 @@ async function refreshIndices() {
   const result = await apiClient.get<IndexBoardView & { status: BlockStatus }>("/api/workbench/home/indices");
   indicesLoading = false;
   if (id !== seq || !data.value) return;
-  if (!result.ok || result.data.status.state === "error") {
+  if (!result.ok) {
     data.value.blocks.indices = { state: "error", message: "最新行情读取失败，稍后自动重试" };
     return;
   }
@@ -120,6 +119,9 @@ async function load(): Promise<void> {
   const id = ++seq;
   loading.value = true; error.value = "";
   const date = selectedDay.value;
+  const day=date||currentDay.value;
+  now.value=new Date();risks.value=[];highlights.value='';pulse.value=null;previous.value='';nextRun.value='';next.value='';plan.value=false;chart.value=false;
+  void loadPulse(day);void sessions(day,id);refreshKey.value++;
   const res = await apiClient.get<Briefing>(`/api/workbench/home/briefing${date ? `?date=${encodeURIComponent(date)}` : ""}`);
   if (id !== seq) return;
   loading.value = false;
@@ -165,33 +167,29 @@ function onDocumentKey(event: KeyboardEvent): void {
 
 onMounted(() => {
   void load();
-  indexTimer = setInterval(() => void refreshIndices(), 60_000);
+  indexTimer = setInterval(updateClock, 60_000);
   document.addEventListener("mousedown", onDocumentPointer);
   document.addEventListener("keydown", onDocumentKey);
-  document.addEventListener("visibilitychange", refreshIndices);
+  document.addEventListener("visibilitychange", updateClock);
 });
 onBeforeUnmount(() => {
   clearInterval(indexTimer);
   document.removeEventListener("mousedown", onDocumentPointer);
   document.removeEventListener("keydown", onDocumentKey);
-  document.removeEventListener("visibilitychange", refreshIndices);
+  document.removeEventListener("visibilitychange", updateClock);
   seq += 1;
 });
 
 const blocks = computed(() => data.value?.blocks ?? null);
-const marketError = computed(() => blocks.value?.market.state === "error");
 const indicesError = computed(() => blocks.value?.indices.state === "error");
 const newsError = computed(() => blocks.value?.news.state === "error");
 
 const mainIndex = computed(() => data.value?.indices.find((row) => row.code === selected.value)
   ?? data.value?.indices.find((row) => row.code === data.value?.main_index_code)
   ?? null);
-const report = computed(() => data.value?.latest_market ?? null);
 const failure = computed(() => data.value?.latest_failure ?? null);
 const news = computed<NewsBias>(() => data.value?.news_bias
   ?? { label: "未知", as_of: null, summary: null, target_date: null, stale: true, previous: null });
-const reportLink = computed(() => report.value
-  ? `/expectation?date=${report.value.target_date}&run=${report.value.run_id}` : null);
 // 首页只报大盘盘后任务的最新失败（服务端同口径）；任务页需要任务码才能定位到该运行。
 const FAILURE_JOB_CODE = "market_postclose_expectation";
 const failureLink = computed(() => failure.value
@@ -201,27 +199,6 @@ const failureLink = computed(() => failure.value
 function openRun(runId: string | number | null | undefined): void {
   openTaskRunDrawer({ runId: String(runId ?? ""), kind: "agent" });
 }
-const formalLabel = computed(() => {
-  const item = report.value;
-  if (!item) return "";
-  if (item.formal) return "正式";
-  return item.trigger_kind === "manual" ? "手动 · 非正式" : "非正式";
-});
-const PHASE_LABELS: Record<string, string> = { preopen: "盘前", intraday: "盘中", postclose: "盘后", recap: "复盘" };
-const phaseLabel = computed(() => {
-  const phase = report.value?.session_phase;
-  return phase ? PHASE_LABELS[phase] ?? "" : "";
-});
-const commentaryHead = computed(() => {
-  const text = report.value?.commentary ?? "";
-  const at = text.indexOf("。");
-  return at > 0 ? text.slice(0, at + 1) : text;
-});
-const commentaryRest = computed(() => {
-  const text = report.value?.commentary ?? "";
-  const at = text.indexOf("。");
-  return at > 0 ? text.slice(at + 1).trim() : "";
-});
 /** 当日结果的目标日：服务端按北京时间给出；取不到时留空，不用本机日期顶替。 */
 const todayLabel = computed(() => {
   const target = data.value?.daily_results?.recap?.target_date
@@ -236,15 +213,6 @@ const SECTOR_STATUS_TEXT: Record<BusinessStatus, string> = {
   published: "已发布", partial: "部分成功", no_candidates: "无候选", no_work: "无待复核",
   pending: "进行中", failed: "失败", unpublished: "未发布",
 };
-const sectorStatusText = computed(() => sector.value ? SECTOR_STATUS_TEXT[sector.value.status] : "");
-const sectorTriggerLabel = computed(() => {
-  const item = sector.value;
-  if (!item) return "";
-  const trigger = item.trigger_kind === "cron" ? "定时" : item.trigger_kind === "manual" ? "手动" : item.trigger_kind === "retry" ? "重试" : "";
-  if (item.formal === true) return trigger ? `${trigger} · 正式` : "正式";
-  if (item.formal === false) return trigger ? `${trigger} · 非正式` : "非正式";
-  return trigger;
-});
 /** 三行当日结果：每行自己拼一句可核的摘要，读面失败只影响这一行。 */
 interface DailyRowView {
   key: DailyKey; label: string; state: BlockStatus["state"]; status: BusinessStatus | "";
@@ -295,12 +263,6 @@ const dailyRows = computed<DailyRowView[]>(() => {
       return [watch.message ?? "", watch.instrument_code ? `最新：${watch.instrument_code}` : ""].filter(Boolean).join(" · ");
     }, (item) => productLink(item, "查看最新报告")),
   ];
-});
-const gapSummary = computed(() => {
-  if (!report.value) return "暂无可评估缺项的报告。";
-  const list = report.value?.material_gaps ?? [];
-  if (!list.length) return "本次报告没有记录影响判断的缺项。";
-  return `${list.length} 项数据缺口，按条列出，不猜测补数。`;
 });
 const freqLabel = computed(() => mainIndex.value?.freq ? `${parseInt(mainIndex.value.freq, 10)} 分钟线` : "无分时");
 const coverageText = computed(() => {
@@ -359,10 +321,10 @@ const mainDot = computed(() => dotOf(mainIndex.value));
 
 function priceLabel(row: IndexRow): string {
   if (row.price_source === "close") return `${row.bar_date} 收盘 15:00`;
-  if (row.price_source === "quote") return `最新报价 ${clockShort(row.as_of)}`;
+  if (row.price_source === "quote") return `${row.quote_provider==='tencent'?'腾讯报价':'最新报价'} ${clockShort(row.as_of)}`;
   if (row.price_source === "intraday") return `分时截至 ${clockShort(row.as_of)}`;
   if (row.price_source === "day") return `${row.bar_date} 日线时点未确认`;
-  return "暂无可用行情";
+  return row.gap || "暂无可用行情";
 }
 
 function dotOf(row: IndexRow | null): { x: number; y: number } | null {
@@ -396,10 +358,57 @@ function tone(value: number | null): string {
   if (value === null || !Number.isFinite(value) || value === 0) return "";
   return value > 0 ? "up" : "down";
 }
-function statusTone(status: string): string {
-  if (status === "success") return "ok";
-  if (status === "partial") return "warn";
-  return "bad";
+const now = ref(new Date());
+const pulse=ref<Pulse|null>(null), pulseError=ref(false), pulseBusy=ref(false), refreshKey=ref(0), risks=ref<string[]>([]);
+const previous=ref(''), next=ref(''), nextRun=ref(''), plan=ref(false),chart=ref(false);
+const phase=computed(()=>homePhase(shanghaiClock(now.value).minutes,pulse.value?.open,!!selectedDay.value));
+const sectorRun=computed(()=>plan.value&&nextRun.value?nextRun.value:sector.value?.run_id??'');
+const lead=computed(()=>boardLeaders(pulse.value,'领涨行业')[0]);
+const highlights=ref('');
+const pickLabel=ref('');
+function indexAmount(code:string){
+ const value=pulse.value?.index_amounts?.[code],previous=pulse.value?.previous_amounts?.[code];
+ if(!value)return '';
+ return `成交 ${(value/1e8).toFixed(0)} 亿${previous?` · 较前日 ${signedPct((value/previous-1)*100)}`:''}`;
+}
+const modules=computed(()=>{
+ if(phase.value==='盘前计划')return ['events','forecast','boards','stocks'];
+ if(['早盘观察','午后跟踪','午间回顾'].includes(phase.value))return ['boards','stocks','forecast','events'];
+ if(phase.value==='晚间复盘')return ['boards','forecast','stocks','events'];
+ if(phase.value==='休市')return ['events','boards','stocks','forecast'];
+ return ['forecast','boards','stocks','events'];
+});
+let pulseSeq=0;
+async function loadPulse(day:string,retry=false){
+ const id=++pulseSeq;pulseBusy.value=true;
+ const r=await apiClient.get<Pulse>(`/api/workbench/home/pulse?date=${day}${retry?'&retry=1':''}`);
+ if(id!==pulseSeq)return;
+ pulseBusy.value=false;pulseError.value=!r.ok||r.data.date!==day;
+ pulse.value=r.ok&&r.data.date===day?r.data:null;
+}
+async function sessions(day:string,id:number){
+ const [b,n,t]=await Promise.all([
+  apiClient.get<{prev_open_date:string|null}>(`/api/workbench/index-board?date=${day}`),
+  apiClient.get<{for_date:string}>(`/api/workbench/expectations/next-open?date=${day}`),
+  apiClient.get<{items:{session_phase:string;formal:boolean;published:boolean;run_id:string}[]}>(`/api/workbench/analysis/sector/timeline?date=${day}`)
+ ]);
+ if(id!==seq)return;
+ previous.value=b.ok?b.data.prev_open_date??'':'';next.value=n.ok?n.data.for_date??'':'';
+ nextRun.value=next.value&&t.ok?[...t.data.items].reverse().find(r=>r.published&&r.formal&&r.session_phase==='postclose')?.run_id??'':'';
+ plan.value=!!nextRun.value&&!selectedDay.value;
+}
+function jump(id:string){
+ const target=document.getElementById(id);
+ if(!target)return;
+ target.tabIndex=-1;
+ target.focus({preventScroll:true});
+ target.scrollIntoView({block:'start'});
+}
+function updateClock(){
+ if(document.hidden||loading.value)return;
+ const before=phase.value;now.value=new Date();
+ if(currentDay.value!==today('Asia/Shanghai').toString()||before!==phase.value){void load();return}
+ if(!selectedDay.value&&data.value?.refresh_indices){void refreshIndices();if(!pulseBusy.value)void loadPulse(viewDay.value)}
 }
 </script>
 
@@ -407,15 +416,14 @@ function statusTone(status: string): string {
   <div class="home" data-testid="home-cockpit">
     <div class="home-head">
       <div>
-        <h1>驾驶舱</h1>
-        <p class="muted head-note num">{{ selectedDay ? "历史回看" : "今日 · 北京时间" }}</p>
+        <h1>市场驾驶舱 <span class="phase">{{phase}}</span></h1>
       </div>
       <div class="head-actions">
         <div class="date-actions">
           <UiDatePicker :model-value="viewDay" :max="currentDay" aria-label="驾驶舱日期" @update:model-value="selectDay" />
           <button v-if="selectedDay" class="btn small" type="button" @click="selectDay('')">回到今天</button>
         </div>
-        <div class="news-actions">
+        <div v-if="news.label!=='未知'||newsError" class="news-actions">
         <button ref="pillRef" type="button" class="bias-pill num" data-testid="home-news" :disabled="loading"
                 :aria-expanded="newsOpen" aria-controls="home-news-popover"
                 @click="newsOpen = !newsOpen">
@@ -448,16 +456,7 @@ function statusTone(status: string): string {
       </div>
     </div>
 
-    <!-- 首屏加载：按真实驾驶舱骨架（主分时 / 四指矩阵 / 解析 / 缺项 / 磁贴）占位，不跳版（DESIGN.md §6.2） -->
     <div v-if="loading" class="skeleton-home" role="status" aria-label="正在读取驾驶舱" data-testid="home-skeleton">
-      <div class="stage">
-        <div class="card sk-focus">
-          <span class="hs-skeleton sk-line head"></span>
-          <span class="hs-skeleton sk-chart"></span>
-          <div class="sk-slots">
-            <span v-for="slot in 3" :key="slot" class="hs-skeleton sk-slot"></span>
-          </div>
-        </div>
         <div class="matrix">
           <div v-for="card in 4" :key="card" class="sk-index">
             <span class="hs-skeleton sk-line"></span>
@@ -465,7 +464,6 @@ function statusTone(status: string): string {
             <span class="hs-skeleton sk-mini"></span>
           </div>
         </div>
-      </div>
       <div class="stage">
         <div v-for="block in 2" :key="block" class="card sk-block">
           <span class="hs-skeleton sk-line head"></span>
@@ -500,7 +498,28 @@ function statusTone(status: string): string {
         <a v-if="failureLink" :href="failureLink" data-testid="home-failure-link">查看该次运行</a>
       </p>
 
-      <div class="stage">
+        <section class="matrix" role="group" aria-label="四指数" data-testid="home-indices">
+          <button v-for="row in data.indices" :key="row.code" type="button" class="index-card"
+                  :disabled="!miniPaths(row).length" :class="{ active: chart && row.code === selected }" :aria-pressed="chart && row.code === selected"
+                  :data-testid="`index-card-${row.code}`" @click="chart = selected!==row.code || !chart; selected=row.code">
+            <span class="index-top">
+              <span class="name">{{ row.name }}</span>
+              <span class="code num">{{ row.code }}</span>
+            </span>
+            <span class="index-mid">
+              <span class="price num">{{ row.price === null ? "—" : row.price.toFixed(2) }}</span>
+              <span class="pct num" :class="tone(row.change_pct)">{{ signed(row.change_pct) }}</span>
+            </span>
+            <svg v-if="miniPaths(row).length" class="mini" viewBox="0 0 100 16" preserveAspectRatio="none"
+                 aria-hidden="true">
+              <path v-for="(d, index) in miniPaths(row)" :key="index" :d="d" fill="none"
+                    stroke="currentColor" stroke-width="1" vector-effect="non-scaling-stroke" />
+            </svg>
+            <span class="asof muted num">{{ priceLabel(row) }}{{row.freq ? ` · ${row.chart_provider==='tencent'?'腾讯 ':''}${row.freq}` : '' }}</span>
+            <span v-if="indexAmount(row.code)" class="asof num">{{indexAmount(row.code)}}</span>
+          </button>
+        </section>
+      <div v-if="(chart && mainPaths.length) || indicesError">
         <section class="card focus hoverable" data-testid="home-chart"
                  :data-state="blocks?.indices.state">
           <div class="card-head">
@@ -552,138 +571,36 @@ function statusTone(status: string): string {
           </template>
         </section>
 
-        <section class="matrix" role="group" aria-label="四指数" data-testid="home-indices">
-          <button v-for="row in data.indices" :key="row.code" type="button" class="index-card"
-                  :class="{ active: row.code === selected }" :aria-pressed="row.code === selected"
-                  :data-testid="`index-card-${row.code}`" @click="selected = row.code">
-            <span class="index-top">
-              <span class="name">{{ row.name }}</span>
-              <span class="code num">{{ row.code }}</span>
-            </span>
-            <span class="index-mid">
-              <span class="price num">{{ row.price === null ? "—" : row.price.toFixed(2) }}</span>
-              <span class="pct num" :class="tone(row.change_pct)">{{ signed(row.change_pct) }}</span>
-            </span>
-            <svg v-if="miniPaths(row).length" class="mini" viewBox="0 0 100 16" preserveAspectRatio="none"
-                 aria-hidden="true">
-              <path v-for="(d, index) in miniPaths(row)" :key="index" :d="d" fill="none"
-                    stroke="currentColor" stroke-width="1" vector-effect="non-scaling-stroke" />
-            </svg>
-            <span v-else class="mini-empty muted">无分时</span>
-            <span class="asof muted num">{{ priceLabel(row) }}</span>
-          </button>
-        </section>
       </div>
 
-      <div class="stage">
-        <section class="card report hoverable" data-testid="home-report" :data-state="blocks?.market.state">
-          <div class="card-head">
-            <h2>大盘核心解析<template v-if="report"> ·
-              <button type="button" class="run-link num" data-testid="home-report-run"
-                      @click="openRun(report.run_id)">批次 #{{ report.run_id }}</button></template></h2>
-            <a v-if="reportLink" class="head-link" :href="reportLink" data-testid="home-report-link">查看完整大盘结论 →</a>
-          </div>
-          <div v-if="marketError" class="block-error" data-testid="home-market-error">
-            <p>{{ blocks?.market.message }}</p>
-            <button type="button" class="btn small" data-testid="home-market-retry" @click="load">重试</button>
-          </div>
-          <template v-else-if="report">
-            <p class="report-meta num">
-              <button type="button" class="run-link num" data-testid="home-report-run-meta"
-                      @click="openRun(report.run_id)">运行 #{{ report.run_id }}</button>
-              <span class="pill" :class="statusTone(report.status)">{{ report.status_label }}</span>
-              <span>{{ formalLabel }}</span>
-              <span v-if="phaseLabel">{{ phaseLabel }}</span>
-              <span>分析日 {{ report.target_date }}</span>
-              <span>适用日 {{ report.for_date ?? "未记录" }}</span>
-              <span v-if="report.source === 'legacy'" class="pill">旧协议报告</span>
-            </p>
-            <p class="report-times num small muted">
-              <span>行情截至 {{ clockFull(report.market_as_of) }}</span>
-              <span>分析时点 {{ clockFull(report.analysis_at) }}</span>
-            </p>
-            <p v-if="commentaryHead" class="headline">{{ commentaryHead }}</p>
-            <p v-if="commentaryRest" class="commentary">{{ commentaryRest }}</p>
-            <p v-else-if="!commentaryHead" class="muted">本次报告没有可读正文摘要。</p>
-            <ul v-if="report.findings.length" class="findings" data-testid="home-report-findings">
-              <li v-for="item in report.findings" :key="item">{{ item }}</li>
-            </ul>
-          </template>
-          <p v-else class="muted" data-testid="home-report-empty">
-            {{ selectedDay ? `${viewDay} 暂无已发布的大盘报告。` : "暂无已发布且有正文的大盘报告。" }}
-          </p>
-        </section>
-
-        <section class="card gaps hoverable" data-testid="home-gaps">
-          <div class="card-head">
-            <h2>影响判断的缺项<template v-if="report">（{{ report.material_gaps.length }}）</template></h2>
-          </div>
-          <p class="muted small">{{ gapSummary }}</p>
-          <details v-if="report?.material_gaps.length" class="gap-list">
-            <summary>展开明细</summary>
-            <ul>
-              <li v-for="gap in report.material_gaps" :key="gap.code + gap.label">
-                <span class="num">{{ gap.code }}</span>：{{ gap.label }}
-              </li>
-            </ul>
-          </details>
-          <p class="muted small gap-foot">
-            截至时点 {{ clockFull(report?.market_as_of ?? null) }} · 首页只读结论，不提供快照或原始数据入口。
-          </p>
-        </section>
+      <div v-if="pulseError" class="block-error">市场广度读取失败 <button class="btn small" @click="loadPulse(viewDay)">重试</button></div>
+      <div v-else-if="!pulse" role="status" class="muted">正在核对市场广度及量能…</div>
+      <div v-else-if="!pulse.open || phase==='盘前计划'" class="card">{{phase==='休市'?'当日休市':phase==='盘前计划'?'尚未开盘，先看事件和交易计划。':'交易日历未确认'}} <button v-if="previous" class="btn small" @click="selectDay(previous)">回看 {{previous}}</button></div>
+      <HomeBreadth v-else :pulse="pulse" :time="clockShort(pulse.as_of)" />
+      <div v-if="pulse?.open && phase!=='盘前计划' && (pulse.up==null || !pulse.industries?.length || pulse.limit_up==null || pulse.limit_down==null || pulse.broken==null)" class="block-error" role="status">{{[pulse.up==null?'个股行情':'',!pulse.industries?.length?'行业行情':'',pulse.limit_up==null||pulse.limit_down==null||pulse.broken==null?'涨跌停或炸板':''].filter(Boolean).join('、')}}暂缺 <button class="btn small" :disabled="pulseBusy" @click="loadPulse(viewDay,true)">{{pulseBusy?'读取中…':'重试'}}</button></div>
+      <nav class="highlights" aria-label="重点速览">
+        <a href="#directions" @click.prevent="jump('directions')"><span>领涨行业</span><b v-if="lead">{{lead.name}} <em class="num">{{signedPct(lead.change_pct)}}</em></b><b v-else>板块强弱</b></a>
+        <a href="#directions" @click.prevent="jump('directions')"><span>研究方向</span><b>{{highlights||'查看板块研究'}}</b></a>
+        <a href="#ideas" @click.prevent="jump('ideas')"><span>重点个股</span><b>{{pickLabel||'查看名单'}} →</b></a>
+        <a href="#stories" @click.prevent="jump('stories')"><span>市场消息</span><b>事件与商品 →</b></a>
+      </nav>
+      <div v-if="risks.length || sector?.later_failure || sectorError" class="card alerts" role="status">
+        <strong>风险提醒</strong><span v-for="r in risks.slice(0,3)" :key="r">{{r}}</span><RouterLink v-if="risks.length>3" to="/pool">其余 {{risks.length-3}} 项 →</RouterLink>
+        <a v-if="sector?.later_failure" :href="sector.later_failure.link">板块 #{{sector.later_failure.run_id}} 失败</a>
+        <button v-if="sectorError" class="btn small" @click="load">板块读取失败，重试</button>
       </div>
-
-      <div class="stage">
-        <section class="card sector hoverable" data-testid="home-sector" :data-state="blocks?.sector_today.state"
-                 :data-status="sector?.status ?? ''">
+      <template v-for="section in modules" :key="section">
+        <HomeForecast v-if="section==='forecast'" :day="viewDay" :previous="previous" :phase="phase" :indices="data.indices" :refresh-key="refreshKey" />
+        <template v-if="section==='boards'">
+          <div v-if="nextRun" class="head-actions"><button class="btn small" :aria-pressed="!plan" @click="plan=false">当日关注 · {{viewDay}}</button><button class="btn small" :aria-pressed="plan" @click="plan=true">下期计划 · {{next}}</button></div>
+          <HomeBoards id="directions" :run="sectorRun" :day="viewDay" :applies="plan?next:viewDay" :produced="plan?viewDay:sector?.produced_date??''" :message="sector?.message??''" :pulse="pulse" :loading="pulseBusy" :refresh-key="refreshKey" @highlight="highlights=$event" @pick-label="pickLabel=$event" />
+        </template>
+        <HomeStocks id="ideas" v-if="section==='stocks'" :day="viewDay" :historical="!!selectedDay" :sector-run="sectorRun" :refresh-key="refreshKey" :quote-key="pulse?.as_of" @risks="risks=$event" />
+        <HomeEvents id="stories" v-if="section==='events'" :day="viewDay" :historical="!!selectedDay" :refresh-key="refreshKey" />
+      </template>
+        <section class="card daily hoverable" aria-label="研究进度" data-testid="home-daily">
           <div class="card-head">
-            <h2>{{ selectedDay ? '当日关注板块' : '今日关注板块' }}<template v-if="sector?.run_id && sector.branches_done !== null"> ·
-              <button type="button" class="run-link num" data-testid="home-sector-run"
-                      @click="openRun(sector.run_id)">批次 #{{ sector.run_id }}</button></template></h2>
-            <a v-if="sector?.link" class="head-link" :href="sector.link" data-testid="home-sector-link">
-              {{ sector.branches_done !== null ? "查看原批次" : "查看该次运行" }} →
-            </a>
-          </div>
-          <div v-if="sectorError" class="block-error" data-testid="home-sector-error">
-            <p>{{ blocks?.sector_today.message }}</p>
-            <button type="button" class="btn small" data-testid="home-sector-retry" @click="load">重试</button>
-          </div>
-          <template v-else-if="sector">
-            <template v-if="sector.branches_done !== null">
-              <p class="report-meta num">
-                <span class="pill" :class="sector.status === 'partial' ? 'warn' : sector.status === 'no_candidates' ? '' : 'ok'"
-                      data-testid="home-sector-status">{{ sectorStatusText }}</span>
-                <span>产出日 {{ sector.produced_date }}</span>
-                <span>适用日 {{ sector.for_date ?? "未记录" }}</span>
-                <span v-if="sectorTriggerLabel">{{ sectorTriggerLabel }}</span>
-              </p>
-              <p class="sector-boards" data-testid="home-sector-boards">
-                <span v-for="board in sector.boards" :key="board.board_code" class="board-chip">{{ board.name }}</span>
-                <span v-if="!sector.boards.length" class="muted">本次结论没有记录板块名称</span>
-              </p>
-              <p class="muted small num">
-                已完成分支 {{ sector.branches_done }}/{{ sector.branches_total }} · 候选 {{ sector.candidates }} 只（跨分支去重，不等于已入池）
-                <template v-if="sector.for_date_source === 'calendar'">· 适用日按交易日历推出</template>
-              </p>
-              <p v-if="sector.message" class="sector-note">{{ sector.message }}</p>
-            </template>
-            <p v-else class="sector-empty" data-testid="home-sector-empty">
-              <span v-if="sector.status === 'pending' || sector.status === 'failed'" class="pill"
-                    :class="sector.status === 'pending' ? 'warn' : 'bad'" data-testid="home-sector-status">{{ sectorStatusText }}</span>
-              <span class="muted">{{ sector.message }}</span>
-            </p>
-            <p v-if="sector.later_failure" class="later-failure num" data-testid="home-sector-later-failure">
-              <button type="button" class="run-link" data-testid="home-sector-later-run"
-                      @click="openRun(sector.later_failure.run_id)">更晚的运行 #{{ sector.later_failure.run_id }}</button>
-              失败<template v-if="sector.later_failure.finished_at">（结束于 {{ clockFull(sector.later_failure.finished_at) }}）</template>，不影响上面的批次。
-              <a :href="sector.later_failure.link">查看该次运行</a>
-            </p>
-          </template>
-        </section>
-
-        <section class="card daily hoverable" aria-label="其他当日结论" data-testid="home-daily">
-          <div class="card-head">
-            <h2>其他当日结论</h2>
+            <h2>研究进度</h2>
             <span class="muted small num">{{ todayLabel }}</span>
           </div>
           <ul class="daily-list">
@@ -704,7 +621,6 @@ function statusTone(status: string): string {
             </li>
           </ul>
         </section>
-      </div>
 
       <nav class="tiles" aria-label="快捷入口" data-testid="home-quick">
         <RouterLink v-for="item in data.quick_entries" :key="item.key" class="tile" :to="item.to">
@@ -743,7 +659,7 @@ function statusTone(status: string): string {
 .small { font-size:12px }
 @media (max-width:767px) {
   .head-actions { width:100% }
-  .date-actions { width:100% }
+  .date-actions { width:auto }
   .head-actions :is(button, .control) { min-height:44px }
   .popover { left:0; right:auto }
 }
@@ -774,7 +690,7 @@ function statusTone(status: string): string {
 }
 .slot { display:flex; flex-direction:column; gap:2px; font-size:12px }
 .slot-label { color:var(--hs-text-muted) }
-.matrix { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:10px; align-content:start }
+.matrix { display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; align-content:start }
 .index-card {
   display:flex; flex-direction:column; gap:4px; text-align:left; cursor:pointer;
   background:var(--hs-bg-surface); border:1px solid var(--hs-border-subtle);
@@ -796,27 +712,6 @@ function statusTone(status: string): string {
 .stage { display:grid; grid-template-columns:minmax(0,1.55fr) minmax(0,1fr); gap:14px; align-items:start }
 .report-meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 0; font-size:13px; font-variant-numeric:tabular-nums }
 .report-times { display:flex; flex-wrap:wrap; gap:14px; margin:6px 0 0 }
-/* Lead Conclusion 14px / 1.50 / 600，主标题再大一级；正文 13px / 1.62，拉开阅读呼吸感 */
-.headline { margin:12px 0 0; font-size:15px; font-weight:600; line-height:1.5; letter-spacing:-0.005em }
-.commentary { margin:6px 0 0; font-size:13px; line-height:1.62; color:var(--hs-text-secondary) }
-.findings { margin:8px 0 0; padding-left:18px; font-size:13px; color:var(--hs-text-secondary) }
-.findings li + li { margin-top:2px }
-.gap-text { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
-.gaps .gap-list { margin-top:6px; font-size:13px }
-.gaps .gap-list summary { cursor:pointer; color:var(--hs-accent-text) }
-.gaps .gap-list ul { margin:6px 0 0; padding-left:18px }
-.gap-foot { margin:10px 0 0 }
-.block-error { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:8px; font-size:13px; color:var(--hs-status-danger) }
-.block-error p { margin:0 }
-.sector-boards { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 0 }
-.board-chip {
-  padding:3px 10px; border-radius:999px; font-size:13px; font-weight:600;
-  border:1px solid var(--hs-border-strong); background:var(--hs-bg-inset); color:var(--hs-text-primary);
-}
-.sector-note { margin:8px 0 0; font-size:13px; color:var(--hs-status-warn) }
-.sector-empty { margin:0; display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 8px }
-.later-failure { margin:8px 0 0; font-size:12px; color:var(--hs-status-danger) }
-.later-failure a { color:var(--hs-status-danger); margin-left:4px }
 .daily-list { list-style:none; margin:4px 0 0; padding:0 }
 .daily-row { padding:10px 0; border-top:1px solid var(--hs-border-subtle) }
 .daily-row:first-child { border-top:none; padding-top:4px }
@@ -891,4 +786,9 @@ function statusTone(status: string): string {
   .tile { min-height:96px }
   .popover { left:0; right:auto; width:100% }
 }
+
+.phase{font-size:13px;color:var(--hs-accent-text);background:var(--hs-accent-soft);padding:4px 9px;border-radius:var(--hs-radius-inset);vertical-align:middle}
+.home>*{min-width:0}.index-card:disabled{opacity:1;cursor:default}.index-top,.index-mid{width:100%;justify-content:space-between}.index-mid .price{font-size:23px}.index-mid .pct{font-size:15px}.index-top .name{font-weight:600;font-size:14px}.asof{font-size:12px}.daily-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.daily-row,.daily-row:first-child{border:0;padding:6px 0}.alerts{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--hs-status-warn);border-left:3px solid var(--hs-status-warn)}.head-actions [aria-pressed=true]{background:var(--hs-accent-soft);color:var(--hs-accent-text)}.block-error{color:var(--hs-status-danger)}
+@media(max-width:950px){.matrix{grid-template-columns:repeat(2,minmax(0,1fr))}.daily-list{grid-template-columns:minmax(0,1fr);gap:6px}.index-mid .price{font-size:18px}.index-mid .pct{font-size:13px}.index-top .code{display:none}.index-card{padding:10px 9px}.index-mid{gap:3px;flex-wrap:wrap}.asof{font-size:11px}}
+.highlights{display:grid;grid-template-columns:1.35fr 1.25fr 1fr 1fr;border:1px solid var(--hs-accent-border);background:var(--hs-accent-soft);border-radius:var(--hs-radius-panel)}.highlights a{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;color:var(--hs-text-primary);padding:12px 14px;text-decoration:none;font-size:14px}.highlights span{font-size:12px;color:var(--hs-accent-text)}.highlights em{color:var(--hs-market-up);font-style:normal}.highlights a:hover{text-decoration:underline}.home [id]{scroll-margin-top:70px}@media(max-width:900px){.highlights{grid-template-columns:1fr 1fr}.highlights a{flex-direction:column;align-items:start;font-size:13px;padding:8px 10px}}
 </style>

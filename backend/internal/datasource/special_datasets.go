@@ -29,6 +29,7 @@ func (c *HithinkClient) FetchFundamentalHistory(ctx context.Context, code string
 	fetchStmt := func(path string) (map[int64]map[string]any, error) {
 		data, err := c.Get(ctx, path, map[string]string{
 			"thscode": code,
+			"period":  "quarterly",
 			"limit":   strconv.Itoa(periods),
 		})
 		if err != nil {
@@ -153,13 +154,17 @@ func (c *HithinkClient) FetchFundamentalHistory(ctx context.Context, code string
 			q.DebtRatio = &v
 		}
 		summaryBytes, _ := json.Marshal(map[string]any{
-			"period":                inc["period"],
-			"fiscal_year":           inc["fiscal_year"],
-			"fiscal_period":         inc["fiscal_period"],
-			"report_date_ms":        maxRep,
-			"period_end_ms":         pms,
-			"disclosure_date_basis": "reported",
-			"ratio_basis":           "同一报告期报表推导：净利润/股东权益、(营收-成本)/营收、负债/资产",
+			"period":                    inc["period"],
+			"fiscal_year":               inc["fiscal_year"],
+			"fiscal_period":             inc["fiscal_period"],
+			"report_date_ms":            maxRep,
+			"period_end_ms":             pms,
+			"accounts_receivable":       bal["accounts_receivable"],
+			"assets_total":              bal["assets_total"],
+			"parent_holder_net_profit":  inc["parent_holder_net_profit"],
+			"pay_fixed_assets_etc_cash": cf["pay_fixed_assets_etc_cash"],
+			"disclosure_date_basis":     "reported",
+			"ratio_basis":               "同一报告期报表推导：净利润/股东权益、(营收-成本)/营收、负债/资产",
 		})
 		q.RawSummary = string(summaryBytes)
 		quotes = append(quotes, q)

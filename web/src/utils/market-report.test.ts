@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  factOfDetail, marketAsOf, materialGapsOf, reportOfDetail, snapshotPartRequest, viewingFailed,
+  factOfDetail, marketAsOf, mainScenario, materialGapsOf, reportNotes, reportOfDetail, snapshotPartRequest, viewingFailed,
   type MarketRunDetail,
 } from "./market-report.js";
 
@@ -40,6 +40,31 @@ const evidence: MarketRunDetail = {
 };
 
 describe("大盘报告归一化", () => {
+  it('按最高概率选择主情景，同概率保留基准，不修改原数组',()=>{
+    const base=evidence.conclusion!.indices[0]!.scenarios[0]!;
+    const strong={...base,key:'bull',probability:60,title:'放量突破'};
+    expect(mainScenario([base,strong])?.title).toBe('放量突破');
+    expect(mainScenario([{...strong,probability:base.probability},base])?.key).toBe('base');
+    expect(mainScenario([])).toBeUndefined();
+  });
+  it('盘前报告使用原行情时点，未发布的回执不获得正式资格',()=>{
+    const report={...reportOfDetail(evidence)!,snapshot:{as_of:'2026-12-02T07:00:00Z'}};
+    expect(marketAsOf({report,run:evidence.run,market_as_of:'2026-12-03T01:05:00Z'})).toBe(report.snapshot.as_of);
+    expect(reportOfDetail({...evidence,unpublished:true,run:{...evidence.run,status:'partial',formal:true}})?.formal).toBe(false);
+  });
+  it("正式发布不降级；午间仅使用整段汇总的开高低", () => {
+    const run = { ...evidence.run, formal: true };
+    expect(reportOfDetail({ ...evidence, run })?.artifact_class).toBe('formal');
+    for (const freq of ['30m', 'morning']) {
+      const index_values = [{ ...evidence.conclusion!.index_values[0]!, freq, open: 10, high: 12, low: 9 }];
+      const report = reportOfDetail({ run: { ...run, session_phase: 'intraday' }, conclusion: { ...evidence.conclusion!, index_values } })!;
+      expect(report.formal).toBe(false);
+      expect(report.facts[0]?.open).toBe(freq === 'morning' ? 10 : null);
+      expect(report.facts[0]?.high).toBe(freq === 'morning' ? 12 : null);
+      expect(report.facts[0]?.low).toBe(freq === 'morning' ? 9 : null);
+    }
+  });
+
   it("v1 运行：按原结论、快照时点和事实数字回读", () => {
     const report = reportOfDetail(v1)!;
     expect(report.commentary?.summary).toBe("v1 盘面");
@@ -90,6 +115,14 @@ describe("大盘报告归一化", () => {
       commentary: { summary: "盘面", findings: [], invalidation: "改判", gaps: ["缺 30m 分时"] },
     };
     expect(materialGapsOf(report)).toEqual(["广度覆盖不足", "缺 30m 分时"]);
+  });
+
+  it('仅将盘中纯未来时段说明移出关键缺项，保留混合句和盘后缺项', () => {
+    const future = '13:30之后的行情、全天成交额与收盘价尚未发生，不在本解读范围';
+    const mixed = '收盘价尚未发生，但今日首段成交额缺失';
+    const r = { ...reportOfDetail(evidence)!, commentary: null, gaps: [future, mixed] };
+    expect(reportNotes({ ...r, kind: 'intraday' })).toEqual({ scope: [future], gaps: [mixed] });
+    expect(materialGapsOf(r)).toEqual([future, mixed]);
   });
 
   it("没有记录的数字保持缺失，不用今天行情回填", () => {

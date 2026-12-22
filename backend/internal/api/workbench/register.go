@@ -33,6 +33,8 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 	mux.HandleFunc("GET /api/workbench/instance", httpserver.Wrap(w.instance))
 	mux.HandleFunc("GET /api/workbench/home/briefing", httpserver.Wrap(w.homeBriefing))
 	mux.HandleFunc("GET /api/workbench/home/indices", httpserver.Wrap(w.homeIndices))
+	mux.HandleFunc("GET /api/workbench/home/pulse", httpserver.Wrap(w.homePulse))
+	mux.HandleFunc("GET /api/workbench/home/quotes", httpserver.Wrap(w.homeQuotes))
 	mux.HandleFunc("GET /api/workbench/readiness", httpserver.Wrap(w.readiness))
 	mux.HandleFunc("GET /api/workbench/index-board", httpserver.Wrap(w.indexBoard))
 	mux.HandleFunc("GET /api/workbench/coverage", httpserver.Wrap(w.coverage))

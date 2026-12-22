@@ -15,9 +15,7 @@ HEALTH_URL="http://127.0.0.1:8899/api/health"
 INSTANCE_URL="http://127.0.0.1:8899/api/workbench/instance"
 
 setup_go_env() {
-  export GOPATH="${GOPATH:-/tmp/hi-stock-gopath}"
-  export GOMODCACHE="${GOMODCACHE:-/tmp/hi-stock-gomodcache}"
-  export GOCACHE="${GOCACHE:-/tmp/hi-stock-gocache}"
+  export GOMODCACHE="${GOMODCACHE:-$(cd "$BACKEND_DIR" && go env GOMODCACHE)}"
   local go26_bin
   go26_bin="$(ls -d "$GOMODCACHE"/golang.org/toolchain@v0.0.1-go1.26.*/bin 2>/dev/null | head -n 1 || true)"
   if [ -n "$go26_bin" ]; then
@@ -82,11 +80,11 @@ guard_active_runs() {
   [ -n "$running" ] || return 0
   case "$mode" in
     force)
-      echo "[warn] 检测到在途任务（$running），已指定 --force，继续强制重启"
+      echo "[warn] 检测到在途任务（${running}），已指定 --force，继续强制重启"
       return 0
       ;;
     wait)
-      echo "[wait] 检测到在途任务（$running），等待全部完成后自动切换..."
+      echo "[wait] 检测到在途任务（${running}），等待全部完成后自动切换..."
       while :; do
         sleep 5
         running="$(active_runs)"
@@ -202,7 +200,9 @@ reload() (
     *) echo "未知参数：$1（支持 --wait | --force）"; exit 2 ;;
   esac
   load_env
-  local old_pid next backup=""
+  local old_pid backup=""
+  # EXIT runs after function locals may have been unwound on Bash 3.2.
+  next=""
   mkdir -p "$RUN_DIR" "$(dirname "$APP_DIR")" || exit 1
   mkdir "$RUN_DIR/reload.lock" 2>/dev/null || { echo '[fail] 已有工作台更新在执行'; exit 1; }
   next="$(mktemp -d "$RUN_DIR/web-next.XXXXXX")" || { rmdir "$RUN_DIR/reload.lock"; exit 1; }
@@ -211,6 +211,13 @@ reload() (
 
   build_go_bin || exit 1
   npm run web:build -- --outDir "$next" --emptyOutDir || exit 1
+  if [ ! -e "$DATA_DIR/oltp.db" ] && [ ! -e "$DATA_DIR/market.duckdb" ]; then
+    if [ -n "$(port_pid)" ] || curl -fsS -m 2 "$HEALTH_URL" >/dev/null 2>&1; then
+      echo '[fail] 8899 已在运行，拒绝在空路径初始化另一个数据库'; exit 1
+    fi
+    "$BIN_PATH" -init-empty -data "$DATA_DIR" || exit 1
+    echo '[init] 空库已创建。设置扶摇凭据后执行 npm run data:init 查看进度。'
+  fi
   "$BIN_PATH" -check -data "$DATA_DIR" -static "$next" || exit 1
 
   guard_active_runs "$mode" || exit 1

@@ -4,6 +4,7 @@ import { parseGapItem } from './analysis-format';
 // 页面只用这一份渲染。这里不做任何行情回填：没有记录的数字就保持 null/缺项。
 
 export interface ScenarioView {
+  title?: string;
   key: string;
   label?: string;
   probability: number;
@@ -12,7 +13,14 @@ export interface ScenarioView {
   b_point?: { state: string; trigger?: string; missing?: string };
 }
 
+export function mainScenario(scenarios?: ScenarioView[]) {
+  return [...(scenarios ?? [])].filter(s => Number.isFinite(s.probability))
+    .sort((a,b) => b.probability - a.probability || Number(b.key==='base') - Number(a.key==='base'))[0];
+}
+
 export interface IndexConclusionView {
+  judgement?: {outlook:string;action:string;risk:string;drivers:string[];levels:{kind:'支撑'|'压力'|'确认'|'失效';low:number;high:number;basis:string}[]};
+  decision?: string; opening_outlook?:string; adjust_reason?: string; evidence_refs?: string[];
   index_code: string;
   trend_summary: string;
   scenarios: ScenarioView[];
@@ -26,6 +34,7 @@ export interface CommentaryView {
 }
 
 export interface MarketReport {
+  plan_date?:string; created_at?:string; late?:boolean; snapshot?:{as_of?:string}; adjust_reason?:string;
   run_id: string;
   kind: 'postclose' | 'preopen' | 'recap' | 'intraday';
   target_date: string;
@@ -41,12 +50,17 @@ export interface MarketReport {
   evidence: string[];
   deviations: string[];
   memory_candidates: { title: string; status: string }[];
+  proposal_states?: Record<string, string>;
+  memory_applied?: unknown[];
+  memory_review?: {ref: string; decision: string; reason: string}[];
   facts: Array<{
-    code: string; name: string; open: number | null; high: number | null; low: number | null;
+    code: string; name: string; date?:string; bar_time?:string; open: number | null; high: number | null; low: number | null;
     close: number | null; return_pct: number | null; prev_close?: number | null;
   }>;
   decision: string | null;
   adjust_diff: string | null;
+  preopen_delta?: { new_fund_refs?: string[] };
+  overseas_indices?: { code:string; name:string; session:string; as_of:string; change_pct:number; open_change_pct?:number; source:string }[];
   messages: unknown[];
   unverified_messages: number;
   commentary?: CommentaryView | null;
@@ -55,6 +69,7 @@ export interface MarketReport {
 }
 
 export interface MarketRunDetail {
+  unpublished?:boolean;
   /** 旧任务已发布的正文。 */
   report?: MarketReport | null;
   /** 2.0 失败时的稳定错误码；v1 没有。 */
@@ -63,7 +78,7 @@ export interface MarketRunDetail {
   market_as_of?: string | null;
   run: {
     run_id: string; status: string; target_date: string; session_phase: string | null;
-    analysis_at: string; formal: boolean; gaps?: unknown[]; log?: string;
+    analysis_at: string; finished_at?:string; formal: boolean; gaps?: unknown[]; log?: string;
   };
   /** v1：预冻结快照摘要与事实。 */
   snapshot?: { as_of: string; captured_at: string; session_phase: string; complete: boolean; digest: string; gaps: string[] } | null;
@@ -81,7 +96,7 @@ export interface MarketRunDetail {
     indices: IndexConclusionView[];
     as_of: string | null;
     for_date: string | null;
-    index_values: Array<{ code: string; name: string; close: number | null; prev_close: number | null; return_pct: number | null }>;
+    index_values: Array<{ code: string; name: string; freq?: string; open?: number | null; high?: number | null; low?: number | null; close: number | null; prev_close: number | null; return_pct: number | null }>;
     gaps: string[];
   } | null;
 }
@@ -134,19 +149,25 @@ function reportFromConclusion(detail: MarketRunDetail): MarketReport | null {
   const hasReport = Boolean(conclusion.commentary)
     || indices.length > 0 || (conclusion.index_values?.length ?? 0) > 0;
   if (!hasReport) return null;
-  const facts = (conclusion.index_values ?? []).map((row) => ({
-    code: row.code, name: row.name, open: null, high: null, low: null,
-    close: row.close, prev_close: row.prev_close, return_pct: row.return_pct,
-  }));
+  const kind = evidenceKind(detail.run.session_phase);
+  const formal = !detail.unpublished && kind !== 'intraday' && detail.run.formal === true;
+  const facts = (conclusion.index_values ?? []).map((row) => {
+    const intervalOnly = row.freq === '30m' || row.freq === '60m';
+    return {
+      code: row.code, name: row.name, open: intervalOnly ? null : row.open ?? null,
+      high: intervalOnly ? null : row.high ?? null, low: intervalOnly ? null : row.low ?? null,
+      close: row.close, prev_close: row.prev_close, return_pct: row.return_pct,
+    };
+  });
   return {
     run_id: detail.run.run_id,
-    kind: evidenceKind(detail.run.session_phase),
+    kind,
     target_date: detail.run.target_date,
     for_date: conclusion.for_date ?? null,
     indices,
     scenarios: indices[0]?.scenarios ?? [],
-    formal: false,
-    artifact_class: 'nonformal',
+    formal,
+    artifact_class: formal ? 'formal' : 'nonformal',
     non_formal_reason: null,
     agent: { version_no: 0 }, recap_refs: [], gaps: conclusion.gaps ?? [],
     evidence: [], deviations: [], memory_candidates: [], facts,
@@ -166,7 +187,7 @@ export function reportOfDetail(detail: MarketRunDetail | null | undefined): Mark
 
 /** 行情截至：2.0 用 conclusion.as_of，v1 用快照 as_of；没有就是 null。 */
 export function marketAsOf(detail: MarketRunDetail | null | undefined): string | null {
-  return detail?.conclusion?.as_of ?? detail?.market_as_of ?? detail?.snapshot?.as_of ?? null;
+  return detail?.report?.snapshot?.as_of ?? detail?.conclusion?.as_of ?? detail?.market_as_of ?? detail?.snapshot?.as_of ?? null;
 }
 
 /** 该运行自己的指数数值；没有记录就返回 undefined，绝不回落到今天行情。 */
@@ -197,21 +218,30 @@ export function viewingFailed(status: string, hasReport: boolean): boolean {
   return !hasReport && (isInProgress(status) || status === 'partial');
 }
 
-/** 关键缺项：报告 gaps + 盘面 gaps，按可读摘要去重；页面默认可见。 */
-export function materialGapsOf(report: MarketReport | null | undefined): string[] {
+/** 只分类明确的时段说明，不删除原始报告或包含真实缺数的混合句。 */
+export function reportNotes(report: MarketReport | null | undefined) {
   const raw = [
     ...(report?.gaps ?? []),
     ...(report?.commentary?.gaps ?? []),
   ];
   const seen = new Set<string>();
   const out: string[] = [];
+  const scope: string[] = [];
   for (const gap of raw) {
     const text = parseGapItem(String(gap)).summary;
     if (!text || seen.has(text)) continue;
     seen.add(text);
-    out.push(text);
+    if (report?.kind === 'intraday' && /^(?:\d{1,2}:\d{2}(?:之后|以后|后)的?行情[、，和及与]?)?(?:全天成交额(?:与|及|、|和)收盘价|全天成交额|收盘价|午后行情|后续行情)尚未发生(?:，不在本(?:解读|分析)范围内?)?。?$/.test(text)) {
+      scope.push(text);
+    } else {
+      out.push(text);
+    }
   }
-  return out;
+  return { gaps: out, scope };
+}
+
+export function materialGapsOf(report: MarketReport | null | undefined): string[] {
+  return reportNotes(report).gaps;
 }
 
 /** 大盘页禁止任何快照分段请求：showSnapshot=false 时返回 null，调用方不得发请求。 */

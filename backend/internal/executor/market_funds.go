@@ -29,6 +29,9 @@ func NewMarketFundsHandler(store *storage.Store) scheduler.JobHandler {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		if _, err = store.OLTP.Exec(ctx, `UPDATE data_job_run SET data_gaps=? WHERE id=? AND job_code='data_market_funds'`, marketJSONString(gaps), id); err != nil {
+			return "", err
+		}
 		if len(facts) == 0 {
 			return "", errors.New("融资余额、北向成交额及 ETF 份额均未获取到")
 		}
@@ -50,9 +53,6 @@ func NewMarketFundsHandler(store *storage.Store) scheduler.JobHandler {
 			counts[f.Metric]++
 		}
 		if err = tx.Commit(); err != nil {
-			return "", err
-		}
-		if _, err = store.OLTP.Exec(ctx, `UPDATE job_run SET data_gaps=? WHERE id=?`, marketJSONString(gaps), id); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("%s 交易所数据：融资余额 %d 项，北向总成交额 %d 项，ETF 份额 %d 只。记录 %d 项覆盖缺口。", date, counts["margin_balance"], counts["northbound_turnover"], counts["etf_shares"], len(gaps)), nil

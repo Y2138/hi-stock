@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -16,30 +16,131 @@ import (
 	"hi-stock/backend/internal/storage"
 )
 
-// distillLiveClient resolves the Fuyao client from store settings; tests may
-// override it to avoid live network calls.
-var distillLiveClient = datasource.NewHithinkClientFromStore
-
-// distillInIntradayWindow reports whether now falls inside the target day's
-// A-share trading session (09:30-15:00 CST), reusing marketIntradayWindow.
-func distillInIntradayWindow(now time.Time, day string) (time.Time, bool, bool) {
-	cutoff, lunch, err := marketIntradayWindow(now.In(marketTZ), day)
-	if err != nil {
-		return time.Time{}, false, false
-	}
-	return cutoff, lunch, true
+// Only this pre-loop acquisition may contact quote providers. A failed capture
+// is frozen as gaps too: a later tool call must not switch sessions or sources.
+type distillMarket struct {
+	asOf            time.Time
+	lunch           bool
+	indices, stocks map[string]datasource.BarRecord
+	intervals       map[string][]datasource.BarRecord
+	rotation        []marketRotation
+	breadth         map[string]any
+	limits          map[string]any
+	gaps            []string
 }
 
-// distillIndexIntradayTool provides `read_index_intraday` with live intraday
-// index snapshots + Sina 30m bars during trading hours, falling back to local
-// DuckDB 30m/60m bars for historical days or offline mode.
-func distillIndexIntradayTool(store *storage.Store, run distillRun, fallback llm.RegisteredTool) llm.RegisteredTool {
+func fetchDistillMarket(ctx context.Context, store *storage.Store, day string) (*intradayQuotes, [][]datasource.BarRecord) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	batches := make([][]datasource.BarRecord, len(marketFive))
+	var wg sync.WaitGroup
+	for i, code := range marketFive {
+		wg.Go(func() { batches[i], _ = datasource.FetchSina30mBars(ctx, nil, code, 10) })
+	}
+	quotes, _ := loadIntradayQuotes(ctx, store, day, false)
+	wg.Wait()
+	return quotes, batches
+}
+
+func (run *distillRun) freezeMarket(ctx context.Context, store *storage.Store, clock func() time.Time, fetch func(context.Context, *storage.Store, string) (*intradayQuotes, [][]datasource.BarRecord)) {
+	started := clock().In(marketTZ)
+	anchor, lunch, err := marketIntradayWindow(run.cutoff, run.day)
+	if err != nil || started.Format(time.DateOnly) != run.day {
+		return
+	}
+	m := &distillMarket{lunch: lunch, intervals: map[string][]datasource.BarRecord{}, gaps: []string{"INTRADAY_UNAVAILABLE"}}
+	run.live = m
+	// Replays and jobs delayed across a session boundary cannot reacquire.
+	var open bool
+	if run.attempt > 1 || !quoteFresh(anchor, started, run.day) || store.OLAP == nil || store.OLAP.DB == nil ||
+		store.OLAP.DB.QueryRowContext(ctx, `SELECT is_open FROM market_trading_day WHERE trade_date=?::DATE`, run.day).Scan(&open) != nil || !open {
+		return
+	}
+	q, batches := fetch(ctx, store, run.day)
+	end := clock()
+	if !quoteFresh(anchor, end, run.day) {
+		return
+	}
+	m.gaps = nil
+	if q != nil && !q.CapturedAt.After(end) && !q.AsOf.After(q.CapturedAt) {
+		// A cold batch can arrive after the click. As with market and sector,
+		// freeze at the observed source time, never beyond acquisition or lunch.
+		quoteEnd := anchor
+		if !lunch && q.AsOf.After(anchor) && quoteFresh(q.AsOf, end, run.day) {
+			quoteEnd = q.AsOf
+		}
+		frozen := &intradayQuotes{catalog: q.catalog}
+		copyRows := func(src map[string]datasource.BarRecord) map[string]datasource.BarRecord {
+			dst := make(map[string]datasource.BarRecord, len(src))
+			for code, b := range src {
+				at, err := time.Parse(time.RFC3339Nano, b.BarTime)
+				if err == nil && b.BarDate == run.day && b.Close > 0 && !at.After(q.AsOf) && !at.After(quoteEnd) && quoteFresh(at, end, run.day) {
+					dst[code] = b
+					frozen.includeTime(at)
+				}
+			}
+			return dst
+		}
+		m.indices, m.stocks, frozen.Boards = copyRows(q.Indices), copyRows(q.Stocks), copyRows(q.Boards)
+		if stamp, ok := q.breadth["bar_time"].(string); ok {
+			if at, err := time.Parse(time.RFC3339Nano, stamp); err == nil && !at.After(quoteEnd) && !at.After(q.AsOf) && quoteFresh(at, end, run.day) {
+				m.breadth = maps.Clone(q.breadth)
+				frozen.includeTime(at)
+			}
+		}
+		m.asOf = frozen.AsOf
+		m.rotation, m.gaps = intradayRotation(ctx, store, frozen, run.day, "")
+		m.gaps = append(m.gaps, q.Gaps...)
+	}
+	if m.asOf.IsZero() {
+		m.gaps = append(m.gaps, "NO_FRESH_QUOTES")
+	}
+	if m.breadth == nil {
+		m.gaps = append(m.gaps, "BREADTH_UNAVAILABLE")
+	}
+	var lastInterval time.Time
+	for i, rows := range batches {
+		for _, b := range rows {
+			at, err := time.Parse(time.RFC3339Nano, b.BarTime)
+			if err != nil || b.BarDate != run.day || at.In(marketTZ).Format(time.DateOnly) != run.day || at.After(anchor) || b.Freq != "30m" || dailySlot(at) == 0 || !dailyOHLC(b) {
+				continue
+			}
+			if !m.asOf.IsZero() && at.After(m.asOf) {
+				continue
+			}
+			code := marketFive[i]
+			m.intervals[code] = append(m.intervals[code], b)
+			if at.After(lastInterval) {
+				lastInterval = at.In(marketTZ)
+			}
+		}
+	}
+	if m.asOf.IsZero() {
+		m.asOf = lastInterval
+	}
+	// The live limit pool is date-only. Do not label its later state with
+	// the time of a cached quote; only already available events qualify.
+	if !m.asOf.IsZero() {
+		run.cutoff = m.asOf
+		m.limits, _ = distillLimitStructure(ctx, store, *run)
+	}
+}
+
+func (m *distillMarket) payload(day string, gaps ...string) map[string]any {
+	out := map[string]any{"trade_date": day, "source": "live_intraday", "lunch": m.lunch, "gaps": append(slices.Clone(m.gaps), gaps...)}
+	if !m.asOf.IsZero() {
+		out["as_of"] = m.asOf
+	}
+	return out
+}
+
+func distillIndexIntradayTool(run distillRun, fallback llm.RegisteredTool) llm.RegisteredTool {
 	return llm.RegisteredTool{
-		Version: "read_index_intraday@v2",
+		Version: "read_index_intraday@v3",
 		Kind:    llm.ToolKindAction,
 		Spec: llm.ToolSpec{
 			Name: "read_index_intraday",
-			Description: "读取目标日核心指数的盘中实时快照与 30m 分时走势（盘中时段优先走扶摇实时快照 + 新浪 30m 分时，非盘中或历史日回退本地库 30m/60m）。" +
+			Description: "读取目标日核心指数的盘中冻结快照与 30m 分时走势（盘中时段优先走扶摇实时快照 + 新浪 30m 分时，非盘中或历史日回退本地库 30m/60m）。" +
 				"codes 省略时默认读取五大核心指数（000001.SH/399001.SZ/399006.SZ/000300.SH/000688.SH）。",
 			Parameters: map[string]any{
 				"type": "object",
@@ -59,53 +160,22 @@ func distillIndexIntradayTool(store *storage.Store, run distillRun, fallback llm
 			if len(targets) == 0 {
 				targets = slices.Clone(marketFive)
 			}
-			now := time.Now().In(marketTZ)
-			cutoff, lunch, isLive := distillInIntradayWindow(now, run.day)
-			if !isLive {
-				if fallback.Handler != nil {
-					return fallback.Handler(ctx, raw)
-				}
-				return map[string]any{"trade_date": run.day, "source": "local_duckdb", "items": []any{}}, nil
+			if run.live == nil {
+				return fallback.Handler(ctx, raw)
 			}
-			liveCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			client, clientErr := distillLiveClient(liveCtx, store)
-			var quotes map[string]datasource.BarRecord
-			var quoteErr error
-			barsByCode := make([][]datasource.BarRecord, len(targets))
-			var wg sync.WaitGroup
-			if !lunch && clientErr == nil {
-				wg.Go(func() {
-					quotes, quoteErr = client.FetchIntradayIndexSnapshot(liveCtx, targets, run.day, now)
-				})
-			}
-			for i, code := range targets {
-				wg.Go(func() {
-					barsByCode[i], _ = datasource.FetchSina30mBars(liveCtx, nil, code, 10)
-				})
-			}
-			wg.Wait()
+			var gaps []string
 			items := make([]map[string]any, 0, len(targets))
-			gaps := []string{}
-			if clientErr != nil {
-				gaps = append(gaps, "LIVE_CLIENT_UNAVAILABLE:"+clientErr.Error())
-			} else if quoteErr != nil {
-				gaps = append(gaps, "LIVE_INDEX_QUOTE_FAILED:"+quoteErr.Error())
-			}
-			for i, code := range targets {
+			for _, code := range targets {
 				entry := map[string]any{"code": code, "trade_date": run.day}
-				if q, ok := quotes[code]; ok {
+				if q, ok := run.live.indices[code]; ok {
 					entry["live_quote"] = map[string]any{
 						"open": q.Open, "high": q.High, "low": q.Low, "close": q.Close,
 						"volume": q.Volume, "turnover": q.Turnover, "prev_close": q.PrevClose,
 						"bar_time": q.BarTime, "ref": "bar:" + code + ":intraday:" + q.BarTime,
 					}
 				}
-				dayBars := make([]map[string]any, 0, len(barsByCode[i]))
-				for _, b := range barsByCode[i] {
-					if b.BarDate != run.day {
-						continue
-					}
+				dayBars := make([]map[string]any, 0, len(run.live.intervals[code]))
+				for _, b := range run.live.intervals[code] {
 					dayBars = append(dayBars, map[string]any{
 						"bar_time": b.BarTime, "open": b.Open, "high": b.High, "low": b.Low, "close": b.Close,
 						"volume": b.Volume, "turnover": b.Turnover, "ref": "bar:" + code + ":30m:" + b.BarTime,
@@ -120,28 +190,20 @@ func distillIndexIntradayTool(store *storage.Store, run distillRun, fallback llm
 				}
 				items = append(items, entry)
 			}
-			return map[string]any{
-				"trade_date": run.day,
-				"as_of":      cutoff.Format(time.RFC3339),
-				"lunch":      lunch,
-				"source":     "live_intraday",
-				"items":      items,
-				"gaps":       gaps,
-			}, nil
+			result := run.live.payload(run.day, gaps...)
+			result["items"] = items
+			return result, nil
 		},
 	}
 }
 
-// distillSectorDigestTool exposes `read_sector_digest`: real-time intraday
-// sector leaders/laggards during trading hours, or local DuckDB board bars for
-// historical days.
 func distillSectorDigestTool(store *storage.Store, run distillRun) llm.RegisteredTool {
 	return llm.RegisteredTool{
-		Version: "read_sector_digest@v1",
+		Version: "read_sector_digest@v2",
 		Kind:    llm.ToolKindAction,
 		Spec: llm.ToolSpec{
 			Name:        "read_sector_digest",
-			Description: "读取目标日板块涨跌排行与领涨/领跌摘要（盘中时段自动走扶摇实时板块快照，历史日读取本地板块日线）。用于判断资金主线与板块轮动。",
+			Description: "读取目标日板块涨跌排行与领涨/领跌摘要（盘中时段读取冻结板块快照，历史日读取本地板块日线）。用于判断资金主线与板块轮动。",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -159,36 +221,14 @@ func distillSectorDigestTool(store *storage.Store, run distillRun) llm.Registere
 			if args.Limit <= 0 || args.Limit > 20 {
 				args.Limit = 6
 			}
-			now := time.Now().In(marketTZ)
-			if cutoff, _, isLive := distillInIntradayWindow(now, run.day); isLive {
-				liveCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
-				defer cancel()
-				if client, err := distillLiveClient(liveCtx, store); err == nil {
-					prevDay := previousTradingDayLocal(liveCtx, store, run.day)
-					rotation, gaps := acquireIntradayRotation(liveCtx, store, client, run.day, prevDay, cutoff, now)
-					if len(rotation) > 0 {
-						return map[string]any{
-							"trade_date": run.day,
-							"as_of":      cutoff.Format(time.RFC3339),
-							"source":     "live_intraday",
-							"rotation":   rotation,
-							"gaps":       gaps,
-						}, nil
-					}
-				}
+			if run.live != nil {
+				result := run.live.payload(run.day)
+				result["rotation"] = run.live.rotation
+				return result, nil
 			}
 			return distillLocalSectorDigest(ctx, store, run, args.Limit)
 		},
 	}
-}
-
-func previousTradingDayLocal(ctx context.Context, store *storage.Store, day string) string {
-	var prev string
-	_ = store.OLAP.DB.QueryRowContext(ctx,
-		`SELECT CAST(MAX(bar_date) AS VARCHAR) FROM market_bar WHERE freq='day' AND bar_date < CAST(? AS DATE)`,
-		day,
-	).Scan(&prev)
-	return strings.TrimSpace(prev)
 }
 
 func distillLocalSectorDigest(ctx context.Context, store *storage.Store, run distillRun, limit int) (any, error) {
@@ -269,123 +309,4 @@ func distillLocalSectorDigest(ctx context.Context, store *storage.Store, run dis
 		"laggards":    laggards,
 		"gaps":        []string{},
 	}, nil
-}
-
-// distillLiveLimitStructure fetches real-time limit-up/down/break and ladder
-// counts via Fuyao when inside the intraday window or when local DB is empty.
-func distillLiveLimitStructure(ctx context.Context, store *storage.Store, run distillRun) (map[string]any, bool) {
-	liveCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	client, err := distillLiveClient(liveCtx, store)
-	if err != nil {
-		return nil, false
-	}
-	facts, gaps := acquireIntradayStructure(liveCtx, client, run.day)
-	if len(facts) == 0 {
-		return nil, false
-	}
-	summary := map[string]any{
-		"trade_date": run.day,
-		"source":     "live_intraday",
-		"as_of":      time.Now().In(marketTZ).Format(time.RFC3339),
-		"facts":      facts,
-		"gaps":       gaps,
-	}
-	return summary, true
-}
-
-// distillFetchSymbolBarsOnDemand fetches daily K-line bars from Fuyao when
-// local DuckDB is missing the symbol or target date, and overlays today's live
-// intraday quote during trading hours.
-func distillFetchSymbolBarsOnDemand(ctx context.Context, store *storage.Store, code, day string, days int, existing []map[string]any, existingCloses []float64) ([]map[string]any, []float64, string, string) {
-	now := time.Now().In(marketTZ)
-	_, _, isLive := distillInIntradayWindow(now, day)
-	hasTargetDay := false
-	for _, b := range existing {
-		if b["bar_date"] == day {
-			hasTargetDay = true
-			break
-		}
-	}
-	needHistory := len(existing) == 0 || (!hasTargetDay && !isLive)
-	if !needHistory && !isLive {
-		return existing, existingCloses, "local_duckdb", ""
-	}
-	liveCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	client, err := distillLiveClient(liveCtx, store)
-	if err != nil {
-		if len(existing) > 0 {
-			return existing, existingCloses, "local_duckdb", ""
-		}
-		return existing, existingCloses, "local_duckdb", "LIVE_CLIENT_UNAVAILABLE:" + code
-	}
-	source := "local_duckdb"
-	bars := existing
-	closes := existingCloses
-	if needHistory {
-		endDate, err := time.ParseInLocation(time.DateOnly, day, marketTZ)
-		if err != nil {
-			endDate = now
-		}
-		lookback := max(days+80, 120)
-		startDate := endDate.AddDate(0, 0, -lookback*2)
-		fetched, fetchErr := client.FetchKline(liveCtx, code, startDate.Format(time.DateOnly), day, "qfq")
-		if fetchErr != nil || len(fetched) == 0 {
-			if len(bars) == 0 {
-				msg := "NO_QUALIFIED_DATA:" + code
-				if fetchErr != nil {
-					msg = fmt.Sprintf("LIVE_KLINE_FAILED:%s:%v", code, fetchErr)
-				}
-				return bars, closes, source, msg
-			}
-		} else {
-			bars = make([]map[string]any, 0, len(fetched))
-			closes = make([]float64, 0, len(fetched))
-			seen := map[string]struct{}{}
-			for _, rec := range fetched {
-				if rec.BarDate == "" || rec.BarDate > day {
-					continue
-				}
-				if _, dup := seen[rec.BarDate]; dup {
-					continue
-				}
-				seen[rec.BarDate] = struct{}{}
-				closes = append(closes, rec.Close)
-				bars = append(bars, map[string]any{
-					"bar_date": rec.BarDate, "open": rec.Open, "high": rec.High, "low": rec.Low,
-					"close": rec.Close, "volume": rec.Volume, "turnover": rec.Turnover,
-					"prev_close": rec.PrevClose, "ref": "bar:" + code + ":day:" + rec.BarDate,
-				})
-			}
-			source = "live_kline"
-		}
-	}
-	if isLive {
-		if snaps, snapErr := client.FetchCollectionSnapshot(liveCtx, []string{code}, true, day, now); snapErr == nil {
-			if q, ok := snaps[code]; ok && q.Close > 0 {
-				liveRow := map[string]any{
-					"bar_date": day, "open": q.Open, "high": q.High, "low": q.Low,
-					"close": q.Close, "volume": q.Volume, "turnover": q.Turnover,
-					"prev_close": q.PrevClose, "as_of": q.BarTime,
-					"ref": "bar:" + code + ":intraday:" + q.BarTime,
-				}
-				replaced := false
-				for i := range bars {
-					if bars[i]["bar_date"] == day {
-						bars[i] = liveRow
-						closes[i] = q.Close
-						replaced = true
-						break
-					}
-				}
-				if !replaced {
-					bars = append(bars, liveRow)
-					closes = append(closes, q.Close)
-				}
-				source = "live_intraday"
-			}
-		}
-	}
-	return bars, closes, source, ""
 }

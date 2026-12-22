@@ -186,7 +186,7 @@ func TestFetchFundamentalHistoryAndSpecialDataset(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"item": []map[string]any{
-					{"period_end_ms": 1735603200000, "report_date_ms": 1743379200000, "operating_income": 1000, "operating_costs": 600, "net_profit": 200},
+					{"period_end_ms": 1735603200000, "report_date_ms": 1743379200000, "operating_income": 1000, "operating_costs": 600, "net_profit": 200, "parent_holder_net_profit": 180},
 					{"period_end_ms": 1727654400000, "operating_income": 800, "operating_costs": 500, "net_profit": 100}, // missing report_date_ms
 				}},
 			})
@@ -202,7 +202,7 @@ func TestFetchFundamentalHistoryAndSpecialDataset(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": 0,
 				"data": map[string]any{"item": []map[string]any{
-					{"period_end_ms": 1735603200000, "report_date_ms": 1743379200000, "act_cash_flow_net": 250},
+					{"period_end_ms": 1735603200000, "report_date_ms": 1743379200000, "act_cash_flow_net": 250, "pay_fixed_assets_etc_cash": 45},
 					{"period_end_ms": 1727654400000, "report_date_ms": 1730246400000, "act_cash_flow_net": 120},
 				}},
 			})
@@ -230,6 +230,16 @@ func TestFetchFundamentalHistoryAndSpecialDataset(t *testing.T) {
 		t.Fatalf("expected ROE=20, got %v", quotes[0].ROE)
 	}
 
+	latest, err := client.FetchLatestFundamental(t.Context(), "600519.SH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []*FundamentalQuote{latest, &quotes[0]} {
+		var fields map[string]any
+		if json.Unmarshal([]byte(q.RawSummary), &fields) != nil || fields["parent_holder_net_profit"] != 180.0 || fields["pay_fixed_assets_etc_cash"] != 45.0 || fields["disclosure_date_basis"] != "reported" || q.OperatingCashflow == nil || *q.OperatingCashflow != 250 {
+			t.Fatal(q)
+		}
+	}
 	raw, err := client.FetchSpecialDataset(context.Background(), SpecialDatasetRequest{
 		Capability: "hot_stock_list",
 		Period:     "day",

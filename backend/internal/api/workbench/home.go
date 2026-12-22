@@ -20,6 +20,7 @@ var homeIndexCodes = []string{"000001.SH", "000300.SH", "399006.SZ", "000688.SH"
 
 // Package-level hooks for deterministic unit testing without altering Workbench's public API.
 var relayIndexQuotesFn = datasource.RelayIndexQuotes
+var homeIndexMinutesFn = datasource.TencentIndexMinutes
 var homeNowFunc func() time.Time
 
 func (w *Workbench) homeNow() time.Time {
@@ -47,19 +48,21 @@ type homeIndexCoverage struct {
 }
 
 type homeIndexView struct {
-	Code        string             `json:"code"`
-	Name        string             `json:"name"`
-	Price       *float64           `json:"price"`
-	ChangePct   *float64           `json:"change_pct"`
-	BarDate     *string            `json:"bar_date"`
-	AsOf        *string            `json:"as_of"`
-	FetchedAt   *string            `json:"fetched_at"`
-	PriceSource *string            `json:"price_source"`
-	Points      []homeIndexPoint   `json:"points"`
-	Segments    [][]homeIndexPoint `json:"segments"`
-	Freq        *string            `json:"freq"`
-	Coverage    *homeIndexCoverage `json:"coverage"`
-	Gap         *string            `json:"gap"`
+	Code          string             `json:"code"`
+	Name          string             `json:"name"`
+	Price         *float64           `json:"price"`
+	ChangePct     *float64           `json:"change_pct"`
+	BarDate       *string            `json:"bar_date"`
+	AsOf          *string            `json:"as_of"`
+	FetchedAt     *string            `json:"fetched_at"`
+	PriceSource   *string            `json:"price_source"`
+	QuoteProvider string             `json:"quote_provider,omitempty"`
+	ChartProvider string             `json:"chart_provider,omitempty"`
+	Points        []homeIndexPoint   `json:"points"`
+	Segments      [][]homeIndexPoint `json:"segments"`
+	Freq          *string            `json:"freq"`
+	Coverage      *homeIndexCoverage `json:"coverage"`
+	Gap           *string            `json:"gap"`
 }
 
 type homeIndexBoardView struct {
@@ -271,6 +274,17 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 	}, nil
 }
 
+func currentHomeQuote(q datasource.SnapshotQuote, now time.Time) bool {
+	at := time.UnixMilli(q.TimestampMs).In(beijingLocation())
+	if !q.TimestampKnown || !(q.Close > 0) || at.After(now) || beijingDate(at) != beijingDate(now) || (q.TradeDate != "" && q.TradeDate != beijingDate(now)) {
+		return false
+	}
+	if pulsePhase(now) == 2 {
+		return pulsePhase(at) == 2
+	}
+	return pulsePhase(at) == pulsePhase(now) && now.Sub(at) < 3*time.Minute
+}
+
 func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRefresh bool) (homeIndexBoardView, error) {
 	now := w.homeNow()
 	today := beijingDate(now)
@@ -309,12 +323,36 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 	live := map[string]datasource.SnapshotQuote{}
 	var relayMeta *datasource.RelayMeta
 	relayFallback := false
+	var minuteRows map[string]datasource.IndexMinutes
+	usedTencent := map[string]bool{}
+	trading := day == today && inRefreshWindow
+	if trading {
+		if open, _ := w.duckTradingDayOpen(ctx, today); open != nil && !*open {
+			trading = false
+			shouldRelay = false
+			view.Refresh = false
+		}
+	}
 	if shouldRelay {
+		var minutes chan map[string]datasource.IndexMinutes
+		if trading {
+			minutes = make(chan map[string]datasource.IndexMinutes, 1)
+			go func() { minutes <- homeIndexMinutesFn(ctx, homeIndexCodes, forceRefresh) }()
+		}
 		relayRes := relayIndexQuotesFn(ctx, w.store, homeIndexCodes, forceRefresh)
+		if trading {
+			minuteRows = <-minutes
+			now = w.homeNow()
+			// Never let a missing intraday quote silently choose the previous day's bars.
+			barDate = sql.NullString{String: today, Valid: true}
+		}
 		metaCopy := relayRes.Meta
 		relayMeta = &metaCopy
 		openAt := beijingInstant(today, "09:30")
 		for code, q := range relayRes.Items {
+			if trading && !currentHomeQuote(q, now) {
+				continue
+			}
 			if q.Close <= 0 {
 				continue
 			}
@@ -330,6 +368,26 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 			}
 			if validToday {
 				live[code] = q
+			}
+		}
+		for code, row := range minuteRows {
+			if !currentHomeQuote(row.Quote, now) {
+				continue
+			}
+			// During lunch the provider refreshes its snapshot clock while the
+			// last completed trading minute remains 11:30. Prefer that actual bar.
+			if pulsePhase(now) == 2 && len(row.Points) > 0 {
+				last := row.Points[len(row.Points)-1]
+				if last.At.Equal(beijingInstant(today, "11:30")) && last.Price > 0 {
+					q := row.Quote
+					q.TimestampMs, q.Close = last.At.UnixMilli(), last.Price
+					live[code], usedTencent[code] = q, true
+					continue
+				}
+			}
+			if q, ok := live[code]; !ok || (relayRes.Meta.Freshness == datasource.FreshnessFallback && row.Quote.TimestampMs > q.TimestampMs) {
+				live[code] = row.Quote
+				usedTencent[code] = true
 			}
 		}
 		if len(live) > 0 {
@@ -432,7 +490,7 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 		}
 		var firstBarOpen *float64
 		for _, point := range pointRows {
-			if point.Close == nil || *point.Close <= 0 || point.BarTime.IsZero() {
+			if point.Close == nil || *point.Close <= 0 || point.BarTime.IsZero() || (trading && point.BarTime.After(now)) {
 				continue
 			}
 			at := point.BarTime.In(beijingLocation()).Format("15:04")
@@ -456,6 +514,23 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 				}
 			}
 		}
+		chartProvider := "local"
+		liveQuote, hasLive := live[code]
+		if series, ok := minuteRows[code]; ok && currentHomeQuote(series.Quote, now) && hasLive {
+			var minutes []homeIndexPoint
+			for _, p := range series.Points {
+				if p.At.UnixMilli() > liveQuote.TimestampMs {
+					break
+				}
+				minutes = append(minutes, homeIndexPoint{At: p.At.In(beijingLocation()).Format("15:04"), Price: p.Price})
+			}
+			if len(minutes) > 0 && (len(points) == 0 || minutes[len(minutes)-1].At >= points[len(points)-1].At) {
+				points, stepMinutes, freq, chartProvider = minutes, 1, "1m", "tencent"
+			}
+		}
+		if len(points) == 0 {
+			chartProvider = ""
+		}
 		segments := splitHomePoints(points, stepMinutes)
 		pc := prevClose[code]
 		if pc == nil {
@@ -465,7 +540,6 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 		priceSource := ""
 		var asOf *string
 		var fetchedAt *string
-		liveQuote, hasLive := live[code]
 		usedLive := false
 		switch {
 		case closeReady && quote.Close != nil:
@@ -477,13 +551,16 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 				value = row.FetchedAt
 				fetchedAt = &value
 			}
-		case hasLive && (len(pointRows) == 0 || !liveQuote.TimestampKnown || !time.UnixMilli(liveQuote.TimestampMs).Before(pointRows[len(pointRows)-1].BarTime)):
+		case hasLive && (len(points) == 0 || !liveQuote.TimestampKnown || !time.UnixMilli(liveQuote.TimestampMs).Before(beijingInstant(targetDate, points[len(points)-1].At))):
 			usedLive = true
 			p := liveQuote.Close
 			price = &p
 			if liveQuote.TimestampKnown && liveQuote.TimestampMs > 0 {
 				snapAt := time.UnixMilli(liveQuote.TimestampMs).In(beijingLocation())
 				at := snapAt.Format(time.RFC3339)
+				if trading && pulsePhase(now) == 2 {
+					at = beijingInstant(today, "11:30").Format(time.RFC3339)
+				}
 				asOf = &at
 				if closeReady && !snapAt.Before(beijingInstant(targetDate, "15:00")) {
 					priceSource = "close"
@@ -499,7 +576,9 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 				at := now.In(beijingLocation()).Format(time.RFC3339)
 				asOf = &at
 			}
-			if relayMeta != nil && relayMeta.FetchedAt != "" {
+			if usedTencent[code] {
+				fetchedAt = stringPtr(minuteRows[code].Fetched.Format(time.RFC3339))
+			} else if relayMeta != nil && relayMeta.FetchedAt != "" {
 				fa := relayMeta.FetchedAt
 				fetchedAt = &fa
 			}
@@ -512,11 +591,16 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 			priceSource = "intraday"
 			valueAt := points[len(points)-1].At
 			asOf = &valueAt
-			if last := pointRows[len(pointRows)-1]; last.FetchedAt != "" {
-				value := last.FetchedAt
-				fetchedAt = &value
+			if trading {
+				asOf = stringPtr(beijingInstant(targetDate, valueAt).Format(time.RFC3339))
 			}
-		case quote.Close != nil:
+			for _, last := range pointRows {
+				if last.BarTime.In(beijingLocation()).Format("15:04") == valueAt && last.FetchedAt != "" {
+					fetchedAt = stringPtr(last.FetchedAt)
+					break
+				}
+			}
+		case quote.Close != nil && !trading:
 			price = quote.Close
 			priceSource = "day"
 			value := targetDate + "T15:00:00+08:00"
@@ -536,8 +620,20 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 			}
 		}
 		gapText := ""
+		provider := "local"
+		if usedLive {
+			provider = "hithink"
+		}
+		if usedTencent[code] && usedLive {
+			provider = "tencent"
+		}
 		if price == nil {
+			provider = ""
 			gapText = fmt.Sprintf("无 %s 行情", targetDate)
+		} else if trading && !usedLive {
+			gapText = "实时快照缺失，仅显示当日已采集分时"
+		} else if usedTencent[code] && len(points) == 0 {
+			gapText = "腾讯快照可用，暂无分时曲线"
 		} else if usedLive && len(points) == 0 {
 			if closeReady && priceSource == "close" {
 				gapText = "收盘快照（实时中转）"
@@ -552,6 +648,7 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 			gapText = fmt.Sprintf("分时中间缺 %d 段，缺段不连线", len(segments)-1)
 		}
 		item := homeIndexView{
+			QuoteProvider: provider, ChartProvider: chartProvider,
 			Code: code, Name: name, Price: price, ChangePct: changePct,
 			BarDate: &targetDate, AsOf: asOf, FetchedAt: fetchedAt,
 			PriceSource: nilIfEmptyPtr(priceSource), Points: points, Segments: segments,
@@ -578,7 +675,11 @@ func (w *Workbench) buildHomeIndexBoard(ctx context.Context, day string, forceRe
 	} else {
 		view.Status = homeBlockStatus{State: "ok"}
 	}
-	if relayFallback {
+	if trading && len(live) < len(homeIndexCodes) {
+		view.Status.Message = stringPtr(fmt.Sprintf("%d 个指数缺当日实时快照，未用昨收替代", len(homeIndexCodes)-len(live)))
+	} else if len(usedTencent) > 0 {
+		view.Status.Message = stringPtr(fmt.Sprintf("%d 个指数使用腾讯实时行情", len(usedTencent)))
+	} else if relayFallback {
 		msg := fmt.Sprintf("实时行情中转不可用，已回退至 %s 本地收盘数据", targetDate)
 		if relayMeta != nil && relayMeta.Warning != "" {
 			msg = msg + "（" + relayMeta.Warning + "）"
@@ -1161,7 +1262,7 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 			}
 			for _, boardValue := range asSlice(output["sectors"]) {
 				board := asMap(boardValue)
-				code := strings.TrimSpace(asString(board["board_code"]))
+				code := strings.TrimSpace(firstNonEmpty(asString(board["board_code"]), asString(board["code"])))
 				if code == "" || seenBoards[code] {
 					continue
 				}
@@ -1178,6 +1279,22 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 			continue
 		}
 		candidates := len(candidateCodes)
+		reviewStatus := ""
+		if asMap(run.RunSnapshot["sector_runtime"])["reviewer"] != nil {
+			review := asMap(artifact["review"])
+			reviewStatus = firstNonEmpty(asString(review["status"]), "pending")
+			chosen := map[string]bool{}
+			if reviewStatus == "complete" {
+				for _, item := range asSlice(review["items"]) {
+					row := asMap(item)
+					code := asString(row["code"])
+					if rank := asInt(row["rank"]); rank > 0 && rank <= 3 && candidateCodes[code] {
+						chosen[code] = true
+					}
+				}
+			}
+			candidates = len(chosen)
+		}
 		status := "published"
 		message := fmt.Sprintf("已发布 %d 个分支，候选 %d 只。", done, candidates)
 		switch {
@@ -1190,6 +1307,11 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 		case run.Status == "success" && candidates == 0:
 			status = "no_candidates"
 			message = "本次板块分析已完成，没有候选。"
+		}
+		if reviewStatus == "complete" {
+			message = fmt.Sprintf("主 Agent 逐股复核 %d 只，精选 %d 只。", len(candidateCodes), candidates)
+		} else if reviewStatus != "" {
+			message = "主 Agent 复核未完成，暂无精选。"
 		}
 		protocol := "legacy"
 		if run.PipelineProtocol == evidenceSchema {
@@ -1209,7 +1331,7 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 			"formal": run.Formal, "trigger_kind": run.TriggerKind,
 			"for_date": forDateValue, "for_date_source": forDateSource,
 			"protocol": protocol, "branches_total": total, "branches_done": done,
-			"candidates": candidates, "boards": boards,
+			"candidates": candidates, "boards": boards, "review_status": reviewStatus,
 			"link":          fmt.Sprintf("/sectors?date=%s&run=%d", run.TargetDate, run.ID),
 			"later_failure": nil,
 		}, nil
@@ -1733,7 +1855,7 @@ func splitHomePoints(points []homeIndexPoint, step int) [][]homeIndexPoint {
 			if prevMinutes <= 690 && currentMinutes >= 780 {
 				lunch = 90
 			}
-			if currentMinutes-prevMinutes-lunch > step+1 {
+			if currentMinutes-prevMinutes-lunch > step+1 || step == 1 && currentMinutes-prevMinutes-lunch > step {
 				out = append(out, current)
 				current = []homeIndexPoint{}
 			}

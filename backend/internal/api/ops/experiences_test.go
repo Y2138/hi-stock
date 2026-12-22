@@ -121,6 +121,109 @@ func TestExperiencesListAndLegacyCompatibility(t *testing.T) {
 	}
 }
 
+func TestExperienceSourceForLegacyAndNewApprovals(t *testing.T) {
+	api := newTestAPI(t, Hooks{})
+	// 不把已有证据文字当成 JSON 抹掉，合并不覆盖原内容。
+	large := insertMemory(t, api, "长证据", "原正文", "active", "market", "recap:7:1", nowISO())
+	execSQL(t, api.store, `UPDATE agent_memory_artifact SET evidence = ? WHERE id = ?`, strings.Repeat("原始依据", 2000), large)
+	for _, action := range []string{"merge", "conflict"} {
+		id := insertProposal(t, api, map[string]any{"action": action, "target_memory_id": large, "source_label": "博主-长证据"})
+		payload := map[string]any{}
+		if action == "conflict" {
+			payload["resolution"] = "replace"
+		}
+		status, raw := requestJSON(t, api.mux, http.MethodPost, fmt.Sprintf("/api/ops/experiences/proposals/%d/approve", id), payload)
+		requireStatus(t, status, http.StatusOK, raw)
+	}
+	status, raw := requestJSON(t, api.mux, http.MethodGet, "/api/ops/memory/"+idString(large), nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	body := asMap(t, raw)
+	if body["source_label"] != "博主-长证据" || body["review_ref"] != "recap:7:1" || !strings.Contains(fmt.Sprint(body["evidence"]), "原始依据") {
+		t.Fatalf("large evidence/source = %v", body)
+	}
+	now := nowISO()
+	// 存量新建提案，以及没有审核来源的行，不借用待审/驳回提案的来源。
+	recapID := insertMemory(t, api, "盘后复盘经验", "实际复盘正文", "active", "market", "recap:24:7", now)
+	execSQL(t, api.store, `UPDATE agent_memory_artifact SET source_run_type='recap', source_run_id=24 WHERE id=?`, recapID)
+	insertProposal(t, api, map[string]any{"run_id": int64(24), "source_type": "recap", "source_label": "盘后复盘", "title": "待审"})
+	execSQL(t, api.store, `UPDATE experience_proposal SET status='approved', applied_memory_id=?`, recapID)
+	insertProposal(t, api, map[string]any{"run_id": int64(25), "source_label": "仅驳回"})
+	execSQL(t, api.store, `UPDATE experience_proposal SET status='rejected', applied_memory_id=?`, recapID)
+	unverifiedID := insertMemory(t, api, "老经验", "无审核链路", "active", "market", "", now)
+	originID := insertMemory(t, api, "用户填写", "自己总结", "active", "market", "", now)
+	execSQL(t, api.store, `UPDATE agent_memory_artifact SET source_run_type='manual', source_run_id=99 WHERE id=?`, originID)
+	requireRecap := func(body map[string]any) {
+		t.Helper()
+		if body["source_type"] != "recap" || body["source_label"] != "盘后复盘" || body["source_run_id"] == nil {
+			t.Fatalf("recap source = %v", body)
+		}
+	}
+	first := insertProposal(t, api, map[string]any{"run_id": int64(25), "source_label": "仅驳回"})
+	execSQL(t, api.store, `UPDATE experience_proposal SET status='rejected', decided_at='2099-01-01T00:00:00Z', applied_memory_id=? WHERE id=?`, recapID, first)
+	seeded := insertProposal(t, api, map[string]any{"run_id": int64(24), "source_type": "recap", "source_label": "盘后复盘", "title": "待审"})
+	execSQL(t, api.store, `UPDATE experience_proposal SET status='approved', applied_memory_id=?, decided_at=? WHERE id=?`, recapID, now, seeded)
+	read := func(id interface{}) map[string]any {
+		t.Helper()
+		status, raw := requestJSON(t, api.mux, http.MethodGet, fmt.Sprintf("/api/ops/memory/%v", id), nil)
+		requireStatus(t, status, http.StatusOK, raw)
+		return asMap(t, raw)
+	}
+	recap := read(recapID)
+	requireRecap(recap)
+	for _, id := range []int64{recapID, originID} {
+		for _, path := range []string{"/api/ops/memory/", "/api/memory/"} {
+			status, raw := requestJSON(t, api.mux, http.MethodGet, fmt.Sprintf("%s%d", path, id), nil)
+			requireStatus(t, status, http.StatusOK, raw)
+			body := asMap(t, raw)
+			if body["source_type"] == "" || body["source_label"] == "" {
+				t.Fatalf("source at %s = %v", path, body)
+			}
+		}
+	}
+	if body := read(originID); body["source_type"] != "manual" || body["source_label"] != "用户填写" {
+		t.Fatalf("manual source = %v", body)
+	}
+	if body := read(unverifiedID); body["source_type"] != "" || body["source_label"] != "" {
+		t.Fatalf("rejected source leaked = %v", body)
+	}
+	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/memory?status=active", nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	items := asSlice(t, raw)
+	if len(items) != 4 {
+		t.Fatalf("legacy list count = %d", len(items))
+	}
+	for _, item := range items {
+		entry := asMap(t, item)
+		if entry["id"] == idString(originID) && entry["source_label"] != "用户填写" {
+			t.Fatalf("legacy origin = %v", entry["source_label"])
+		}
+	}
+
+	// 新采纳落来源；合并沿用经验 id，必须保留本次审核来源。
+	userProposal := insertProposal(t, api, map[string]any{"run_id": int64(41), "source_label": "用户-小魔女"})
+	status, raw = requestJSON(t, api.mux, http.MethodPost, fmt.Sprintf("/api/ops/experiences/proposals/%d/approve", userProposal), map[string]any{})
+	requireStatus(t, status, http.StatusOK, raw)
+	appliedId := asMap(t, raw)["applied_memory_id"]
+	if body := read(appliedId); body["source_label"] != "用户-小魔女" || body["source_run_id"] != "41" {
+		t.Fatalf("new approval source = %v", body)
+	}
+	mergeProposal := insertProposal(t, api, map[string]any{
+		"run_id": int64(42), "source_type": "recap", "source_label": "盘后复盘", "action": "merge", "target_memory_id": recapID,
+	})
+	status, raw = requestJSON(t, api.mux, http.MethodPost, fmt.Sprintf("/api/ops/experiences/proposals/%d/approve", mergeProposal), map[string]any{})
+	requireStatus(t, status, http.StatusOK, raw)
+	body = read(recapID)
+	requireRecap(body)
+	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/ops/experiences?status=active", nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	for _, item := range asSlice(t, asMap(t, raw)["items"]) {
+		entry := asMap(t, item)
+		if entry["id"] == idString(recapID) && entry["source_run_id"] == "42" {
+			requireRecap(entry)
+		}
+	}
+}
+
 func TestExperienceDistillRequiresViewpointAndRegisteredJob(t *testing.T) {
 	api := newTestAPI(t, Hooks{})
 	status, raw := requestJSON(t, api.mux, http.MethodPost, "/api/ops/experiences/distill", map[string]any{

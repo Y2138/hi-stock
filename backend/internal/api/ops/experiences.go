@@ -119,6 +119,14 @@ func (a *API) scanProposal(row rowScanner) (*experienceProposalView, error) {
 		&evidenceJSON, &verdict, &status, &decisionNote, &appliedID, &createdAt, &decidedAt); err != nil {
 		return nil, err
 	}
+	if sourceType.Valid && sourceLabel.Valid && sourceLabel.String != "" {
+		if resolved, err := a.resolveProposalText(sourceLabel.String); err == nil {
+			sourceLabel.String = resolved
+		}
+	}
+	if sourceType.Valid && sourceType.String == "recap" && (!sourceLabel.Valid || strings.TrimSpace(sourceLabel.String) == "") {
+		sourceLabel.String = "盘后复盘"
+	}
 	if runID.Valid {
 		value := runID.Int64
 		view.RunID = &value
@@ -308,7 +316,9 @@ func (a *API) experiencesList(_ http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	ctx := r.Context()
-	items, err := a.queryMemories(ctx, status, "", r.URL.Query().Get("q"), experienceMaxQueryLimit)
+	items, err := a.queryMemories(ctx, status, "", r.URL.Query().Get("q"), experienceMaxQueryLimit, func(item *memoryView) {
+		a.experienceSourceFor(ctx, item)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -324,6 +334,8 @@ func (a *API) experiencesList(_ http.ResponseWriter, r *http.Request) (any, erro
 			continue
 		}
 		if len(out) < limit {
+			item.Domain = itemDomain
+			a.experienceSourceFor(ctx, &item)
 			out = append(out, item)
 		}
 	}
@@ -336,6 +348,76 @@ func (a *API) experiencesList(_ http.ResponseWriter, r *http.Request) (any, erro
 		"pending_proposals": pending,
 		"domain_counts":     domainCounts,
 	}, nil
+}
+
+// experienceSourceFor uses the approval snapshot when present, including for
+// merges that share the target id. Older approved rows resolve from the newest
+// decision linked to the experience; pending/rejected proposals never count.
+func idInt(id any) int64 {
+	switch value := id.(type) {
+	case int64:
+		return value
+	case string:
+		parsed, _ := strconv.ParseInt(value, 10, 64)
+		return parsed
+	case uint64:
+		return int64(value)
+	default:
+		parsed, _ := strconv.ParseInt(fmt.Sprint(value), 10, 64)
+		return parsed
+	}
+}
+
+func (a *API) experienceSourceFor(ctx context.Context, item *memoryView) {
+	var evidence sql.NullString
+	if err := a.store.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT evidence FROM agent_memory_artifact WHERE id = ?`, item.ID).Scan(&evidence); err != nil {
+		return
+	}
+	if evidence.Valid {
+		if text, err := a.resolveProposalText(evidence.String); err == nil {
+			var envelope struct {
+				Source *approvalSource `json:"approval_source"`
+			}
+			if json.Unmarshal([]byte(text), &envelope) == nil && envelope.Source != nil {
+				item.SourceType, item.SourceLabel = envelope.Source.SourceType, envelope.Source.SourceLabel
+				if item.SourceRunID == nil && envelope.Source.RunID != nil {
+					item.SourceRunID = envelope.Source.RunID
+				}
+				return
+			}
+		}
+	}
+	if item.SourceType == "manual" {
+		item.SourceLabel = "用户填写"
+		return
+	}
+	var runID sql.NullInt64
+	var sourceType, sourceLabel sql.NullString
+	if err := a.store.OLTP.Reader.QueryRowContext(ctx,
+		`SELECT run_id, source_type, source_label
+		   FROM experience_proposal
+		  WHERE status = 'approved' AND applied_memory_id = ?
+		  ORDER BY julianday(decided_at) DESC, id DESC LIMIT 1`, idInt(item.ID)).
+		Scan(&runID, &sourceType, &sourceLabel); err != nil {
+		return
+	}
+	item.SourceType = sourceType.String
+	if resolved, err := a.resolveProposalText(sourceType.String); err == nil {
+		item.SourceType = resolved
+	}
+	if label, err := a.resolveProposalText(sourceLabel.String); err == nil {
+		item.SourceLabel = label
+	}
+	if item.SourceRunID == nil && runID.Valid {
+		item.SourceRunID = idString(runID.Int64)
+	}
+	if run, ok := item.SourceRunID.(int64); ok {
+		item.SourceRunID = idString(run)
+	}
+	if item.SourceType == "recap" && strings.TrimSpace(item.SourceLabel) == "" {
+		item.SourceLabel = "盘后复盘"
+	}
 }
 
 // experienceProposalsList serves GET /api/ops/experiences/proposals.
@@ -783,6 +865,71 @@ func proposalTagsJSON(proposal *experienceProposalView) string {
 	return marshalJSON(proposal.Tags)
 }
 
+// approvalSource records explicit provenance without pretending to be a
+// formal-recap review_ref artifact locator. The evidence envelope follows the
+// existing blob/offload rules, even when its original text is not JSON.
+type approvalSource struct {
+	ProposalID  int64  `json:"proposal_id"`
+	SourceType  string `json:"source_type"`
+	SourceLabel string `json:"source_label"`
+	RunID       any    `json:"run_id"`
+}
+
+func approvalSnapshot(p *experienceProposalView) string {
+	sourceType := strings.TrimSpace(p.SourceType)
+	label := strings.TrimSpace(p.SourceLabel)
+	switch sourceType {
+	case "":
+		sourceType, label = "distill", "自研复盘"
+	case "recap":
+		if label == "" {
+			label = "盘后复盘"
+		}
+	case "manual":
+		label = "用户填写"
+	}
+	raw, err := json.Marshal(map[string]any{"approval_source": approvalSource{ProposalID: p.ID, SourceType: sourceType, SourceLabel: label, RunID: p.RunID}})
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func (a *API) recordApprovalSource(ctx context.Context, tx *sql.Tx, memoryID int64, proposal *experienceProposalView) error {
+	var existing sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT evidence FROM agent_memory_artifact WHERE id = ?`, memoryID).Scan(&existing); err != nil {
+		return err
+	}
+	var envelope map[string]any
+	if existing.Valid && strings.TrimSpace(existing.String) != "" {
+		raw, err := a.resolveProposalText(existing.String)
+		if err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(raw), &envelope) != nil || envelope == nil {
+			envelope = map[string]any{"rationale": raw}
+		}
+	}
+	if envelope == nil {
+		envelope = map[string]any{}
+	}
+	var snapshot map[string]any
+	if err := json.Unmarshal([]byte(approvalSnapshot(proposal)), &snapshot); err != nil {
+		return err
+	}
+	envelope["approval_source"] = snapshot["approval_source"]
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return err
+	}
+	stored, _, err := a.store.Blobs.MaybeOffload(string(encoded), storage.DefaultOffloadThreshold)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE agent_memory_artifact SET evidence = ?, source_run_type = ?, source_run_id = ? WHERE id = ?`, stored, fallbackString(proposal.SourceType, "distill"), proposal.RunID, memoryID)
+	return err
+}
+
 // insertExperienceFromProposal writes a brand-new active experience.
 func (a *API) insertExperienceFromProposal(
 	ctx context.Context, tx *sql.Tx, proposal *experienceProposalView, domain, title, summary, content, invalidation, now string,
@@ -812,13 +959,16 @@ func (a *API) insertExperienceFromProposal(
 		   (title, category, summary, content, tags, scope, source_run_type, source_run_id,
 		    applies_to, memory_version, evidence, status, invalidation, supersedes_id,
 		    review_ref, last_verified_at, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?, ?, NULL, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?, ?, ?, ?, ?, ?)
 		 RETURNING id`,
 		title, domain, storedSummary, storedContent, proposalTagsJSON(proposal), domain,
 		runType, runID, appliesTo, truncateText(proposal.Rationale, 2000),
-		storedInvalidation, nullIfZero(supersedesID), now, now, now,
+		storedInvalidation, nullIfZero(supersedesID), approvalSnapshot(proposal), now, now, now,
 	).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // targetMemoryVersion reads the current version of a target experience so the
@@ -866,7 +1016,7 @@ func (a *API) mergeExperience(
 	); err != nil {
 		return 0, err
 	}
-	return memoryID, nil
+	return memoryID, a.recordApprovalSource(ctx, tx, memoryID, proposal)
 }
 
 func proposalTargetMemoryID(proposal *experienceProposalView) int64 {
@@ -914,7 +1064,7 @@ func (a *API) resolveConflict(
 		); err != nil {
 			return 0, err
 		}
-		return memoryID, nil
+		return memoryID, a.recordApprovalSource(ctx, tx, memoryID, proposal)
 	case "mark_review":
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE agent_memory_artifact SET status = 'review_required', updated_at = ? WHERE id = ?`,

@@ -65,6 +65,9 @@ export interface Experience {
   source_session_id: string | number | null;
   source_run_type: string | null;
   source_run_id: number | null;
+  source_type?: string | null;
+  source_label?: string | null;
+  domain?: string;
   review_ref: string | null;
   refuted_by_ref: string | null;
   refutation_conflict: string | null;
