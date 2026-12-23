@@ -147,7 +147,7 @@ cd backend && go build -o bin/migrate-pg ./cmd/migrate-pg
 ./bin/migrate-pg -env ../.env.local -out ./data -skip-bench
 ```
 
-更多迁移与备份口径见 [docs/ops/反向迁移与备份.md](docs/ops/反向迁移与备份.md)。
+更多迁移与备份口径见 [docs/ops/反向迁移与备份.md](docs/archive/baseline-5c652c8/ops/反向迁移与备份.md)。
 
 ---
 

@@ -1,5 +1,7 @@
 # hi-stock · 本地 A 股研究工作台
 
+> 本分支的 [2.0 系统 PRD](docs/product/README.md) 描述下一阶段设计，不代表已经实现。要使用当前功能，请从下文开始；原产品与运维资料见[基线归档](docs/archive/baseline-5c652c8/README.md)。
+
 hi-stock 把市场数据、多个研究 Agent 的判断和后续行情放在同一条时间线上。用它回答三个问题：**今天的市场发生了什么变化？下一交易日哪些标的值得等？之前的判断在哪些条件下失效了？** 它辅助研究和复核，不连接券商自动下单。
 
 [本机工作台](http://127.0.0.1:8899/) · [快速启动](#本机启动) · [部署与运维](#部署与运维) · [产品文档](docs/README.md) · [维护规范](AGENTS.md)
@@ -104,7 +106,7 @@ npm test                 # 前端 Vitest 单元测试
 | `npm run workbench:preflight` | 只读预检数据目录与前端产物（不启动服务） |
 | `npm run workbench:watch` | 监听 `backend/` 与 `web/src/` 变化并自动热更新 |
 
-`npm start` 由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动：先编译新二进制与候选前端并执行只读预检，在停旧进程前会检查 8899 是否存在 `running` / `prechecking` 任务；改前端样式或页面时优先使用 `npm run reload:web`，改后端且有任务在跑时使用 `npm run reload:wait`。运行日志与上一份前端产物备份保存在 `.build/workbench-8899/`。详见[启动预检](docs/ops/工作台启动预检.md)与[配置与运行口径](docs/ops/配置与运行口径.md)。
+`npm start` 由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动：先编译新二进制与候选前端并执行只读预检，在停旧进程前会检查 8899 是否存在 `running` / `prechecking` 任务；改前端样式或页面时优先使用 `npm run reload:web`，改后端且有任务在跑时使用 `npm run reload:wait`。运行日志与上一份前端产物备份保存在 `.build/workbench-8899/`。详见[启动预检](docs/archive/baseline-5c652c8/ops/工作台启动预检.md)与[配置与运行口径](docs/archive/baseline-5c652c8/ops/配置与运行口径.md)。
 
 ### 独立单二进制部署（无源码 / 无 Node 运行时）
 
@@ -143,5 +145,5 @@ docker compose up -d app
   scripts/duckdb-snapshot.sh verify <包路径>              # 校验 sha256 与三件套完整性
   scripts/duckdb-snapshot.sh restore <包路径>             # 还原（覆盖，需确认）
   ```
-- 反向迁移：仓库只提供 PG → DuckDB 单向工具，没有 DuckDB 写回 PG 的程序。pg 历史现场保留在 `private-backups/唯一备份/`，DuckDB 反向迁移以 `backend/data/` 整包为源。完整口径见[反向迁移与备份](docs/ops/反向迁移与备份.md)。
+- 反向迁移：仓库只提供 PG → DuckDB 单向工具，没有 DuckDB 写回 PG 的程序。pg 历史现场保留在 `private-backups/唯一备份/`，DuckDB 反向迁移以 `backend/data/` 整包为源。完整口径见[反向迁移与备份](docs/archive/baseline-5c652c8/ops/反向迁移与备份.md)。
 - 安全与 Git 边界：服务无认证，宿主机默认强制仅允许监听 `127.0.0.1`。不要把 `.env.local`、`backend/data/`、`backend/bin/`、`backend/public/app/`、私有备份或运行日志提交到 Git。详见[维护规范](AGENTS.md)。
