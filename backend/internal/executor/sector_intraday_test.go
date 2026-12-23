@@ -11,6 +11,34 @@ import (
 	"hi-stock/backend/internal/storage"
 )
 
+func TestSectorDiscoveryIsolation(t *testing.T) {
+	run := sectorRun{Phase: "postclose"}
+	run.Boards = map[string]sectorBoard{"B": {Members: map[string]int64{"X": 1, "Y": 2}}}
+	run.Daily = &sectorSnapshot{ResearchVersion: "entry.v1", Eligible: map[string]bool{"B": true}, Stocks: map[string]sectorStock{
+		"X": {Code: "X", Change: -1, Radar: &sectorRadar{Rank: 3}}, "Y": {Code: "Y", Change: 4},
+	}}
+	state := sectorState{Boards: []sectorBoardPick{{BoardCode: "B"}}}
+	run.Daily.Summary = "I B 已选\nI Z 未选"
+	run.Daily.TrendDiscovery = "候选 X B offset=0"
+	for _, name := range []string{"筹码短线派", "趋势交易派", "A 股情绪接力派", "趋势波段派", "自定义"} {
+		branch := sectorIdentity{Name: name}
+		run.trendBranch = run.requiresSectorPlan() && branch.trendStyle()
+		v, err := run.frozenMemberTool(&state).Handler(t.Context(), json.RawMessage(`{"board_code":"B"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := v.(llm.EvidenceResult).Payload.(map[string]any)["rows"].([]sectorStock)
+		want := strings.HasPrefix(name, "趋势")
+		prompt := run.memberStagePrompt(branch, state)
+		if strings.Contains(prompt, "未选") || !strings.Contains(prompt, "I B 已选") || strings.Contains(prompt, "候选 X B") != want {
+			t.Fatal(prompt)
+		}
+		if (rows[0].Code == "X") != want || strings.Contains(marketJSONString(rows), `"radar"`) != want || strings.Contains(branch.nextSessionResearch(), "先看全市场个股") != want {
+			t.Fatalf("%s 错误应用趋势筛选", name)
+		}
+	}
+}
+
 func TestSectorIntradayFreezeAndProjection(t *testing.T) {
 	ctx := t.Context()
 	store, err := storage.Open(ctx, t.TempDir())

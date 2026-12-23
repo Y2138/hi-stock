@@ -408,28 +408,7 @@ func EnqueueTaskNotification(
 		return
 	}
 	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	summary := extractShortSummary(markdown, 600)
-
-	// 1. Feishu notification_setting check
-	var stratEnabled, stratRev sql.NullInt64
-	var stratHook, jobCodesRaw sql.NullString
-	if err := store.OLTP.Reader.QueryRowContext(ctx, `
-		SELECT COALESCE(strategy_enabled, enabled, 0),
-		       COALESCE(strategy_webhook, webhook, ''),
-		       COALESCE(strategy_revision, revision, 0),
-		       COALESCE(job_codes, '[]')
-		  FROM notification_setting WHERE singleton = 1
-	`).Scan(&stratEnabled, &stratHook, &stratRev, &jobCodesRaw); err == nil {
-		codes := parseStringList(jobCodesRaw.String)
-		if stratEnabled.Int64 != 0 && strings.TrimSpace(stratHook.String) != "" && listContains(codes, taskCode) {
-			content := fmt.Sprintf("%s（%s）\n\n%s\n\n详情请在 hi-stock 本机工作台查看。", subject, targetDate, summary)
-			_, _ = store.OLTP.Exec(ctx, `
-				INSERT OR IGNORE INTO notification_delivery
-				  (kind, channel, channel_revision, content, status, attempts, next_attempt_at, created_at, event_key)
-				VALUES (?, 'strategy', ?, ?, 'pending', 0, ?, ?, ?)
-			`, taskCode, stratRev.Int64, content, nowISO, nowISO, eventKey+":feishu")
-		}
-	}
+	_, _ = QueueFeishuDigest(ctx, store, taskCode, eventKey, FeishuDigestText(subject, targetDate, markdown), nil)
 
 	// 2. Email email_notification_setting check
 	var emailEnabled, emailRev sql.NullInt64
@@ -468,14 +447,24 @@ func isNonRetryableDeliveryError(err error) bool {
 	}
 }
 
-func extractShortSummary(markdown string, maxRunes int) string {
-	text := strings.TrimSpace(markdown)
-	if len([]rune(text)) > maxRunes {
-		return "本次结论较长，请在工作台查看完整结果，避免遗漏条件与风险。"
+func FeishuDigestText(title, day, body string) string {
+	return boundedFeishuText(fmt.Sprintf("%s（%s）\n\n%s\n\n详情请在 hi-stock 本机工作台查看。", title, day, strings.TrimSpace(body)))
+}
+
+// Keep the original subscription and channel revision, including on explicit resend.
+func QueueFeishuDigest(ctx context.Context, store *storage.Store, code, key, content string, rev *int64) (int64, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := store.OLTP.Exec(ctx, `INSERT OR IGNORE INTO notification_delivery(kind,channel,channel_revision,content,status,attempts,next_attempt_at,created_at,event_key)
+ SELECT ?,'strategy',coalesce(strategy_revision,revision,0),?,'pending',0,?,?,? FROM notification_setting WHERE singleton=1
+ AND coalesce(strategy_enabled,enabled,0)=1 AND trim(coalesce(strategy_webhook,webhook,''))<>''
+ AND (? IS NULL OR coalesce(strategy_revision,revision,0)=?)
+ AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(job_codes) THEN job_codes ELSE '[]' END) WHERE value=?)`, code, content, now, now, key+":feishu", rev, rev, code)
+	if err != nil {
+		return 0, err
 	}
-	text = strings.ReplaceAll(text, "<", "＜")
-	text = strings.ReplaceAll(text, ">", "＞")
-	return text
+	var id int64
+	err = store.OLTP.Reader.QueryRowContext(ctx, `SELECT id FROM notification_delivery WHERE event_key=? AND kind=? AND channel='strategy'`, key+":feishu", code).Scan(&id)
+	return id, err
 }
 
 func parseStringList(raw string) []string {

@@ -238,6 +238,9 @@ func runMarketTask(ctx context.Context, store *storage.Store, id int64, code, ki
 				target = tRecap.Spec
 				instruction = "对照上一正式盘后预期和同目标日盘前版（如有则分别引用），复盘已发生路径；缺对照须明示。"
 				instruction += "区分方向、路径、触发、失效与盘前修订效果；同根线先后不可判。辅助范围和经验不适用不算缺数。允许零提案，未经统计验证的经验只作假设。"
+				if len(facts.IntradayReview) > 0 {
+					instruction += "intraday_review 提供同日最早和最近的可核盘中版。挑有决策意义的修正，比较原方向、收盘区间及发布后完整30分钟段的最低价，判断哪次改判有用。覆盖不足不声称捕获全部下探；触及价格不等于满足量能、反抽或可成交条件，不可核则直说。"
+				}
 				instruction += "对实际评估的历史经验，使用 memory_review 逐条照抄完整 memory ref，记录采用、不适用、反例或待修订及理由；不是提案，不修改经验库。gaps 只列影响结论的缺失事实，不列未预测的辅助指数。"
 			case r.kind == "preopen" || result.Commentary != nil:
 				for _, code := range marketCore {
@@ -260,9 +263,10 @@ func runMarketTask(ctx context.Context, store *storage.Store, id int64, code, ki
 						instruction += "evidence_refs 引用正式盘后版本及实际使用的各类证据。即使仍看震荡，开盘路径、触发条件或概率有实质变化也选 adjust，列出原判断→新判断，引用 preopen_delta 的 new_event_refs、overseas_refs、new_fund_refs 至少一项。样本修订、重复采集不算新增。无充分依据则 maintain，沿用原三情景概率，说明新增影响为何抵消或不足，复核路径、B 点和失效位。"
 					}
 				} else if r.kind == "intraday" {
-					instruction += "仅推演本日剩余时段，不将盘中价写作收盘价。"
+					instruction += intradayJudgementGuide
 				} else {
-					instruction += "面向下一开市日，以事实日收盘为基准。"
+					instruction += `面向下一开市日，以事实日收盘为基准。每个情景 path_points 用指数点位估计开盘中心 open、盘中 low/high、收盘区间 close_low/close_high，低高覆盖开盘和收盘，收盘中枢按偏弱<基准<偏强。系统自动在 path_hint 前展示这些预测，不重复抄数。写清先后路径、首小时量价和相关板块验证、何时切换情景。outlook 直接写主路径、下探范围、收盘范围；综合点预测若不在主情景收盘区间，解释概率权衡。盘中破低不等于收盘大跌，放量贴低时比较惯性下杀后收复与反抽失败续跌，不以超卖推定止跌。B点区分反抽和二次回踩确认，不成立写暂无。
+用本指数 postclose_stats 的 range_20d 实际样本数和振幅中位数校准预估高低差，明显收窄或扩大须解释。仅 today_matches 成立才用 similar_days（2023年以来可用未复权日线跌≥3%、成交股数增加、收在日振幅底20%）作类比，分别报次日破低、盘中跌≥2%和收跌≥2%的次数及分母。区分末30分钟可核样本 tail_covered、其中 no_rebound（末段收阴或平且触及日低、日收在底10%）和日线底10%代理 bottom10_proxy，缺数不当零，小样本不外推，不将频率当预测概率。引用统计 ref。贴近收盘的当日低点仅为观察线（写入正文），不得直接当支撑或与失效位重复。结合 structure 候选和多日量价找更深承接区及上方压力，写日期、距离及依据，引用端点对应行情 ref 到 facts_refs；无有效支撑明示未确认，按波动推算的下探区不是支撑。`
 				}
 				if result.Commentary != nil {
 					instruction += "\n已接受的盘面解读（共同分析上下文）：“" + result.Commentary.Summary + "”"
@@ -281,9 +285,22 @@ func runMarketTask(ctx context.Context, store *storage.Store, id int64, code, ki
 				}
 			}
 			phaseInstruction := ""
+			if r.kind == "postclose" && plannedIndex != "" {
+				allowed := make([]string, 0, len(refs))
+				for ref, valid := range refs {
+					if valid && ref != "" {
+						allowed = append(allowed, ref)
+					}
+				}
+				slices.Sort(allowed)
+				instruction += "\nfacts_refs、evidence_refs 只从以下有效引用逐字选择，不为子样本另造引用：" + marketJSONString(allowed) + "。每个 scenarios 元素内必填 path_points 对象，键为 open, low, high, close_low, close_high。open 也是范围内的点；high 不能低于 open 或 close_high，low 不能高于 open 或 close_low。每个 b_point 有条件必填 trigger，暂无、待核必填 missing 写原因。outlook 的数字与主情景逐字一致，正文不另写一套收盘数字。已跌破的原支撑在现价上方只能列为压力。volume_shares 单位为股，除以一亿才是亿股。"
+			}
 			if r.kind == "intraday" {
 				phaseInstruction = "本次是同交易日盘中即时分析，适用日就是当天，只推演当日剩余时段。尚未发生的行情、全天成交额和最终收盘价无需列为缺项。"
 				phaseInstruction += intradayIntervalNote(facts.AsOf)
+				if len(promptFacts.Remaining) > 0 {
+					phaseInstruction += remainingGuide
+				}
 				if promptFacts.Breadth == nil {
 					phaseInstruction += "本轮没有当期市场广度，不得引用 breadth 或沿用上次涨跌家数，不判断普涨、普跌或广度修复。仅限指数及已核结构。"
 				}
@@ -315,12 +332,27 @@ func runMarketTask(ctx context.Context, store *storage.Store, id int64, code, ki
 				return nil, errors.New("提交阶段禁止读取新证据")
 			}
 			reply, err := llm.EvidenceHook(store, hook, tool.Spec.Name)(ctx, tool, args)
+			if err != nil && r.kind == "postclose" {
+				// Only record a fixed category, never raw model arguments or errors.
+				reason := "其他提交错误"
+				for _, category := range []string{"未知或非本轮证据", "path_points", "收盘区间中点", "收盘点估计", "close_forecast", "情景概率", "本指数冻结行情", "json:", "B 点"} {
+					if strings.Contains(err.Error(), category) {
+						reason = category
+						break
+					}
+				}
+				scheduler.EmitTimelineEvent(ctx, store, r.id, branch.ID, "validation", r.attempt, 0, "submission_rejected", tool.Spec.Name, "failed", 0, map[string]string{"index": plannedIndex, "reason": reason})
+			}
 			if err == nil {
 				result, err = marketReceipts(ctx, store, id, branch)
 			}
 			return reply, err
 		}
-		err = marketLoop(ctx, store, r, branch, "", tools, llm.LoopOptions{MaxSteps: 10, Timeout: time.Hour, PlanSubmission: plan, SubmissionComplete: complete, Invoke: invoke})
+		steps := 10
+		if r.kind == "postclose" {
+			steps = 3 * (1 + len(marketCore))
+		}
+		err = marketLoop(ctx, store, r, branch, "", tools, llm.LoopOptions{MaxSteps: steps, Timeout: time.Hour, PlanSubmission: plan, SubmissionComplete: complete, Invoke: invoke})
 	}
 	if !complete() {
 		if err == nil {

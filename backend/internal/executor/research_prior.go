@@ -25,6 +25,23 @@ func readIntradayPrior(ctx context.Context, s *storage.Store, date string, cutof
 }
 
 func readPublishedMarketPrior(ctx context.Context, s *storage.Store, kind, date, forDate string, cutoff time.Time) (marketPrior, error) {
+	return scanMarketPriors(ctx, s, kind, date, forDate, cutoff, nil)
+}
+
+// readIntradayPriors returns the first and latest eligible publications, without duplicates.
+func readIntradayPriors(ctx context.Context, s *storage.Store, date string, cutoff time.Time) ([]marketPrior, error) {
+	var first marketPrior
+	last, err := scanMarketPriors(ctx, s, "intraday", date, date, cutoff, &first)
+	if err != nil || last.Ref == "" {
+		return nil, err
+	}
+	if first.RunID == last.RunID {
+		return []marketPrior{last}, nil
+	}
+	return []marketPrior{first, last}, nil
+}
+
+func scanMarketPriors(ctx context.Context, s *storage.Store, kind, date, forDate string, cutoff time.Time, first *marketPrior) (marketPrior, error) {
 	var best marketPrior
 	day, err := time.ParseInLocation(time.DateOnly, date, marketTZ)
 	if err != nil || forDate == "" {
@@ -65,7 +82,6 @@ func readPublishedMarketPrior(ctx context.Context, s *storage.Store, kind, date,
 		return best, err
 	}
 	defer rows.Close()
-	var latest time.Time
 	for rows.Next() {
 		var id int64
 		var indexed bool
@@ -92,7 +108,8 @@ func readPublishedMarketPrior(ctx context.Context, s *storage.Store, kind, date,
 		}
 		// SQLite julianday rounds sub-millisecond differences, including across cutoff.
 		at, err := time.Parse(time.RFC3339Nano, published)
-		if err != nil || at.Before(start) || !at.Before(end) || at.After(cutoff) || !at.After(latest) {
+		earlier := first != nil && (first.Ref == "" || at.Before(first.PublishedAt))
+		if err != nil || at.Before(start) || !at.Before(end) || at.After(cutoff) || (!earlier && !at.After(best.PublishedAt)) {
 			continue
 		}
 		anchor, _ := time.Parse(time.RFC3339Nano, analysis)
@@ -108,8 +125,13 @@ func readPublishedMarketPrior(ctx context.Context, s *storage.Store, kind, date,
 		if !formalPriorBody(indices, receipts, kind, indexed, at) {
 			continue
 		}
-		latest = at
-		best = marketPrior{RunID: id, PublishedAt: at, AnalysisAt: anchor, Kind: kind, Ref: fmt.Sprintf("%s:run:%d", kind, id), Version: version, Indices: json.RawMessage(indices)}
+		prior := marketPrior{RunID: id, PublishedAt: at, AnalysisAt: anchor, Kind: kind, Ref: fmt.Sprintf("%s:run:%d", kind, id), Version: version, Indices: json.RawMessage(indices)}
+		if earlier {
+			*first = prior
+		}
+		if at.After(best.PublishedAt) {
+			best = prior
+		}
 	}
 	return best, rows.Err()
 }

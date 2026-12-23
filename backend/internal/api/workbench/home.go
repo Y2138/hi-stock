@@ -1288,7 +1288,7 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 				for _, item := range asSlice(review["items"]) {
 					row := asMap(item)
 					code := asString(row["code"])
-					if rank := asInt(row["rank"]); rank > 0 && rank <= 3 && candidateCodes[code] {
+					if rank := asInt(row["rank"]); rank > 0 && (rank <= 3 || rank <= 5 && row["plan"] != nil) && candidateCodes[code] {
 						chosen[code] = true
 					}
 				}

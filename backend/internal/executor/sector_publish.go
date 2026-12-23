@@ -68,7 +68,7 @@ func (run sectorRun) checkedReview(states []sectorState, failed int) (map[string
 	if failed > 0 {
 		return info, selected
 	}
-	if run.Review == nil || run.ReviewHash != sha256.Sum256([]byte(marketJSONString(states))) || validateSectorReview(run.Review, states) != nil {
+	if run.Review == nil || run.ReviewHash != sha256.Sum256([]byte(marketJSONString(states))) || run.validateReview(run.Review, states) != nil {
 		info["status"] = "failed"
 		info["error"] = "主 Agent 未完成有效的逐股复核，未自动入池。保留已完成分支，可按原号续跑复核。"
 		return info, selected
@@ -202,8 +202,8 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 						}
 					}
 				}
-				if len(selected) < 3 {
-					fmt.Fprintf(&summary, "\n未满 3 只：%s\n", run.Review.Shortfall)
+				if len(selected) < run.reviewLimit() {
+					fmt.Fprintf(&summary, "\n未满 %d 只：%s\n", run.reviewLimit(), run.Review.Shortfall)
 				}
 			case "failed":
 				summary.WriteString(formalReason)
@@ -212,7 +212,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 			}
 			body := report.String()
 			report.Reset()
-			report.WriteString(summary.String() + "\n\n" + body)
+			report.WriteString(summary.String() + run.poolPullbackReport() + "\n\n" + body)
 		}
 		var pooled map[string]int
 		var poolRejected []sectorPoolReceipt
@@ -376,6 +376,13 @@ func adoptSectorBranch(ctx context.Context, store *storage.Store, tx *sql.Tx, ru
 				evidence = append(evidence, value)
 			}
 			evidence = append(evidence, fmt.Sprintf("介入：%s｜条件 %s｜失效 %s", p.Entry.Status, p.Entry.Condition, p.Entry.Invalidation))
+			if run.Daily != nil && run.Daily.ResearchVersion != "" && run.Review != nil {
+				for _, item := range run.Review.Items {
+					if item.Code == p.Code && item.Rank > 0 {
+						evidence = append(evidence, fmt.Sprintf("主审计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, item.Reason, item.Condition, item.Risk))
+					}
+				}
+			}
 			result, err := workbench.AddFormalSectorPoolEntry(ctx, store, tx, run.ID, b.Agent, b.Version,
 				run.Day, p.Code, p.BoardCode, strings.Join(evidence, "；"), p.Entry.Invalidation)
 			if err != nil {

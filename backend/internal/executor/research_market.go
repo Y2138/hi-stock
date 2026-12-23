@@ -171,6 +171,13 @@ func marketStageFacts(f marketFacts, kind, index string) marketFacts {
 			rows = slices.DeleteFunc(rows, func(c marketConclusion) bool { return index != "" && c.IndexCode != index })
 			for j := range rows {
 				rows[j].FactsRefs, rows[j].EvidenceRefs = nil, nil
+				if kind == "intraday" && rows[j].Judgement != nil {
+					// Previous arguments may cite stale news. Keep decisions and invalidation, not the old evidence bundle.
+					rows[j].Judgement.Drivers = nil
+					if index == "" {
+						rows[j].Judgement.Levels = nil
+					}
+				}
 				if index == "" {
 					rows[j].Scenarios = nil
 				}
@@ -188,6 +195,8 @@ func marketStageFacts(f marketFacts, kind, index string) marketFacts {
 			f.Funds = nil
 		}
 		f.History = slices.DeleteFunc(slices.Clone(f.History), func(b marketBar) bool { return b.Code != index })
+		f.PostcloseStats = slices.DeleteFunc(slices.Clone(f.PostcloseStats), func(s postcloseStat) bool { return s.Code != index })
+		f.Remaining = slices.DeleteFunc(slices.Clone(f.Remaining), func(s remainingStat) bool { return s.Code != index })
 		f.IndexMembers = slices.DeleteFunc(slices.Clone(f.IndexMembers), func(g marketIndexMembers) bool { return g.IndexCode != index })
 		f.Intraday = slices.DeleteFunc(f.Intraday, func(b marketBar) bool { return b.Code != index })
 		f.IntradayIndicators = maps.Clone(f.IntradayIndicators)

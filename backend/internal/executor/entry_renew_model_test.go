@@ -67,6 +67,13 @@ func TestEntryRenewModelSingleSource(t *testing.T) {
 		}
 	}
 	verify := strings.NewReplacer("ready", "verify", "最高价", "无", "[]", `["缺经营证据"]`).Replace(renewSubmission)
+	zone := strings.Replace(renewSubmission, `"gaps"`, `"setup":"pullback","zone_from":"最低价","zone_to":"收盘价","gaps"`, 1)
+	if got, err := entryRenewResult([]byte(zone), target, next, f); err != nil || got["price_zone"] != "9.8-10" {
+		t.Fatal(got, err)
+	}
+	if _, err := entryRenewResult([]byte(strings.Replace(zone, "最低价", "最高价", 1)), target, next, f); err == nil {
+		t.Fatal("accepted inverted range")
+	}
 	if got, err := entryRenewResult([]byte(verify), target, next, f); err != nil || got["decision"] != "verify" || got["condition"] != "" {
 		t.Fatal(got, err)
 	}

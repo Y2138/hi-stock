@@ -33,6 +33,32 @@ func ValidateFeishuWebhook(webhookURL string) error {
 	return nil
 }
 
+// Budget the JSON string, not the rune count. Reserve space for the signed envelope.
+func boundedFeishuText(text string) string {
+	text = strings.NewReplacer("<", "＜", ">", "＞").Replace(strings.TrimSpace(text))
+	const budget = 18 * 1024
+	if raw, _ := json.Marshal(text); len(raw) <= budget {
+		return text
+	}
+	const suffix = "\n…其余内容请在本机工作台查看。"
+	runes := []rune(text)
+	lo, hi := 0, min(len(runes), budget)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		raw, _ := json.Marshal(string(runes[:mid]) + suffix)
+		if len(raw) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	head := string(runes[:lo])
+	if i := strings.LastIndexAny(head, "。！？\n"); i > len(head)/2 {
+		head = head[:i] + string([]rune(head[i:])[0])
+	}
+	return strings.TrimSpace(head) + suffix
+}
+
 // SendFeishuWebhook validates and sends a signed or unsigned Feishu custom-bot message.
 // Redirects are blocked and signSecret never enters logs or error messages.
 func SendFeishuWebhook(ctx context.Context, client *http.Client, webhookURL, signSecret, title, content string) error {
@@ -69,7 +95,7 @@ func sendFeishuWebhookRaw(ctx context.Context, client *http.Client, webhookURL, 
 	}
 	payload := map[string]any{
 		"msg_type": "text",
-		"content":  map[string]any{"text": text},
+		"content":  map[string]any{"text": boundedFeishuText(text)},
 	}
 	if strings.TrimSpace(signSecret) != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)

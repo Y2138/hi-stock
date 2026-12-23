@@ -30,8 +30,8 @@ export interface HomeStock {
 export function rankedReview(review:SectorReview) {
   if (review.status!=='complete') return [];
   const codes=new Set<string>(), ranks=new Set<number>();
-  return (review.items??[]).filter(({code,rank})=>{
-    if (!code || !Number.isInteger(rank) || rank<1 || rank>3 || codes.has(code) || ranks.has(rank)) return false;
+  return (review.items??[]).filter(({code,rank,plan})=>{
+    if (!code || !Number.isInteger(rank) || rank<1 || rank>(plan?5:3) || codes.has(code) || ranks.has(rank)) return false;
     codes.add(code); ranks.add(rank);
     return true;
   }).sort((a,b)=>a.rank-b.rank);

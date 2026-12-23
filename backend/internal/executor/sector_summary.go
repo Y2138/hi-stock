@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/storage"
 )
 
 type sectorObservation struct {
-	change   float64
-	turnover *float64
-	at       string
+	change     float64
+	turnover   *float64
+	at         string
+	dailyRange string
 }
 
 type sectorMarketContext struct {
@@ -82,6 +85,13 @@ func (run *sectorRun) freezeSectorMarket(ctx context.Context, store *storage.Sto
 			if probs := forecastProbabilities(p.Indices, c.IndexCode); probs != nil {
 				fmt.Fprintf(&summary, " 多/基准/空%% %g/%g/%g", probs["bull"], probs["base"], probs["bear"])
 			}
+			if run.Phase == "postclose" {
+				for _, scenario := range c.Scenarios {
+					if path := scenario.Path; path != nil && scenario.Key != "bull" {
+						fmt.Fprintf(&summary, " %s预估低点%g、收%g–%g", scenario.Label, path.Low, path.CloseLow, path.CloseHigh)
+					}
+				}
+			}
 			summary.WriteByte('\n')
 		}
 	}
@@ -91,6 +101,9 @@ func (run *sectorRun) freezeSectorMarket(ctx context.Context, store *storage.Sto
 
 func (run sectorRun) summaryHash() string {
 	text := run.snapshot().Summary
+	if run.Daily != nil && run.Daily.TrendDiscovery != "" {
+		text += "\n" + run.Daily.TrendDiscovery
+	}
 	if run.Market != nil {
 		text = marketJSONString(run.Market) + "\n" + text
 	}
@@ -147,7 +160,7 @@ func (run *sectorRun) buildSectorSummary(quotes map[string]sectorObservation) er
 			summary.WriteString(" 较11:30涨跌幅%(现价/午收-1)")
 		}
 	} else {
-		summary.WriteString("；全部为当日15:00收盘，源日线的日期标签不是成交时间")
+		summary.WriteString(" 低/收/高；全部为当日15:00收盘，源日线的日期标签不是成交时间")
 	}
 	summary.WriteString("；-为缺项，×不可选。仅代表已覆盖部分，重叠成分不可累加。\n")
 	partial := 0
@@ -187,6 +200,10 @@ func (run *sectorRun) buildSectorSummary(quotes map[string]sectorObservation) er
 					summary.WriteString(" -")
 				}
 			}
+		} else if q.dailyRange != "" {
+			summary.WriteString(" " + q.dailyRange)
+		} else {
+			summary.WriteString(" -")
 		}
 		if !ok {
 			if run.Live != nil {
@@ -231,7 +248,9 @@ func (run *sectorRun) freezeSectorDaily(ctx context.Context, store *storage.Stor
  LEFT JOIN (SELECT DISTINCT instrument_id FROM market_corporate_action,params WHERE ex_date=params.day AND fetched_at<=params.cutoff) a ON a.instrument_id=b.instrument_id
  LEFT JOIN bars old ON a.instrument_id IS NULL AND old.instrument_id=b.instrument_id AND old.bar_date=prior.day AND old.adj=b.adj AND b.adj IN ('none','raw','forward','backward','qfq','hfq')
  WHERE b.bar_date=p.day AND b.close>0 AND isfinite(b.close))
- SELECT i.code,coalesce(i.name,''),i.kind,b.bar_time,b.close,100*(b.close/b.previous-1),CASE WHEN isfinite(b.volume) THEN b.volume END,CASE WHEN isfinite(b.turnover) THEN b.turnover END,b.fetched_at
+ SELECT i.code,coalesce(i.name,''),i.kind,b.bar_time,b.close,100*(b.close/b.previous-1),CASE WHEN isfinite(b.volume) THEN b.volume END,CASE WHEN isfinite(b.turnover) THEN b.turnover END,b.fetched_at,
+ coalesce(b.low,0),coalesce(b.high,0),coalesce(b.volume_unit,''),
+ CASE WHEN b.adj IN ('forward','none','raw') AND (b.close_raw IS NULL OR abs(b.close_raw-b.close)<0.005) THEN b.previous END
  FROM facts b JOIN market_instrument i ON i.id=b.instrument_id WHERE b.previous>0 AND isfinite(b.previous) AND isfinite(100*(b.close/b.previous-1))`, run.Day, run.Cutoff)
 	if err != nil {
 		return err
@@ -239,12 +258,17 @@ func (run *sectorRun) freezeSectorDaily(ctx context.Context, store *storage.Stor
 	defer rows.Close()
 	s := &sectorSnapshot{AsOf: run.Anchor, Stocks: map[string]sectorStock{}}
 	quotes := map[string]sectorObservation{}
+	anchors := map[string]datasource.BarRecord{}
 	for rows.Next() {
 		var stock sectorStock
 		var kind string
 		var at, available time.Time
-		if err := rows.Scan(&stock.Code, &stock.Name, &kind, &at, &stock.Price, &stock.Change, &stock.Volume, &stock.Turnover, &available); err != nil {
+		var previous *float64
+		if err := rows.Scan(&stock.Code, &stock.Name, &kind, &at, &stock.Price, &stock.Change, &stock.Volume, &stock.Turnover, &available, &stock.Low, &stock.High, &stock.VolumeUnit, &previous); err != nil {
 			return err
+		}
+		if !(stock.Low > 0 && stock.Low <= stock.Price && stock.Price <= stock.High && stock.High < math.Inf(1)) {
+			stock.Low, stock.High = 0, 0
 		}
 		stock.At = at.In(marketTZ).Format(time.RFC3339Nano)
 		if available.After(s.CapturedAt) {
@@ -253,13 +277,23 @@ func (run *sectorRun) freezeSectorDaily(ctx context.Context, store *storage.Stor
 		if kind == "stock" {
 			stock.Ref = "market_bar:" + stock.Code + ":" + run.Day
 			s.Stocks[stock.Code] = stock
+			if previous != nil {
+				anchors[stock.Code] = datasource.BarRecord{PrevClose: previous}
+			}
 		} else if _, ok := run.Boards[stock.Code]; ok || stock.Code == "000300.SH" {
-			quotes[stock.Code] = sectorObservation{stock.Change, stock.Turnover, stock.At}
+			q := sectorObservation{change: stock.Change, turnover: stock.Turnover, at: stock.At}
+			if stock.Low > 0 {
+				q.dailyRange = fmt.Sprintf("%g/%g/%g", stock.Low, stock.Price, stock.High)
+			}
+			quotes[stock.Code] = q
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	run.Daily = s
+	if err := run.freezeSectorRadar(ctx, store, anchors); err != nil {
+		return err
+	}
 	return run.buildSectorSummary(quotes)
 }

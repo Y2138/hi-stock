@@ -304,6 +304,20 @@ func (a *API) agentAddVersion(_ http.ResponseWriter, r *http.Request) (any, erro
 		if latest.VersionNo != expected {
 			return conflict("REVISION_CONFLICT", fmt.Sprintf("当前版本 v%d，与提交的 v%d 不一致", latest.VersionNo, expected))
 		}
+		// Built-in topic tools are not assignable through the general tool catalog.
+		// A model-only edit may retain them, never introduce new ones.
+		if body["model_only"] == true {
+			if err := assertOnlyFields(body, "expected_version_no", "model_only", "model_id", "change_summary"); err != nil {
+				return err
+			}
+			if version.ModelID == nil || *version.ModelID == "" {
+				return badRequest("仅切换模型时必须指定 model_id")
+			}
+			if id, ok := latest.PromptRevisionID.(string); ok {
+				version.PromptRevisionID = &id
+			}
+			version.Tools = latest.Tools
+		}
 		if err := a.appendAgentVersion(context.Background(), tx, agentID, latest.VersionNo+1, version); err != nil {
 			return err
 		}

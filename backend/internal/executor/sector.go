@@ -21,6 +21,7 @@ const sectorTask = "workbench_sector_analysis"
 const sectorSubmit = "submit_sector_selection"
 
 type sectorIdentity struct {
+	Name       string   `json:"name,omitempty"`
 	Branch     string   `json:"branch_id"`
 	Agent      int64    `json:"agent_id"`
 	Version    int64    `json:"agent_version_id"`
@@ -43,6 +44,7 @@ type sectorFrozen struct {
 	Gaps     []string               `json:"gaps"`
 }
 type sectorRun struct {
+	trendBranch                        bool // per-branch value copy, never shared between agents
 	Review                             *sectorReview
 	ReviewHash                         [32]byte
 	ID                                 int64
@@ -164,6 +166,8 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 		if run.Anchor.After(run.Cutoff) {
 			return run, errors.New("SECTOR_CLOSE_NOT_AVAILABLE")
 		}
+		// A historical manual run must not see later material or memberships.
+		run.Cutoff = minMarketTime(run.Cutoff, run.Anchor.Add(9*time.Hour-time.Nanosecond))
 		run.ForDate, err = marketAdjacentDay(ctx, store.OLAP.DB, run.Day, run.Cutoff, true)
 		if err != nil {
 			return run, err
@@ -213,6 +217,9 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 			return run, err
 		}
 		if err == nil {
+			if err = store.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(name,'') FROM agent WHERE id=?`, agent).Scan(&branch.Name); err != nil {
+				return run, err
+			}
 			if err := sectorDecode(store, tools, &branch.Tools); err != nil {
 				return run, err
 			}
@@ -271,6 +278,15 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 		if err = run.freezeSectorDaily(ctx, store); err != nil {
 			return run, err
 		}
+		if err = freezeSectorDeep(ctx, store, &run); err != nil {
+			return run, err
+		}
+		run.Daily.ResearchVersion = "entry.v1"
+		if err = run.freezePoolPullbacks(ctx, store); err != nil {
+			return run, err
+		}
+		run.Daily.TrendDiscovery = run.radarPrompt()
+		run.Daily.Hash = run.summaryHash()
 		run.Gaps = append(run.Gaps, "板块未提供资金流和当日资讯；财务与估值仅以已核取的本地记录为准")
 	}
 	snapshot["sector_runtime"], err = json.Marshal(run.sectorFrozen)
@@ -328,6 +344,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	pending, visible := map[string]bool{}, map[string]bool{}
 	scope := llm.EvidenceScope{RunID: run.ID, BranchID: branch.Branch, ScopeKey: run.Scope, Attempt: run.Attempt, AnchorAt: run.Anchor, CutoffAt: run.Cutoff, ReplayOnly: run.Replay}
 	evidence := llm.EvidenceHook(store, scope, sectorSubmit)
+	run.trendBranch = run.requiresSectorPlan() && branch.trendStyle()
 	tools := append(sectorReadTools(store, run, &state), sectorSubmissionTool(store, run, branch, &state, visible))
 	if slices.Contains(branch.Tools, "memory") {
 		tools = append(tools, llm.ExperienceSearchTool(store))
@@ -345,6 +362,12 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		state.Boards != nil, len(state.Candidates), strings.Join(run.Gaps, "；"))
 	if run.snapshot() != nil {
 		prompt = run.summaryPrompt(visible)
+		if run.trendBranch {
+			prompt += "\n" + run.Daily.TrendDiscovery
+		}
+		if run.Daily != nil && run.Daily.ResearchVersion != "" {
+			prompt += "\n" + branch.nextSessionResearch()
+		}
 		tools = append(tools, researchSourceTools(store, run.Day, run.Anchor, run.Cutoff, branch.Tools, func(code string) bool {
 			stock, ok := run.snapshot().Stocks[code]
 			return ok && stock.Ref != "" && visible[stock.Ref]
@@ -374,7 +397,31 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	if err != nil {
 		return "MODEL_METER_UNAVAILABLE"
 	}
-	_, loopErr := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, branch.systemPrompt(), prompt, tools, llm.LoopOptions{RequiredSubmission: sectorSubmit, SubmissionComplete: func() bool { return state.Completed }, BeforeModel: func(ctx context.Context) (func(), error) {
+	// The directory is only needed for discovery. Force its receipt before
+	// offering member tools so a bad request cannot loop over the full market.
+	if run.requiresSectorPlan() && state.Boards == nil {
+		spec := branch.submissionSpec(run)
+		props := spec.Parameters["properties"].(map[string]any)
+		props["stage"] = marketEnum("boards")
+		delete(props, "candidates")
+		delete(props, "empty_reason")
+		spec.Parameters["required"] = []string{"stage", "boards"}
+		_, err := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, branch.systemPrompt(), "", tools, llm.LoopOptions{
+			MaxSteps: 3, ForceRequiredTool: true, RequiredSubmission: sectorSubmit, Invoke: evidence,
+			BeforeModel:        func(ctx context.Context) (func(), error) { return llm.ModelSlot(ctx, store, 2) },
+			SubmissionComplete: func() bool { return state.Boards != nil },
+			PlanSubmission: func() (llm.ToolSpec, string) {
+				return spec, prompt + "\n当前仅提交 stage=boards。只选证据归属，板数与公司财务待展开后再核。每个 evidence_refs 只填一个 sector:板块代码:" + run.Day + "。"
+			},
+		})
+		if err != nil {
+			return "板块归属提交未通过：" + err.Error()
+		}
+	}
+	if run.requiresSectorPlan() {
+		prompt = run.memberStagePrompt(branch, state)
+	}
+	_, loopErr := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, branch.systemPrompt(), prompt, tools, llm.LoopOptions{MaxSteps: max(16, 2*branch.limits().Boards+8), ForceRequiredTool: true, RequiredSubmission: sectorSubmit, SubmissionComplete: func() bool { return state.Completed }, BeforeModel: func(ctx context.Context) (func(), error) {
 		for ref := range pending {
 			visible[ref] = true
 		}

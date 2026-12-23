@@ -165,7 +165,22 @@ func projectResearch(f marketFacts, kind, code string) researchAnswer {
 				}
 				row["preopen_minus_postclose_pp"] = diff
 			}
-			if len(versions) > 0 {
+			var live []any
+			for _, p := range f.Previous {
+				if p.Kind != "intraday" || p.Ref == "" {
+					continue
+				}
+				if probs := forecastProbabilities(p.Indices, idx); probs != nil {
+					live = append(live, map[string]any{"ref": p.Ref, "as_of": p.AnalysisAt, "probability_pct": probs})
+					if !slices.Contains(a.Refs, p.Ref) {
+						a.Refs = append(a.Refs, p.Ref)
+					}
+				}
+			}
+			if len(live) > 0 {
+				row["intraday"] = live
+			}
+			if len(versions) > 0 || len(live) > 0 {
 				rows = append(rows, row)
 			}
 		}

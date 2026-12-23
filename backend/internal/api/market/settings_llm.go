@@ -500,13 +500,13 @@ func (a *API) createLLMModel(w http.ResponseWriter, r *http.Request) (int, any, 
 	} else if value != nil {
 		reasoning = *value
 	}
-	contextWindow := int64(128000)
+	contextWindow := int64(1_000_000)
 	if value, err := optionalPositiveInt(body, "context_window"); err != nil {
 		return 0, nil, err
 	} else if value != nil {
 		contextWindow = *value
 	}
-	maxTokens := int64(8192)
+	maxTokens := int64(128_000)
 	if value, err := optionalPositiveInt(body, "max_tokens"); err != nil {
 		return 0, nil, err
 	} else if value != nil {

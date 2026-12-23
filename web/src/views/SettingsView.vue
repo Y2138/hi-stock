@@ -74,12 +74,12 @@ const providerForm = reactive({
 const editingProvider = ref<string | null>(null);
 const showProviderForm = ref(false);
 
+const modelDefaults = { context_window: 1_000_000, max_tokens: 128_000 };
 const modelForm = reactive({
   provider_id: "",
   model_key: "",
   name: "",
-  context_window: 128000,
-  max_tokens: 8192,
+  ...modelDefaults,
 });
 const showModelForm = ref(false);
 interface Capability {
@@ -396,8 +396,7 @@ function openModelForm(providerId?: string): void {
   modelForm.provider_id = providerId ?? providers.value[0]?.id ?? "";
   modelForm.model_key = "";
   modelForm.name = "";
-  modelForm.context_window = 128000;
-  modelForm.max_tokens = 8192;
+  Object.assign(modelForm, modelDefaults);
   capability.value = null;
   manualEdited.value = false;
   autoFilled.value = false;

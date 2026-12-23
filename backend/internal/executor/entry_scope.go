@@ -56,6 +56,16 @@ func entryTargets(ctx context.Context, s *storage.Store, day string, cutoff time
 		return nil, err
 	}
 	adopted := map[string]manualTarget{}
+	var sectorIDs []int64
+	for _, t := range pool {
+		if id, _ := strconv.ParseInt(fmt.Sprint(t.Facts.(map[string]any)["source_run_id"]), 10, 64); id > 0 {
+			sectorIDs = append(sectorIDs, id)
+		}
+	}
+	shortlists, err := workbench.PoolSectorPlans(ctx, s, sectorIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, t := range pool {
 		f := t.Facts.(map[string]any)
 		if ref, ok := f["source_ref"].(string); ok && f["entry_origin"] == "value_confirmed" {
@@ -73,10 +83,21 @@ func entryTargets(ctx context.Context, s *storage.Store, day string, cutoff time
 		if f["status"] == "active" {
 			plan, ok := f["original_plan"].(sectorCandidate)
 			renewal := plans.Current[t.ID]
+			id, _ := strconv.ParseInt(fmt.Sprint(f["source_run_id"]), 10, 64)
+			approved := shortlists[id][t.Code]
+			apply := func(p map[string]any) {
+				for _, key := range []string{"reason", "condition", "invalidation", "price_zone", "setup", "stop_price", "window"} {
+					if v, ok := p[key]; ok {
+						src[key] = v
+					}
+				}
+				src["eligible"], src["plan_run_id"], src["for_date"] = true, p["run_id"], day
+			}
 			switch {
 			case renewal != nil && renewal["source_ref"] == ref && renewal["code"] == t.Code && renewal["reviewer_version"] == float64(t.VersionID):
-				src["reason"], src["condition"], src["invalidation"] = renewal["reason"], renewal["condition"], renewal["invalidation"]
-				src["eligible"], src["plan_run_id"], src["for_date"] = true, renewal["run_id"], day
+				apply(renewal)
+			case ok && plan.Entry.Date == day && approved["for_date"] == day:
+				apply(approved)
 			case !ok:
 				src["reason"] = "缺匹配的当日计划回执，待复核"
 			case plan.Entry.Date != day:

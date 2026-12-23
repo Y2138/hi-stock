@@ -34,7 +34,11 @@ describe('首页个股', () => {
     expect(sectorStocks({...report,review:{...review,items:[item(code,0)]}},day,'1')).toEqual([]);
     expect(sectorStocks({...report,review:{...review,items:[]}},day,'1')).toEqual([]);
   });
-  it('排名限制在 1–3 且不可重复，不改写输入',()=>{
+  it('带计划的盘后支持五席，旧报告仍为三席',()=>{
+    const items=[1,2,3,4,5,6].map(n=>({...item(`60000${n}.SH`,n),plan:{entry_score:70}}));
+    expect(rankedReview({...review,items})).toEqual(items.slice(0,5));
+  });
+  it('旧排名限制在 1–3 且不可重复，不改写输入',()=>{
     const items=[...review.items,item(next,3),item('600004.SH',2),item('600005.SH',4),item('600006.SH',1.5)];
     expect(rankedReview({...review,items})).toEqual([item(next,1),item(code,2)]);
     expect(items[0]?.rank).toBe(2);

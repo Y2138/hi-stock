@@ -1,7 +1,7 @@
 <script lang="ts">
 export interface SectorReview {
   status: 'complete' | 'failed' | 'pending';
-  items: {code:string; rank:number; reason:string; risk:string; condition:string}[];
+  items: {code:string; rank:number; reason:string; risk:string; condition:string; plan?:{entry_score:number}}[];
   shortfall: string;
   error?: string;
   agent_id?: string;
@@ -49,7 +49,7 @@ function showMarket(code:string) {
       </div>
       <p v-else-if="!rankedReview(review).length">本次已复核，暂无入选标的。</p>
       <p v-if="selected.length < rankedReview(review).length" role="alert">部分精选标的缺少已完成的派别来源，暂不展示。</p>
-      <p v-if="selected.length < 3 && review.shortfall" class="explanation">{{ namedText(review.shortfall) }}</p>
+      <p v-if="review.shortfall" class="explanation">{{ namedText(review.shortfall) }}</p>
       <details v-if="others.length">
         <summary>未入选 · {{ others.length }} 只逐股复核</summary>
         <article v-for="item in others" :key="item.code">

@@ -240,6 +240,12 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 			if run.Daily != nil && (!run.Daily.Eligible[c.BoardCode] || run.Daily.Stocks[c.Code].Ref != ref) {
 				return reject("SECTOR_QUOTE_MISSING")
 			}
+			if run.requiresSectorPlan() {
+				stock := run.Daily.Stocks[c.Code]
+				if sectorStreakConflict(strings.ReplaceAll(c.Reason+"；"+c.Entry.Condition+"；"+c.Entry.Invalidation, stock.Name, ""), stock.Streak) {
+					return reject("板数冲突：请仅按本股当日 streak 填板数，未核则省略。")
+				}
+			}
 			if run.Live != nil {
 				stock, ok := run.Live.Stocks[c.Code]
 				if !ok || !run.Live.Eligible[c.BoardCode] {

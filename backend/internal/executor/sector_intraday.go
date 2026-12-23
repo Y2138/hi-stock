@@ -20,32 +20,39 @@ import (
 
 // The summary and member rows belong to sector_runtime, not the expiring shared cache.
 type sectorSnapshot struct {
-	PriceBasis string                 `json:"price_basis,omitempty"`
-	Context    *researchContext       `json:"context,omitempty"`
-	Hash       string                 `json:"summary_sha256,omitempty"`
-	AsOf       time.Time              `json:"as_of"`
-	CapturedAt time.Time              `json:"captured_at"`
-	Summary    string                 `json:"summary"`
-	Eligible   map[string]bool        `json:"eligible"`
-	Stocks     map[string]sectorStock `json:"stocks"`
-	lunchMoves map[string]float64
+	TrendDiscovery  string                 `json:"trend_discovery,omitempty"`
+	ResearchVersion string                 `json:"research_version,omitempty"`
+	PoolPullbacks   []string               `json:"pool_pullbacks,omitempty"`
+	PriceBasis      string                 `json:"price_basis,omitempty"`
+	Context         *researchContext       `json:"context,omitempty"`
+	Hash            string                 `json:"summary_sha256,omitempty"`
+	AsOf            time.Time              `json:"as_of"`
+	CapturedAt      time.Time              `json:"captured_at"`
+	Summary         string                 `json:"summary"`
+	Eligible        map[string]bool        `json:"eligible"`
+	Stocks          map[string]sectorStock `json:"stocks"`
+	lunchMoves      map[string]float64
 }
 
 type sectorStock struct {
-	Code       string   `json:"code"`
-	Name       string   `json:"name"`
-	At         string   `json:"source_time"`
-	Price      float64  `json:"price"`
-	Change     float64  `json:"change_pct"`
-	High       float64  `json:"high,omitempty"`
-	Low        float64  `json:"low,omitempty"`
-	Turnover   *float64 `json:"turnover"`
-	Volume     *float64 `json:"volume"`
-	PriorHigh  *float64 `json:"prior_high"`
-	Resistance float64  `json:"resistance,omitempty"`
-	Basis      string   `json:"resistance_basis,omitempty"`
-	Evidence   string   `json:"resistance_evidence,omitempty"`
-	Ref        string   `json:"ref"`
+	Radar      *sectorRadar `json:"radar,omitempty"`
+	Deep       string       `json:"deep,omitempty"`
+	Streak     int          `json:"streak,omitempty"`
+	VolumeUnit string       `json:"volume_unit,omitempty"`
+	Code       string       `json:"code"`
+	Name       string       `json:"name"`
+	At         string       `json:"source_time"`
+	Price      float64      `json:"price"`
+	Change     float64      `json:"change_pct"`
+	High       float64      `json:"high,omitempty"`
+	Low        float64      `json:"low,omitempty"`
+	Turnover   *float64     `json:"turnover"`
+	Volume     *float64     `json:"volume"`
+	PriorHigh  *float64     `json:"prior_high"`
+	Resistance float64      `json:"resistance,omitempty"`
+	Basis      string       `json:"resistance_basis,omitempty"`
+	Evidence   string       `json:"resistance_evidence,omitempty"`
+	Ref        string       `json:"ref"`
 }
 
 func (run *sectorRun) bindSectorQuotes(q *intradayQuotes, now time.Time) error {
@@ -135,7 +142,7 @@ func (run *sectorRun) freezeSectorQuotes(ctx context.Context, store *storage.Sto
 	run.Live.lunchMoves = map[string]float64{}
 	for code, b := range q.Boards {
 		if pct, ok := run.quoteChange(b, history[code].previous.Float64); ok {
-			quotes[code] = sectorObservation{pct, b.Turnover, b.BarTime}
+			quotes[code] = sectorObservation{change: pct, turnover: b.Turnover, at: b.BarTime}
 			if move, ok := q.lunchMove(code); ok {
 				run.Live.lunchMoves[code] = move.Change
 			}
@@ -143,7 +150,7 @@ func (run *sectorRun) freezeSectorQuotes(ctx context.Context, store *storage.Sto
 	}
 	b := q.Indices["000300.SH"]
 	if pct, ok := run.quoteChange(b, history["000300.SH"].previous.Float64); ok {
-		quotes["000300.SH"] = sectorObservation{pct, b.Turnover, b.BarTime}
+		quotes["000300.SH"] = sectorObservation{change: pct, turnover: b.Turnover, at: b.BarTime}
 	}
 	run.Gaps = append(run.Gaps, "盘中行情不含资金流、消息及同期量能；财务与估值以另行核取的本地记录为准")
 	return run.buildSectorSummary(quotes)
@@ -160,8 +167,18 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 	if run.Daily != nil {
 		version, kind, source = "sector-daily.v2", "historical_bar", "local.market_bar"
 		desc = "盘后成分，price为当日收盘价。"
+		if snap.ResearchVersion != "" {
+			version = "sector-daily.v3"
+			desc += "deep为截止前核验证据，streak为连板数，缺失不推断。"
+			if run.trendBranch {
+				desc += "按回踩召回及当日强势交错展示，radar为观察信号非买点。"
+			}
+		}
 	}
-	return llm.RegisteredTool{FrozenProjection: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "按涨幅降序，每页30只。", Parameters: sectorSchema(`{"type":"object","properties":{"board_code":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["board_code"],"additionalProperties":false}`)}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+	if !run.trendBranch {
+		desc += "按涨幅降序。"
+	}
+	return llm.RegisteredTool{FrozenProjection: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "每页30只。", Parameters: sectorSchema(`{"type":"object","properties":{"board_code":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["board_code"],"additionalProperties":false}`)}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
 			Board  string `json:"board_code"`
 			Offset int    `json:"offset"`
@@ -170,20 +187,18 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 			return nil, errors.New("BOARD_NOT_SELECTED")
 		}
 		members := run.Boards[args.Board].Members
-		stocks := make([]sectorStock, 0, len(members))
-		for code, id := range members {
-			if s, ok := snap.Stocks[code]; ok && id > 0 {
-				stocks = append(stocks, s)
-			}
+		stocks := run.membersByChange(args.Board)
+		if run.trendBranch {
+			stocks = sectorDiscoveryOrder(stocks)
 		}
-		slices.SortFunc(stocks, func(a, b sectorStock) int {
-			return cmp.Or(cmp.Compare(b.Change, a.Change), cmp.Compare(a.Code, b.Code))
-		})
 		page := stocks[min(args.Offset, len(stocks)):]
 		page = page[:min(30, len(page))]
 		refs := make([]string, len(page))
 		for i, s := range page {
 			refs[i] = s.Ref
+			if !run.trendBranch {
+				page[i].Radar = nil
+			}
 		}
 		payload := map[string]any{"as_of": run.Anchor.Format(time.RFC3339Nano), "board_code": args.Board, "total": len(members), "available": len(stocks), "rows": page, "refs": refs}
 		if snap.Context != nil {
@@ -196,6 +211,27 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 	}}
 }
 
+func (run sectorRun) membersByChange(board string) []sectorStock {
+	members := run.Boards[board].Members
+	stocks := make([]sectorStock, 0, len(members))
+	for code, id := range members {
+		if s, ok := run.snapshot().Stocks[code]; ok && id > 0 {
+			stocks = append(stocks, s)
+		}
+	}
+	slices.SortFunc(stocks, func(a, b sectorStock) int {
+		return cmp.Or(cmp.Compare(b.Change, a.Change), cmp.Compare(a.Code, b.Code))
+	})
+	return stocks
+}
+
+func (run sectorRun) orderedSectorMembers(board string) []sectorStock {
+	return sectorDiscoveryOrder(run.membersByChange(board))
+}
+
+const sectorDailyRisk = `按各自交易方法评估适用日盘中可执行性，突破、换手、接力与回踩分别论证，不按单日涨幅或提名次数机械排序。不能倒填昨天买点。
+逐股用实数比较近段量价和同板块替代，区分质量和买价。给次日可达观察区、盘中何时以何种量价或板块信号确认、跳空不追和失效条件。收盘才知道的条件只作事后验证，不作为当日能买的依据。大跌收近低位评估惯性下杀；仅当收盘确实接近日低时，日低只作观察，不能直接当支撑。位置用(收-低)/(高-低)，缺项明示。连板数仅按已核streak，无记录不写首板；站回昨天涨停价不是今天回封。强压力只用核实前高或连续放量中枢。`
+
 func (run sectorRun) summaryPrompt(visible map[string]bool) string {
 	snap := run.snapshot()
 	for code := range snap.Eligible {
@@ -206,7 +242,7 @@ func (run sectorRun) summaryPrompt(visible map[string]bool) string {
 		risk = "系统从同基准前复权历史确定强压力和类型。仅在有技术依据时给出 stop_price 并在 invalidation 说明具体失效依据；有明确价格区间时填 price_zone（下限-上限）。目标由系统依据 resistance 自动填写，禁止用均线或普通震荡高点替代。缺目标或止损仍可提交候选，不编数。"
 	}
 	if run.Daily != nil {
-		mode, price, risk = "盘后分析，使用当日收盘行情", "收盘价", ""
+		mode, price, risk = "盘后分析，使用当日收盘行情", "收盘价", sectorDailyRisk
 	}
 	if snap.Context != nil {
 		mode += fmt.Sprintf("。摘要版本 %s SHA256 %s", snap.Context.Version, snap.Hash)

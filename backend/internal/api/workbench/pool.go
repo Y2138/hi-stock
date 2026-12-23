@@ -35,23 +35,25 @@ type poolEntryRow struct {
 }
 
 type poolSourceView struct {
-	ID                string  `json:"id"`
-	AgentID           string  `json:"agent_id"`
-	AgentVersionID    string  `json:"agent_version_id"`
-	SourceRunID       string  `json:"source_run_id"`
-	SourceRef         string  `json:"source_ref"`
-	EntryDate         string  `json:"entry_date"`
-	Status            string  `json:"status"`
-	AgentVersionNo    *int64  `json:"agent_version_no"`
-	Evidence          string  `json:"evidence"`
-	Invalidation      string  `json:"invalidation"`
-	BoardCode         *string `json:"board_code"`
-	BoardName         *string `json:"board_name"`
-	ReviewOwner       string  `json:"review_owner"`
-	LastReviewedAt    *string `json:"last_reviewed_at"`
-	EvidenceDetail    any     `json:"evidence_detail"`
-	InvalidatedReason *string `json:"invalidated_reason"`
-	UpdatedAt         string  `json:"updated_at"`
+	ID                string         `json:"id"`
+	AgentID           string         `json:"agent_id"`
+	AgentVersionID    string         `json:"agent_version_id"`
+	SourceRunID       string         `json:"source_run_id"`
+	SourceRef         string         `json:"source_ref"`
+	EntryDate         string         `json:"entry_date"`
+	Status            string         `json:"status"`
+	AgentVersionNo    *int64         `json:"agent_version_no"`
+	Evidence          string         `json:"evidence"`
+	Invalidation      string         `json:"invalidation"`
+	BoardCode         *string        `json:"board_code"`
+	BoardName         *string        `json:"board_name"`
+	ReviewOwner       string         `json:"review_owner"`
+	LastReviewedAt    *string        `json:"last_reviewed_at"`
+	EvidenceDetail    any            `json:"evidence_detail"`
+	Preparation       map[string]any `json:"preparation,omitempty"`
+	Check             map[string]any `json:"check,omitempty"`
+	InvalidatedReason *string        `json:"invalidated_reason"`
+	UpdatedAt         string         `json:"updated_at"`
 }
 
 type poolInstrumentView struct {
@@ -157,6 +159,21 @@ func (w *Workbench) listPool(ctx context.Context, status string, page, pageSize 
 	}
 	end := minInt(start+pageSize, len(groups))
 	pageGroups := append([]groupValue{}, groups[start:end]...)
+	active := map[string]poolEntryRow{}
+	var runs []int64
+	for _, group := range pageGroups {
+		for _, entry := range group.items {
+			if entry.Status == "active" {
+				active[strconvFormat(entry.ID)] = entry
+				runs = append(runs, entry.SourceRunID)
+			}
+		}
+	}
+	at := w.now()
+	plans, planErr := EntryPlansAt(ctx, w.store, at)
+	sector, sectorErr := PoolSectorPlans(ctx, w.store, runs)
+	checks, checkErr := w.poolChecks(ctx, at, active)
+	partial := planErr != nil || sectorErr != nil || checkErr != nil
 	sort.SliceStable(pageGroups, func(i, j int) bool { return pageGroups[i].code < pageGroups[j].code })
 	views := make([]poolInstrumentView, 0, end-start)
 	for _, group := range pageGroups {
@@ -209,6 +226,13 @@ func (w *Workbench) listPool(ctx context.Context, status string, page, pageSize 
 			if source.EvidenceDetail == nil {
 				source.EvidenceDetail = details[poolEvidenceKey(entry.SourceRunID, 0, "", entry.InstrumentCode)]
 			}
+			if entry.Status == "active" && !partial {
+				source.Check = checks[source.ID]
+				source.Preparation = plans.Latest[source.ID]
+				if source.Preparation == nil {
+					source.Preparation = sector[entry.SourceRunID][entry.InstrumentCode]
+				}
+			}
 			view.Sources = append(view.Sources, source)
 		}
 		if hasActive {
@@ -219,7 +243,8 @@ func (w *Workbench) listPool(ctx context.Context, status string, page, pageSize 
 		views = append(views, view)
 	}
 	return map[string]any{
-		"items": views, "total": total, "page": page, "page_size": pageSize,
+		"preparation_unavailable": partial,
+		"items":                   views, "total": total, "page": page, "page_size": pageSize,
 	}, nil
 }
 
@@ -373,6 +398,7 @@ func poolEvidenceDetail(candidate map[string]any) map[string]any {
 		entry = map[string]any{
 			"for_date": asString(raw["target_date"]), "status": asString(raw["status"]),
 			"price_zone": nilIfEmpty(asString(raw["price_zone"])),
+			"stop_price": asFloat(raw["stop_price"]),
 			"condition":  asString(raw["condition"]), "invalidation": asString(raw["invalidation"]),
 		}
 	} else {

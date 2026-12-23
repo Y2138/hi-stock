@@ -157,6 +157,9 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 				t.Error("missing structured forecast contract")
 			}
 			scenarios := []map[string]any{testMarketScenario("base", 50), testMarketScenario("bull", 25), testMarketScenario("bear", 25)}
+			for i, mid := range []float64{100, 103, 97} {
+				scenarios[i]["path_points"] = scenarioPath{Open: 100, Low: 95, High: 105, CloseLow: mid - 1, CloseHigh: mid + 1}
+			}
 			item := map[string]any{"index_code": code, "trend_summary": "震荡", "facts_refs": []string{"market_bar:" + code + ":" + date}, "scenarios": scenarios}
 			if n == 3 {
 				scenarios[0]["title"] = "回踩前低企稳"
@@ -194,6 +197,9 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &rows); err != nil || len(rows) != 4 || rows[0].Judgement == nil || len(rows[0].Judgement.Levels) != 1 || rows[0].Judgement.Levels[0].Low != 95 || rows[0].Scenarios[0].Title != "回踩前低企稳" || rows[1].Judgement != nil || rows[1].Scenarios[0].Title != "" {
 			t.Fatal(raw, err)
 		}
+		if !strings.Contains(rows[0].Scenarios[0].PathHint, "收 99.00–101.00") {
+			t.Fatal("missing projected range")
+		}
 	}
 	checkPublication()
 	duck(`UPDATE market_bar SET close=1 WHERE instrument_id=10`)
@@ -205,6 +211,42 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	exec(`UPDATE analysis_snapshot_part SET payload_sha256='broken' WHERE part_key='research.v1'`)
 	if _, err := h(ctx, 1, nil); err == nil || calls.Load() != 6 {
 		t.Fatal("corrupt research part accepted or model invoked")
+	}
+}
+
+func TestPostclosePathConsistency(t *testing.T) {
+	c := marketConclusion{IndexCode: marketCore[0], TrendSummary: "下探", FactsRefs: []string{"today"}}
+	for i, k := range []string{"bear", "base", "bull"} {
+		var s marketScenario
+		if err := json.Unmarshal([]byte(marketJSONString(testMarketScenario(k, []float64{25, 50, 25}[i]))), &s); err != nil {
+			t.Fatal(err)
+		}
+		mid := float64(98 + 2*i)
+		s.Path = &scenarioPath{Open: 100, Low: 95, High: 105, CloseLow: mid - 1, CloseHigh: mid + 1}
+		c.Scenarios = append(c.Scenarios, s)
+	}
+	f := marketFacts{Indices: []marketBar{{Code: c.IndexCode, Ref: "today", Close: 100}}}
+	check := func() error { return c.validate("postclose", f, func([]string) error { return nil }) }
+	p := c.Scenarios[0].Path
+	p.Low = 99
+	if check() == nil {
+		t.Fatal("accepted close below low")
+	}
+	p.Low = 95
+	p.CloseHigh = 105
+	if check() == nil {
+		t.Fatal("accepted reversed scenarios")
+	}
+	p.CloseHigh = 99
+	if err := json.Unmarshal([]byte(`{"point_pct":-6,"low_pct":-7,"high_pct":1,"up_probability_pct":20}`), &c.Forecast); err != nil {
+		t.Fatal(err)
+	}
+	if check() == nil {
+		t.Fatal("accepted point outside all scenarios")
+	}
+	*c.Forecast.Point = -1.5
+	if err := check(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -225,6 +267,17 @@ func TestMarketJudgementOnlyUsesCitedIndexLevels(t *testing.T) {
 	c.cleanJudgement(f)
 	if c.Judgement != nil || strings.Contains(marketJSONString(c), `"judgement"`) {
 		t.Fatal("invalid optional content replaced an absent legacy field")
+	}
+	low := 105.0
+	f.Indices[0].Low = &low
+	f.Indices[0].High = new(float64)
+	*f.Indices[0].High = 111
+	f.PostcloseStats = []postcloseStat{{Code: code, Range: map[string]float64{"n": 15, "median_points": 3}}}
+	c.Judgement = &marketJudgement{Levels: []marketLevel{{"支撑", 105, 105, "贴收盘低点"}, {"失效", 105, 105, "放量破低"}, {"支撑", 95, 102, "历史区间"}}}
+	c.Judgement.Levels = append(c.Judgement.Levels, marketLevel{"支撑", 111, 111, "已跌破"}, marketLevel{"压力", 95, 95, "已突破"})
+	c.cleanJudgement(f)
+	if len(c.Judgement.Levels) != 2 || c.Judgement.Levels[0].Kind != "失效" {
+		t.Fatal(c.Judgement)
 	}
 }
 

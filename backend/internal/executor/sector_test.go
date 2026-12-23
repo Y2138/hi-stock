@@ -38,7 +38,7 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 		`INSERT INTO market_instrument(id,code,name,kind) VALUES(23,'BOARD','板块','board'),(24,'600001.SH','成员','stock')`,
 		`INSERT INTO market_board_membership(board_instrument_id,member_instrument_id,effective_from,created_at) VALUES(23,24,'2026-12-01','2026-12-01T06:00:00Z')`,
 		`INSERT INTO market_bar(instrument_id,freq,bar_date,close,prev_close,fetched_at) VALUES(23,'day','2026-12-07',11,10,'2026-12-07T08:00:00Z'),(23,'day','2026-12-07',999,10,'2026-12-07T10:00:00Z'),(24,'day','2026-12-07',11,10,'2026-12-07T08:00:00Z')`,
-		`UPDATE market_bar SET bar_time='2026-12-07T07:00:00Z'`,
+		`UPDATE market_bar SET bar_time='2026-12-07T07:00:00Z',low=10.99,high=12`,
 	} {
 		if _, err = store.OLAP.DB.ExecContext(ctx, q); err != nil {
 			t.Fatal(err)
@@ -46,7 +46,9 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 	}
 	var indices []any
 	for _, code := range marketCore {
-		indices = append(indices, map[string]any{"index_code": code, "trend_summary": "震荡偏强", "evidence_refs": []string{"upstream-private-ref"}, "scenarios": []any{testMarketScenario("base", 50), testMarketScenario("bull", 30), testMarketScenario("bear", 20)}})
+		base := testMarketScenario("base", 50)
+		base["label"], base["path_points"] = "基准", scenarioPath{Open: 100, Low: 95, High: 103, CloseLow: 98, CloseHigh: 101}
+		indices = append(indices, map[string]any{"index_code": code, "trend_summary": "震荡偏强", "evidence_refs": []string{"upstream-private-ref"}, "scenarios": []any{base, testMarketScenario("bull", 30), testMarketScenario("bear", 20)}})
 	}
 	a := storedMarketArtifact{Schema: marketExpectationSchema, Kind: "postclose", TargetDate: "2026-12-07", ForDate: "2026-12-08", Generator: "model", Formal: true, Version: "v2", Created: "2026-12-07T08:30:00Z", Indices: json.RawMessage(marketJSONString(indices))}
 	if _, err = store.OLTP.Exec(ctx, `INSERT INTO job_run(id,job_id,target_date,status,artifacts,created_at) VALUES(2,2,?,'success',?,?)`, a.TargetDate, marketJSONString([]any{map[string]any{"expectation": a}}), a.Created); err != nil {
@@ -79,6 +81,9 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 	for range 6 {
 		refs := map[string]bool{}
 		prompt := run.summaryPrompt(refs)
+		if !strings.Contains(prompt, "1/1/1 10.99/11/12") || !strings.Contains(prompt, "惯性下杀") || !strings.Contains(prompt, "不能直接当支撑") || !strings.Contains(prompt, "基准预估低点95、收98–101") {
+			t.Fatal(prompt)
+		}
 		if !strings.Contains(prompt, "postclose:run:2 版本v2 发布2026-12-07T16:30:00+08:00") || strings.Count(prompt, "震荡偏强 多/基准/空% 30/50/20") != 4 || strings.Contains(prompt, "upstream-private-ref") || !strings.Contains(prompt, "独立反证") {
 			t.Fatal(prompt)
 		}
@@ -99,7 +104,7 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := hook(ctx, tools[0], args)
-	if err != nil || !strings.Contains(string(first.(json.RawMessage)), `"price":11`) {
+	if err != nil || !strings.Contains(string(first.(json.RawMessage)), `"price":11`) || !strings.Contains(string(first.(json.RawMessage)), `"low":10.99`) {
 		t.Fatalf("frozen member: %v %s", err, first)
 	}
 	candidate := json.RawMessage(`{"stage":"candidates","candidates":[{"code":"600001.SH","board_code":"BOARD","reason":"理由","evidence_refs":["market_bar:600001.SH:2026-12-07"],"indicators":[{"name":"收盘","value":"11","observed_at":"2026-12-07T15:00:00+08:00","evidence_ref":"market_bar:600001.SH:2026-12-07"}],"entry":{"target_date":"2026-12-08","status":"待触发","condition":"确认","invalidation":"跌破"}}]}`)

@@ -647,13 +647,13 @@ func TestSystemSettingsAndLLMCRUD(t *testing.T) {
 
 	modelResponse := env.do(t, http.MethodPost, "/api/llm/providers/"+providerID+"/models", map[string]any{
 		"model_key": "test-model", "name": "测试模型", "input_modalities": []string{"text", "image"},
-		"reasoning": true, "context_window": 100000, "max_tokens": 8192,
+		"reasoning": true,
 	})
 	requireStatus(t, modelResponse, http.StatusCreated)
 	modelPayload := decodeMap(t, modelResponse)
 	modelID := modelPayload["id"].(string)
 	model := modelPayload["providers"].([]any)[0].(map[string]any)["models"].([]any)[0].(map[string]any)
-	if model["model_key"] != "test-model" || model["reasoning"] != true {
+	if model["model_key"] != "test-model" || model["reasoning"] != true || model["context_window"] != float64(1_000_000) || model["max_tokens"] != float64(128_000) {
 		t.Fatalf("model payload: %v", model)
 	}
 

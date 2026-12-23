@@ -30,6 +30,9 @@ func NotifyPublishedConclusion(ctx context.Context, store *storage.Store, code s
 		if err := json.Unmarshal([]byte(raw), &headline); err != nil || strings.TrimSpace(headline.Summary) == "" || strings.TrimSpace(headline.Title) == "" {
 			return
 		}
+		if title, body, err := marketDigest(ctx, store, runID, code); err == nil && body != "" {
+			headline.Title, headline.Summary = title, body
+		}
 		scheduler.EnqueueTaskNotification(ctx, store, code, day, fmt.Sprintf("run:%d:%s", runID, code), headline.Title, headline.Summary)
 	case "workbench_sector_analysis":
 		if status != "success" {
@@ -49,7 +52,10 @@ func NotifyPublishedConclusion(ctx context.Context, store *storage.Store, code s
 		if err := json.Unmarshal([]byte(raw), &headline); err != nil || !headline.Formal || headline.Branches <= 0 {
 			return
 		}
-		summary := fmt.Sprintf("板块分析与筛选已完成：共 %d 个分支，提交 %d 条候选，入池 %d 条。", headline.Branches, headline.Submissions, headline.Pooled["added"])
+		summary, err := sectorDigest(ctx, store, runID)
+		if err != nil || summary == "" {
+			return
+		}
 		scheduler.EnqueueTaskNotification(ctx, store, code, day, fmt.Sprintf("run:%d:%s", runID, code), "板块分析与筛选", summary)
 	default:
 		return

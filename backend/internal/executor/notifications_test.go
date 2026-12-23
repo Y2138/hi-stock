@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"hi-stock/backend/internal/storage"
@@ -53,12 +54,18 @@ func TestNotifyPublishedConclusionSupportsFormalSector(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err = store.OLTP.Exec(ctx, `UPDATE analysis_run_index SET for_date='2026-12-09' WHERE run_id=10`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.OLTP.Exec(ctx, `UPDATE job_run SET artifacts='[{"kind":"agent_branches","review":{"status":"complete","items":[{"rank":0,"code":"拒绝项"},{"rank":1,"code":"600001.SH","condition":"早盘缩量后企稳","risk":"失效条件","plan":{"window":"早盘","low":10,"high":11,"entry_score":72,"stop":9}}]}}]' WHERE id=10`); err != nil {
+		t.Fatal(err)
+	}
 	NotifyPublishedConclusion(ctx, store, "workbench_sector_analysis", 10, "2026-12-08", "success")
 	NotifyPublishedConclusion(ctx, store, "workbench_sector_analysis", 10, "2026-12-08", "success")
 	NotifyPublishedConclusion(ctx, store, "workbench_sector_analysis", 11, "2026-12-08", "partial")
 	var n int
 	var content string
-	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT count(*),COALESCE(max(content),'') FROM notification_delivery`).Scan(&n, &content); err != nil || n != 1 || content != "板块分析与筛选（2026-12-08）\n\n板块分析与筛选已完成：共 2 个分支，提交 4 条候选，入池 1 条。\n\n详情请在 hi-stock 本机工作台查看。" {
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT count(*),COALESCE(max(content),'') FROM notification_delivery`).Scan(&n, &content); err != nil || n != 1 || !strings.Contains(content, "10.00–11.00") || !strings.Contains(content, "早盘缩量后企稳") || strings.Contains(content, "拒绝项") {
 		t.Fatalf("count=%d content=%q err=%v", n, content, err)
 	}
 	// 邮件和飞书走同一份正式结论：板块正式成功同样要入队邮件，并按运行号幂等

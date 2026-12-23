@@ -63,18 +63,55 @@ type marketLevel struct {
 	Basis string  `json:"basis"`
 }
 type marketScenario struct {
-	Key          string   `json:"key"`
-	Label        string   `json:"label"`
-	Title        string   `json:"title,omitempty"`
-	Probability  *float64 `json:"probability"`
-	PathHint     string   `json:"path_hint"`
-	Invalidation string   `json:"invalidation"`
+	// Only new postclose submissions require a path. Legacy receipts replay unchanged.
+	Path         *scenarioPath `json:"path_points,omitempty"`
+	Key          string        `json:"key"`
+	Label        string        `json:"label"`
+	Title        string        `json:"title,omitempty"`
+	Probability  *float64      `json:"probability"`
+	PathHint     string        `json:"path_hint"`
+	Invalidation string        `json:"invalidation"`
 	BPoint       struct {
 		State   string  `json:"state"`
 		Trigger *string `json:"trigger"`
 		Missing *string `json:"missing"`
 	} `json:"b_point"`
 }
+type scenarioPath struct {
+	Open      float64 `json:"open"`
+	Low       float64 `json:"low"`
+	High      float64 `json:"high"`
+	CloseLow  float64 `json:"close_low"`
+	CloseHigh float64 `json:"close_high"`
+}
+
+func (c *marketConclusion) validatePostclosePath() error {
+	var bear, base, bull *scenarioPath
+	for _, s := range c.Scenarios {
+		p := s.Path
+		if p == nil || p.Low <= 0 || p.Low >= p.High || p.Open < p.Low || p.Open > p.High || p.CloseLow < p.Low || p.CloseHigh > p.High || p.CloseLow > p.CloseHigh {
+			return fmt.Errorf("%s 的 path_points 须用正指数点位，盘中低高必须覆盖开盘及有序收盘区间", s.Key)
+		}
+		switch s.Key {
+		case "bear":
+			bear = p
+		case "base":
+			base = p
+		case "bull":
+			bull = p
+		}
+	}
+	if bear == nil || base == nil || bull == nil || bear.CloseLow+bear.CloseHigh >= base.CloseLow+base.CloseHigh || base.CloseLow+base.CloseHigh >= bull.CloseLow+bull.CloseHigh {
+		return errors.New("偏弱、基准、偏强的预计收盘区间中点须依次上升")
+	}
+	if f := c.Forecast; f != nil {
+		if f.Low == nil || f.High == nil || f.Point == nil || f.Up == nil || *f.Low > *f.Point || *f.Point > *f.High || *f.Up < 0 || *f.Up > 100 {
+			return errors.New("close_forecast 区间须包含点估计，收涨概率为0到100")
+		}
+	}
+	return nil
+}
+
 type marketRecap struct {
 	MemoryReview     []memoryReview          `json:"memory_review,omitempty"`
 	Rationale        string                  `json:"rationale"`
@@ -188,6 +225,36 @@ func (c *marketConclusion) validate(kind string, f marketFacts, check func([]str
 	if math.Abs(sum-100) > 1e-6 {
 		return fmt.Errorf("三种情景概率须合计 100，得到 %g", sum)
 	}
+	if kind == "postclose" {
+		if err := c.validatePostclosePath(); err != nil {
+			return err
+		}
+		var closePrice float64
+		for _, b := range f.Indices {
+			if b.Code == c.IndexCode {
+				closePrice = b.Close
+				break
+			}
+		}
+		minClose, maxClose := math.Inf(1), 0.0
+		for _, s := range c.Scenarios {
+			if *s.Probability > 0 {
+				minClose = math.Min(minClose, s.Path.CloseLow)
+				maxClose = math.Max(maxClose, s.Path.CloseHigh)
+			}
+		}
+		if c.Forecast != nil && closePrice > 0 {
+			point := closePrice * (1 + *c.Forecast.Point/100)
+			if point < minClose-closePrice*.0001 || point > maxClose+closePrice*.0001 {
+				return fmt.Errorf("收盘点估计折合 %.2f 超出非零概率情景收盘总范围 %.2f–%.2f，请统一口径", point, minClose, maxClose)
+			}
+		}
+		for i := range c.Scenarios {
+			s := &c.Scenarios[i]
+			p := s.Path
+			s.PathHint = fmt.Sprintf("预计开 %.2f，盘中 %.2f–%.2f，收 %.2f–%.2f。%s", p.Open, p.Low, p.High, p.CloseLow, p.CloseHigh, s.PathHint)
+		}
+	}
 	if kind == "preopen" {
 		if c.Decision != "maintain" && c.Decision != "adjust" {
 			return errors.New("盘前须说明维持或调整")
@@ -226,8 +293,31 @@ func (c *marketConclusion) cleanJudgement(f marketFacts) {
 		}
 	}
 	j.Drivers = drivers
+	// A fresh low inside ordinary noise is a test of weakness, not an
+	// independent floor. Keep it available for invalidation in the report.
+	var watchLow, referenceClose float64
+	for _, stat := range f.PostcloseStats {
+		if stat.Code != c.IndexCode {
+			continue
+		}
+		for _, b := range f.Indices {
+			if b.Code != c.IndexCode {
+				continue
+			}
+			referenceClose = math.Round(b.Close*100) / 100
+			if stat.Range["n"] >= 5 && b.Low != nil && b.Close-*b.Low < stat.Range["median_points"]*.2 {
+				watchLow = math.Round(*b.Low*100) / 100
+			}
+		}
+	}
 	prices := map[float64]bool{}
-	for _, bars := range [][]marketBar{f.Indices, f.History, f.Intraday} {
+	sources := [][]marketBar{f.Indices, f.History, f.Intraday}
+	for _, stat := range f.Remaining {
+		if stat.Code == c.IndexCode {
+			sources = append(sources, stat.Structure)
+		}
+	}
+	for _, bars := range sources {
 		for _, b := range bars {
 			if b.Code != c.IndexCode || b.Ref == "" || !slices.Contains(c.FactsRefs, b.Ref) || (!f.Cutoff.IsZero() && (b.At.After(f.Cutoff) || b.AvailableAt != nil && b.AvailableAt.After(f.Cutoff))) {
 				continue
@@ -243,6 +333,12 @@ func (c *marketConclusion) cleanJudgement(f marketFacts) {
 	seen := map[marketLevel]bool{}
 	for _, l := range j.Levels {
 		l.Kind, l.Basis = strings.TrimSpace(l.Kind), strings.TrimSpace(l.Basis)
+		if l.Kind == "支撑" && l.Low == watchLow && l.High == watchLow {
+			continue
+		}
+		if referenceClose > 0 && (l.Kind == "支撑" && l.Low >= referenceClose || l.Kind == "压力" && l.High <= referenceClose) {
+			continue
+		}
 		if !slices.Contains(marketLevelKinds, l.Kind) || l.Basis == "" || l.Low <= 0 || l.High < l.Low || !prices[l.Low] || !prices[l.High] {
 			continue
 		}
@@ -282,6 +378,11 @@ func conclusionSpec(kind string) map[string]any {
 	ss := marketArray(s)
 	b := marketObject(map[string]any{"state": marketEnum("有条件", "暂无", "待核"), "trigger": s, "missing": s}, "state")
 	scenario := marketObject(map[string]any{"key": marketEnum("base", "bull", "bear"), "title": s, "probability": marketJSONType("number"), "path_hint": s, "invalidation": s, "b_point": b}, "key", "probability", "path_hint", "invalidation", "b_point")
+	if kind == "postclose" {
+		num := marketJSONType("number")
+		scenario["properties"].(map[string]any)["path_points"] = marketObject(map[string]any{"open": num, "low": num, "high": num, "close_low": num, "close_high": num}, "open", "low", "high", "close_low", "close_high")
+		scenario["required"] = append(scenario["required"].([]string), "path_points")
+	}
 	level := marketObject(map[string]any{"kind": marketEnum(marketLevelKinds...), "low": marketJSONType("number"), "high": marketJSONType("number"), "basis": s}, "kind", "low", "high", "basis")
 	judgement := marketObject(map[string]any{"outlook": s, "action": s, "risk": s, "drivers": ss, "levels": marketArray(level)}, "outlook", "action", "risk", "drivers", "levels")
 	fields := map[string]any{"index_code": marketEnum(marketCore...), "trend_summary": s, "judgement": judgement, "facts_refs": ss, "evidence_refs": ss, "scenarios": marketArray(scenario)}

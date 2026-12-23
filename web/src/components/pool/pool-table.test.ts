@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRows, day, removeDescription, removeNotice, sourceSort, type PoolItem, type Source } from "./pool-table";
+import { buildRows, day, preparation, removeDescription, removeNotice, sourceSort, type PoolItem, type Source } from "./pool-table";
 
 function src(partial: Partial<Source>): Source {
   return {
@@ -57,6 +57,32 @@ describe("buildRows", () => {
     // 状态过滤在全部流派下同样生效
     expect(buildRows(items, "active", "", "").map((r) => r.item.instrument_code)).toEqual(["600000"]);
     expect(buildRows(items, "review_required", "", "").map((r) => r.item.instrument_code)).toEqual(["000001"]);
+  });
+});
+
+describe('关注池交易准备',()=>{
+  const now=new Date('2026-12-22T10:31:00+08:00');
+  const plan = {kind:'entry_plan',run_id:'91',for_date:'2026-12-22',decision:'ready',condition:'放量确认',invalidation:'跌破支撑',setup:'breakout',price_zone:'10-11',stop_price:9} as const;
+  const check = {kind:'entry_check',phase:'intraday',code:'600001.SH',day:'2026-12-22',eligible:true,decision:'observe',price:10,quote_at:'2026-12-22T10:30:00+08:00',run_id:'92',plan_run_id:'91'} as const;
+  const label=(props:Partial<Source>)=>preparation(src({preparation:plan,check,...props}),now).label;
+  it('按同来源计划区间、方向和风险位区分六类，边界包含在内',()=>{
+    expect([9,9.5,9.9,10,11,11.01].map(price=>label({check:{...check,price}}))).toEqual(['逻辑失效待核','等待突破','接近买点','进入买点区','进入买点区','已错过买点']);
+    expect(label({preparation:{...plan,setup:'pullback'},check:{...check,price:11.3}})).toBe('等待回踩');
+    expect(label({preparation:{kind:'entry_review',run_id:'93',day:check.day,decision:'retire',reason:'原逻辑被否定'}})).toBe('逻辑失效待核');
+  });
+  it('缺区间、错版、过期、未来或受阻行情不判断入区',()=>{
+    expect(label({preparation:{...plan,price_zone:'10-11或12'}})).toBe('区间待核');
+    expect(label({preparation:{...plan,for_date:'2026-12-23'}})).toBe('待开盘核价');
+    for (const bad of [{plan_run_id:'90'},{eligible:false},{decision:'blocked' as const},{quote_at:''},{quote_at:'2026-12-22T10:28:00+08:00'},{quote_at:'2026-12-22T10:32:00+08:00'}]) {
+      expect(label({check:{...check,...bad}})).toBe('待核价');
+    }
+    expect(preparation(src({check,preparation:plan}),new Date('2026-12-22T15:00:00+08:00')).label).toContain('历史计划');
+  });
+  it('已续计划的老来源排在缺少计划的新来源前，流派筛选不串用',()=>{
+    const old=src({id:'1',check,preparation:plan}), fresh=src({id:'2',agent_id:'other'});
+    const items=[poolItem(check.code,'标的',[fresh,old])];
+    expect(buildRows(items,'active','','',now)[0]?.first.id).toBe('1');
+    expect(buildRows(items,'active','other','',now)[0]?.state.label).toBe('计划待核');
   });
 });
 

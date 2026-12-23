@@ -99,6 +99,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	market.Register(mux, store)
+	mux.HandleFunc("POST /api/settings/messages/feishu/digest", executor.FeishuDigestHandler(store))
 	watch := executor.NewWatchExecutors(store, sched)
 	wb := workbench.Register(mux, store, executor.WorkbenchTrigger(sched, watch))
 	var refresh sync.WaitGroup

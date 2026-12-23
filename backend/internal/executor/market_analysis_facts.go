@@ -45,6 +45,7 @@ type marketMessage struct {
 	AfterQuote  bool   `json:"after_quote,omitempty"`
 }
 type marketPrior struct {
+	Breadth     *priorBreadth   `json:"breadth_at_analysis,omitempty"`
 	RunID       int64           `json:"run_id,omitempty"`
 	PublishedAt time.Time       `json:"published_at,omitzero"`
 	AnalysisAt  time.Time       `json:"analysis_at,omitzero"`
@@ -70,6 +71,9 @@ type marketFacts struct {
 	Previous           []marketPrior                        `json:"previous_versions"`
 	Delta              *marketDelta                         `json:"preopen_delta,omitempty"`
 	Hypothesis         map[string]hypothesisResult          `json:"hypothesis,omitempty"`
+	PostcloseStats     []postcloseStat                      `json:"postclose_stats,omitempty"`
+	Remaining          []remainingStat                      `json:"remaining_stats,omitempty"`
+	IntradayReview     []intradayReviewRow                  `json:"intraday_review,omitempty"`
 	Breadth            map[string]any                       `json:"breadth,omitempty"`
 	IndexMembers       []marketIndexMembers                 `json:"index_members,omitempty"`
 	Rotation           []marketRotation                     `json:"board_rotation,omitempty"`
@@ -83,6 +87,18 @@ type marketFacts struct {
 
 func marketFactRefs(f marketFacts) map[string]bool {
 	x := map[string]bool{}
+	for _, stat := range f.Remaining {
+		x[stat.Ref] = true
+		for _, bar := range stat.Structure {
+			x[bar.Ref] = true
+		}
+	}
+	for _, review := range f.IntradayReview {
+		x[review.Ref] = true
+	}
+	for _, stat := range f.PostcloseStats {
+		x[stat.Ref] = true
+	}
 	for _, h := range f.Hypothesis {
 		x[h.Ref] = true
 	}
@@ -347,12 +363,15 @@ func freezeMarketFacts(ctx context.Context, s *storage.Store, r *marketRun) (mar
 			}
 		}
 		if r.kind == "intraday" {
-			prior, err := readIntradayPrior(ctx, s, r.date, f.Cutoff)
+			priors, err := readIntradayPriors(ctx, s, r.date, f.Cutoff)
 			if err != nil {
 				return f, err
 			}
-			if prior.Ref != "" && prior.RunID != r.id {
-				f.Previous = append(f.Previous, prior)
+			for _, prior := range priors {
+				if prior.Ref != "" && prior.RunID != r.id && prior.AnalysisAt.Before(f.AsOf) {
+					prior.Breadth = readPriorBreadth(ctx, s, prior, r.date)
+					f.Previous = append(f.Previous, prior)
+				}
 			}
 		}
 	}
@@ -394,12 +413,23 @@ func freezeMarketFacts(ctx context.Context, s *storage.Store, r *marketRun) (mar
 			return f, err
 		}
 	}
+	if r.kind == "postclose" {
+		if err := loadPostcloseStats(ctx, db, &f); err != nil {
+			f.Gaps = append(f.Gaps, "指数历史振幅、结构和相似日统计不可用")
+		}
+	}
 	if r.kind == "recap" {
+		f.IntradayReview = intradayReview(ctx, s, f)
 		if err := loadHypothesis(ctx, s, &f); err != nil {
 			f.Gaps = append(f.Gaps, "历史条件样本不可用，不作统计推断")
 		}
 	}
 	if r.kind == "intraday" {
+		if stats, e := remainingStats(ctx, db, f); e == nil {
+			f.Remaining = stats
+		} else {
+			f.Gaps = append(f.Gaps, "同段历史分时不可用，无法估计剩余波动分布")
+		}
 		r.at = f.AsOf // The live quote may be newer than the original scheduling timestamp.
 	}
 	err = writeMarketSnapshot(ctx, s, r, f)

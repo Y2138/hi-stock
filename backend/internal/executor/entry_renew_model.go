@@ -21,7 +21,7 @@ var entryStyle = map[string]string{
 	"价值一-便宜与预期派": "市场隐含的悲观假设是否合理？比较正常盈利、估值与安全边际，观察坏消息消化及抛压衰减，反查价值陷阱。",
 	"价值二-企业质量派":  "区分经营质量和买价，观察优质回调是否伴随护城河受损，重点验证回款、现金转化和维持优势所需投入。",
 	"A股-价值派":     "核实行业供需、产品售价与成本如何传到公司利润及估值，区分商品行情与实现价格，明确经营数据和兑现节点。",
-	"交易一-趋势交易派":  "观察原有趋势、相对强弱、缩量回踩后的再启动或有效突破，区分冲高回落与正常整理。",
+	"交易一-趋势交易派":  "按趋势波段分析，优先前段推动后缩量调整、突破首次回踩，区分下探收回与无量阴跌。尚未反包也可观察；已反包要重估剩余空间，不沿用旧买点。保留有效突破。",
 	"交易二-筹码短线派":  "观察换手、筹码交换、分歧时的量价承接和抛压消化，识别放量滞涨，不推测持仓。",
 	"A股-情绪接力派":   "观察题材广度、前排辨识度、分歧转一致与回封质量，缺板块或分时证据时不能认定接力成立。",
 }
@@ -59,6 +59,7 @@ func entryRenewModel(ctx context.Context, s *storage.Store, id int64, day, next 
 		style = "围绕原研究假设选择可证伪的观察路径，不套用其他流派。"
 	}
 	input["research_method"] = style
+	input["zone_rule"] = "适用时另选 setup=pullback（回踩）或 breakout（突破），并选 zone_from、zone_to 两个不同基准日价位字段构成有依据的观察区间，下限在前；仅作观察。证据不足或无适用结构则三项全部省略，不为凑区间使用全天高低。"
 	prompt := marketJSONString(input)
 	if prompt == "" {
 		return nil, errors.New("观察计划材料不可读")
@@ -73,6 +74,7 @@ func entryRenewModel(ctx context.Context, s *storage.Store, id int64, day, next 
 	}
 	text := marketJSONType("string")
 	spec := llm.ToolSpec{Name: "submit_entry_renew", Description: "为单条来源提交下一交易日观察条件，不改动原计划", Parameters: marketObject(map[string]any{
+		"setup": marketEnum("pullback", "breakout"), "zone_from": marketEnum("最低价", "收盘价", "开盘价", "最高价"), "zone_to": marketEnum("最低价", "收盘价", "开盘价", "最高价"),
 		"entry_id": marketEnum(t.ID), "code": marketEnum(t.Code), "day": marketEnum(day), "next": marketEnum(next), "close": marketJSONType("number"),
 		"decision": marketEnum("ready", "verify"), "anchor": marketEnum("无", "最高价", "最低价", "收盘价"), "focus": text, "intraday": text, "check": text, "cancel": text, "reason": text, "gaps": marketArray(text),
 	}, "entry_id", "code", "day", "next", "close", "decision", "anchor", "focus", "intraday", "check", "cancel", "reason", "gaps")}
@@ -110,6 +112,9 @@ var renewInvalidText = regexp.MustCompile(`目标价|止盈|追认|已触发|已
 
 func entryRenewResult(raw json.RawMessage, t manualTarget, next string, f manualStockFacts) (map[string]any, error) {
 	var a struct {
+		Setup                                                                     string `json:"setup"`
+		From                                                                      string `json:"zone_from"`
+		To                                                                        string `json:"zone_to"`
 		ID                                                                        string `json:"entry_id"`
 		Code, Day, Next, Decision, Anchor, Focus, Intraday, Check, Cancel, Reason string
 		Close                                                                     float64
@@ -153,6 +158,14 @@ func entryRenewResult(raw json.RawMessage, t manualTarget, next string, f manual
 		anchor = fmt.Sprintf("（参考 %s %s %g 元）", p.Date, a.Anchor, *v)
 	}
 	out["focus"] = a.Focus
+	if a.Setup != "" || a.From != "" || a.To != "" {
+		prices := map[string]*float64{"最低价": p.Low, "最高价": p.High, "开盘价": p.Open, "收盘价": &p.Close}
+		lo, hi := prices[a.From], prices[a.To]
+		if lo == nil || hi == nil || *lo <= 0 || *hi <= *lo || (a.Setup != "pullback" && a.Setup != "breakout") || (a.Setup == "pullback" && *lo > p.Close) || (a.Setup == "breakout" && *hi < p.Close) {
+			return nil, errors.New("观察区间需使用已提供且升序的基准价及对应模式，否则省略三项")
+		}
+		out["price_zone"], out["setup"] = fmt.Sprintf("%g-%g", *lo, *hi), a.Setup
+	}
 	out["condition"] = fmt.Sprintf("%s 盘中：%s%s；后续核验：%s", next, a.Intraday, anchor, a.Check)
 	out["invalidation"] = a.Cancel
 	return out, nil

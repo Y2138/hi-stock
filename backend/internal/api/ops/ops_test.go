@@ -282,6 +282,14 @@ func TestAgentsAndAgentTasks(t *testing.T) {
 	if len(asSlice(t, updated["versions"])) != 2 {
 		t.Fatalf("versions = %v", updated["versions"])
 	}
+	status, raw = requestJSON(t, api.mux, http.MethodPost, "/api/agents/"+agentID+"/versions", map[string]any{"expected_version_no": 2, "model_only": true, "model_id": "1", "tools": []string{"market"}})
+	requireStatus(t, status, http.StatusBadRequest, raw)
+	status, raw = requestJSON(t, api.mux, http.MethodPost, "/api/agents/"+agentID+"/versions", map[string]any{"expected_version_no": 2, "model_only": true, "model_id": "1"})
+	requireStatus(t, status, http.StatusOK, raw)
+	kept := section(t, asMap(t, raw), "current")
+	if kept["prompt_revision_id"] != updatedCurrent["prompt_revision_id"] || len(asSlice(t, kept["tools"])) != 3 {
+		t.Fatal("model change lost role or tools")
+	}
 
 	status, raw = requestJSON(t, api.mux, http.MethodPost, "/api/agents/"+agentID+"/status", map[string]any{"status": "disabled"})
 	requireStatus(t, status, http.StatusOK, raw)

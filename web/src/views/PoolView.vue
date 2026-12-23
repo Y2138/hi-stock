@@ -13,9 +13,10 @@ import { apiClient } from "../api/client";
 import type { InstanceInfo } from "../api/types";
 import { openMarketDrawer } from "../utils/market-drawer";
 import { openTaskRunDrawer } from "../utils/task-run-drawer";
-import { buildRows, day, removeDescription, removeNotice, sourceSort, type EvidenceDetail, type PoolItem, type Source } from "../components/pool/pool-table";
+import { buildRows, day, preparation, removeDescription, removeNotice, sourceSort, type EvidenceDetail, type PoolItem, type Source } from "../components/pool/pool-table";
+import { quoteTime } from '../api/manual-research';
 
-interface PoolPage { items: PoolItem[]; total: number; page: number; page_size: number }
+interface PoolPage { items: PoolItem[]; total: number; page: number; page_size: number; preparation_unavailable?: boolean }
 interface AgentOption { id: string; name: string; is_main?: boolean; preset_key?: string | null }
 interface ReviewDecision {
   entry_id: string; instrument_code: string; reviewer: string; reviewer_agent_id: string | null;
@@ -70,10 +71,13 @@ const groups=computed(()=>{
   return [all, ...[...ids].sort((a,b)=>a.localeCompare(b,'en',{numeric:true})).map(id=>({value:id,label:agentName(id),count:items.value.filter(i=>i.sources.some(s=>s.agent_id===id && matches(s))).length}))];
 });
 const term=computed(()=>query.value.trim().toLowerCase());
-const rows=computed(()=>buildRows(items.value,status.value,group.value,query.value));
+const now=ref(new Date()), partial=ref(false);
+const rows=computed(()=>buildRows(items.value,status.value,group.value,query.value,now.value));
 const item=computed(()=>items.value.find(i=>i.instrument_code===detailCode.value));
 const sources=computed(()=>[...(item.value?.sources||[])].sort(sourceSort));
 const source=computed(()=>sources.value.find(s=>s.id===sourceId.value));
+const state=computed(()=>source.value && preparation(source.value,now.value));
+const plan=computed(()=>source.value?.preparation);
 const sourceOptions=computed(()=>sources.value.map(s=>({value:s.id,label:`${agentName(s.agent_id)} · ${s.entry_date} · v${s.agent_version_no??s.agent_version_id} · ${STATUS_LABEL[s.status]||s.status}`})));
 const drawerTitle=computed(()=>item.value?.instrument_name||'名称待核');
 const removableCount=computed(()=>item.value?item.value.sources.filter(s=>s.status!=='invalidated').length:0);
@@ -96,12 +100,15 @@ async function load(){
     if(seq!==sequence)return;
     if(!catalog.ok)throw Error(catalog.message);if(!first.ok)throw Error(first.message);
     const batch=[...first.data.items];
+    let unavailable=!!first.data.preparation_unavailable;
     for(let n=2;n<=Math.ceil(first.data.total/first.data.page_size);n++){
       const r=await apiClient.get<PoolPage>(`/api/workbench/pool?page=${n}&page_size=${first.data.page_size}`);
       if(seq!==sequence)return;if(!r.ok)throw Error(r.message);batch.push(...r.data.items);
+      unavailable ||= !!r.data.preparation_unavailable;
     }
     if(new Set(batch.map(i=>i.instrument_code)).size!==first.data.total || batch.length!==first.data.total)throw Error('读取期间关注池发生变化，请重新读取。');
     instance.value=inst.ok?inst.data:null;agents.value=catalog.data;items.value=batch;
+    partial.value=unavailable;now.value=new Date();
     const saved=group.value || sessionStorage.getItem('pool.producer');
     group.value=(groups.value.find(g=>g.value===saved)||groups.value.find(g=>g.count)||groups.value[0])?.value||'';
   }catch(e){if(seq===sequence)loadError.value=e instanceof Error?e.message:'无法读取关注池';}finally{if(seq===sequence)loading.value=false;}
@@ -342,8 +349,9 @@ async function reloadSource(){
   reviewConflict.value=false;reviewError.value=null;
   if(ok)keepPollingEntryReview();
 }
-onMounted(load);
-onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
+let clock:number;
+onMounted(()=>{void load();clock=window.setInterval(()=>{now.value=new Date()},15000)});
+onBeforeUnmount(()=>{window.clearInterval(clock);stopEntryPoll();entryReviewDrawer+=1;});
 </script>
 
 <template><div class="pool-page">
@@ -351,7 +359,9 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
   <ManualResearchPanel kind="pool" subject="all" label="全池复核 · 全部有效来源" :disabled="!items.some(i => i.sources.some(s => s.status !== 'invalidated'))" />
   <p v-if="notice" role="status">{{ notice }}</p><p v-if="error" role="alert">{{ error }}</p><p v-if="review?.summary.failed"><button class="btn" :disabled="busy||!canWrite" @click="retryFailed">只重试失败来源</button></p>
   <p v-if="loading" role="status">正在读取完整关注池…</p><p v-else-if="loadError" class="card" role="alert">关注池读取失败：{{ loadError }} <button class="btn small" @click="load">重试读取</button></p>
-  <section v-else class="card listing"><div class="card-head"><h2 ref="listHeading" tabindex="-1">按流派浏览</h2><div class="head-actions"><UiInput type="search" v-model="query" aria-label="跨流派搜索" placeholder="跨流派搜名称或代码"/><UiSelect v-model="status" aria-label="状态筛选" :options="statusOptions"/></div></div>
+  <section v-else class="card listing"><div class="card-head"><h2 ref="listHeading" tabindex="-1">交易准备</h2><div class="head-actions"><UiInput type="search" v-model="query" aria-label="跨流派搜索" placeholder="跨流派搜名称或代码"/><UiSelect v-model="status" aria-label="状态筛选" :options="statusOptions"/></div></div>
+    <p v-if="partial" role="alert">部分计划或买点检查读取失败，仅供核对原始来源。<button class="btn small" @click="load">重试读取</button></p>
+    <p v-else class="inline-hint">按买点检查时的价格排序，距区间 1% 内标为接近，越过不追上限除外。入区仍需核对触发条件。</p>
     <div v-if="!term && groups.length" class="desktop-groups form-actions" role="group" aria-label="原产出流派"><button v-for="g in groups" :key="g.value" type="button" class="btn small" :aria-pressed="group===g.value" :class="{primary:group===g.value}" @click="groupSelect(g.value)">{{ g.label }} · {{ g.count }}</button></div>
     <div v-if="!term && groups.length" class="mobile-group-wrap">
       <UiSelect aria-label="原产出流派" :model-value="group" :options="groups.map(g=>({value:g.value,label:`${g.label} · ${g.count}`}))" @update:model-value="groupSelect"/>
@@ -368,13 +378,13 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
       </div>
     </div>
     <table v-else class="hs-table pool-table">
-      <thead><tr><th scope="col">标的</th><th scope="col">板块</th><th scope="col" class="num-col col-date">适用日</th><th scope="col">介入状态</th></tr></thead>
+      <thead><tr><th scope="col">标的</th><th scope="col">板块</th><th scope="col" class="num-col col-date">适用日</th><th scope="col">交易准备</th></tr></thead>
       <tbody>
         <tr v-for="r in rows" :key="r.item.instrument_code" :aria-selected="detailCode===r.item.instrument_code?'true':undefined" @click="inspect(r.item,r.first)">
           <td><button type="button" class="row-hit" :data-code="r.item.instrument_code" :aria-expanded="detailCode===r.item.instrument_code?'true':'false'"><span class="hs-name">{{ r.item.instrument_name || '名称待核' }}</span> <span class="hs-code">{{ r.item.instrument_code }}</span><span class="cell-secondary row-agents">{{ r.groups.map(agentName).join('、') }}</span></button></td>
           <td>{{ r.first.board_name || '板块待核' }}</td>
-          <td class="num-col col-date">{{ day(r.first)||'适用日期待核' }} <span v-if="isOld(r.first)" class="pill warn">历史计划</span></td>
-          <td><span class="pill" :class="STATUS_PILL[r.first.status]||''">{{ STATUS_LABEL[r.first.status]||r.first.status }}</span><span class="cell-secondary entry-status">{{ r.first.evidence_detail?.entry?.status||'介入状态未记录' }}</span></td>
+          <td class="num-col col-date">{{ r.state.date || '—' }}</td>
+          <td><span class="pill" :class="{warn:r.state.priority===2,ok:r.state.priority===0}">{{ r.state.label || STATUS_LABEL[r.first.status] }}</span><span class="cell-secondary entry-status">{{ r.state.quote || (r.first.preparation ? r.first.preparation.price_zone || r.first.preparation.day : r.first.evidence_detail?.entry?.price_zone) }}</span></td>
         </tr>
       </tbody>
     </table>
@@ -389,6 +399,18 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
     <ManualResearchPanel kind="pool" :subject="source.id" :label="`单来源复核 · ${drawerTitle} · ${agentName(source.agent_id)}`" :disabled="source.status === 'invalidated'" />
     <p class="inline-hint">{{ source.board_name||'板块待核' }} · {{ source.review_owner==='main_agent'?'主 Agent 接手':source.review_owner==='source_agent'?'原 Agent 复核':'该来源复核归属待核' }}</p>
     <div class="hs-tiers">
+      <section v-if="state?.label" class="hs-tier">
+        <h3 class="hs-tier-title">交易准备 · {{ state.label }}</h3>
+        <p v-if="partial" role="alert">计划或检查读取失败，请刷新列表。</p>
+        <p v-if="plan" class="inline-hint">{{ plan.kind==='entry_review'?'存量复核':plan.kind==='sector_plan'?'主审计划':'更新计划' }} #{{ plan.run_id }} · {{ plan.for_date || plan.day }} {{ plan.window }}</p>
+        <p v-if="plan?.price_zone" class="num-col">观察区间 {{ plan.price_zone }} {{ plan.setup==='pullback'?'回踩':plan.setup==='breakout'?'突破':'' }}</p>
+        <p v-if="plan?.condition">触发：{{ namedText(plan.condition) }}</p>
+        <p v-if="plan?.invalidation">失效：{{ namedText(plan.invalidation) }}</p>
+        <p v-if="plan?.reason">{{ namedText(plan.reason) }}</p>
+        <p v-if="plan?.next_check">下一步：{{ namedText(plan.next_check) }}</p>
+        <p v-if="plan?.price && plan.quote_at" class="inline-hint">计划参考价 {{ plan.price }} · {{ quoteTime(plan.quote_at) }}</p>
+        <p v-if="source.check" class="inline-hint">{{ state.quote?'本次':'原时点' }}检查 #{{ source.check.run_id }} · {{ source.check.price || '价格待核' }} · {{ quoteTime(source.check.quote_at) }}</p>
+      </section>
       <section class="hs-tier">
         <h3 class="hs-tier-title">结论</h3>
         <p class="hs-lead">{{ namedText(source.evidence_detail?.reason||'当次未记录理由。') }}</p>
@@ -399,7 +421,7 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
         </div>
       </section>
       <section class="hs-tier">
-        <h3 class="hs-tier-title">计划</h3>
+        <h3 class="hs-tier-title">原入池计划</h3>
         <dl class="hs-facts">
           <dt>适用日</dt><dd class="num-col">{{ day(source)||'适用日期待核' }} <span v-if="isOld(source)" class="pill warn">历史计划</span></dd>
           <dt>介入状态</dt><dd>{{ source.evidence_detail?.entry?.status||'介入状态未记录' }}</dd>
@@ -494,7 +516,7 @@ onBeforeUnmount(()=>{stopEntryPoll();entryReviewDrawer+=1;});
 /* 表格行即入口：首列按钮承载名称/代码/流派，其余单元格点击冒泡到行 */
 .pool-table .row-hit { display:block }
 .row-agents { display:block;margin-top:2px }
-.entry-status { display:block;margin-top:2px;line-height:1.4 }
+.entry-status { display:block;margin-top:2px;line-height:1.4;white-space:normal;overflow-wrap:anywhere;font-variant-numeric:tabular-nums }
 .drawer-source { margin-bottom:6px }
 .hs-tiers { margin-top:10px }
 .pool-evidence summary { cursor:pointer;color:var(--hs-text-secondary) }

@@ -19,6 +19,7 @@ type EntryPlanState struct {
 	Plans   []map[string]any          `json:"plans"`
 	Due     map[string]map[string]any `json:"-"`
 	Current map[string]map[string]any `json:"-"`
+	Latest  map[string]map[string]any `json:"-"`
 }
 
 func (w *Workbench) entryPlans(_ http.ResponseWriter, r *http.Request) (any, error) {
@@ -28,6 +29,7 @@ func (w *Workbench) entryPlans(_ http.ResponseWriter, r *http.Request) (any, err
 func EntryPlansAt(ctx context.Context, s *storage.Store, at time.Time) (EntryPlanState, error) {
 	day := beijingDate(at)
 	out := EntryPlanState{Day: day, Plans: []map[string]any{}, Due: map[string]map[string]any{}, Current: map[string]map[string]any{}}
+	out.Latest = map[string]map[string]any{}
 	// Do not skip a missing calendar day to manufacture a next trading date.
 	d := at.In(beijingLocation())
 	for i := 0; i < 31; i++ {
@@ -71,7 +73,6 @@ func EntryPlansAt(ctx context.Context, s *storage.Store, at time.Time) (EntryPla
 		return out, err
 	}
 	defer rows.Close()
-	seen := map[string]bool{}
 	for rows.Next() {
 		var id, date, started, raw string
 		if err = rows.Scan(&id, &date, &started, &raw); err != nil {
@@ -92,13 +93,13 @@ func EntryPlansAt(ctx context.Context, s *storage.Store, at time.Time) (EntryPla
 		for _, item := range items {
 			key := asString(item["entry_id"])
 			src, ok := active[key]
-			if !ok || seen[key] || src.code != item["code"] || src.ref != item["source_ref"] || start.Before(src.updated) || item["day"] != date {
+			if !ok || out.Latest[key] != nil || src.code != item["code"] || src.ref != item["source_ref"] || start.Before(src.updated) || item["day"] != date {
 				continue
 			}
 			switch item["kind"] {
 			case "entry_review":
+				item["run_id"] = id
 				if item["decision"] == "renew" && date == day {
-					item["run_id"] = id
 					out.Due[key] = item
 				}
 			case "entry_plan":
@@ -122,7 +123,7 @@ func EntryPlansAt(ctx context.Context, s *storage.Store, at time.Time) (EntryPla
 			default:
 				continue
 			}
-			seen[key] = true
+			out.Latest[key] = item
 		}
 	}
 	out.Pending = len(out.Due)

@@ -76,7 +76,7 @@ async function save() {
             <p v-if="!valid" class="sl-error" role="alert">请输入范围内的整数，板块 1–30 个，标的 1–10 只。</p>
           </template>
           <p v-else-if="settings">尚未绑定研究派别，请先在定时任务中绑定 Agent。</p>
-          <p class="sl-rule">主 Agent 逐股复核，最多精选 3 只。仅正式批次自动加入关注池，每派每日最多新增 2 只的额度不变。</p>
+          <p class="sl-rule">主 Agent 逐股复核，盘后最多精选 5 只，盘中最多 3 只。仅正式批次自动加入关注池，每派每日最多新增 2 只的额度不变。</p>
           <p v-if="!canWrite" role="status">当前只读，可查看配置。</p>
           <p v-if="error" class="sl-error" role="alert">{{error}}</p>
           <footer>
