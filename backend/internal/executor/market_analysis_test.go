@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/storage"
 )
 
@@ -52,6 +54,14 @@ func TestMarketIntradayBreadth(t *testing.T) {
 }
 
 func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
+	marketAnalysisPublishesFrozenReceipts(t, false)
+}
+
+func TestPostcloseNativeVerifiedPublication(t *testing.T) {
+	marketAnalysisPublishesFrozenReceipts(t, true)
+}
+
+func marketAnalysisPublishesFrozenReceipts(t *testing.T, verified bool) {
 	ctx := t.Context()
 	s, err := storage.Open(ctx, t.TempDir())
 	if err != nil {
@@ -80,6 +90,9 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	// A later fetch with an after-close source timestamp must not supersede
 	// the real daily close when the snapshot normalizes its label to 15:00.
 	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,prev_close,adjustment) VALUES (1,'day','2026-01-05','2026-01-05T07:01:00Z','2026-01-05T08:30:00Z',999,100,'none'),(1,'day','2026-01-02','2026-01-02T00:00:00Z','2026-01-02T06:59:00Z',999,100,'none')`)
+	if verified {
+		duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,adjustment) VALUES (1,'day','2026-01-02','2026-01-02T07:00:00Z','2026-01-02T08:00:00Z',101,'none')`)
+	}
 	duck(`UPDATE market_bar SET bar_time='2026-01-05T02:00:00Z' WHERE instrument_id=1 AND freq='30m'`)
 	duck(`INSERT INTO market_bar (instrument_id,freq,bar_date,bar_time,fetched_at,close,turnover,adjustment) VALUES (1,'30m','2026-01-02','2026-01-02T02:00:00Z','2026-01-02T08:00:00Z',99,42,'none')`)
 	duck(`INSERT INTO market_instrument (id,code,name,kind) VALUES (10,'600519.SH','fixture','stock'),(11,'600000.SH','late','stock')`)
@@ -92,16 +105,13 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 		exec(`INSERT INTO market_special_sync_run(dataset,target_date,status,row_count,finished_at) VALUES (?,'2026-01-05','ok',0,'2026-01-05T08:00:00Z')`, dataset)
 	}
 	exec(`INSERT INTO agent_memory_artifact(id,title,content,scope,status,memory_version,created_at,updated_at,last_verified_at) VALUES (1,'frozen-memory','frozen-memory','market_sector','active',1,'2026-01-02','2026-01-02','2026-01-02')`)
-	var calls, studies atomic.Int32
+	var calls, checks atomic.Int32
+	var nativeMu sync.Mutex
+	var nativeInput, nativeOutput, bound string
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Messages []struct{ Role, Content string }
-			Tools    []struct {
-				Function struct {
-					Name       string
-					Parameters map[string]any
-				}
-			}
+			Messages   []llm.Message
+			Tools      []marketTestTool
 			ToolChoice struct{ Function struct{ Name string } } `json:"tool_choice"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -109,24 +119,11 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
-		if len(req.Tools) > 1 {
-			for _, tool := range req.Tools {
-				if !strings.HasPrefix(tool.Function.Name, "query_") {
-					t.Errorf("research exposed %s", tool.Function.Name)
-				}
-			}
-			if studies.Add(1) == 1 {
-				fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"q1","type":"function","function":{"name":"query_market","arguments":"{\"kind\":\"breadth\"}"}}]}}]}`)
-			} else {
-				fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}`)
-			}
-			return
-		}
 		if len(req.Messages) == 0 || strings.Contains(req.Messages[0].Content, `"close":999`) || !strings.Contains(req.Messages[0].Content, `"close":105`) || !strings.Contains(req.Messages[0].Content, `"comparable":1`) || !strings.Contains(req.Messages[0].Content, `"falling":0`) {
 			t.Error("model saw wrong cutoff")
 		}
-		if !strings.Contains(req.Messages[0].Content, `"refs":["breadth:2026-01-05"]`) {
-			t.Error("shared evidence missing")
+		if !strings.Contains(req.Messages[0].Content, `breadth:2026-01-05`) {
+			t.Error("frozen breadth reference missing")
 		}
 		if calls.Load() == 0 && !strings.Contains(req.Messages[0].Content, "frozen-memory") {
 			t.Error("approved market context lost without optional memory search grant")
@@ -137,6 +134,11 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 		if calls.Load() == 0 && (!strings.Contains(req.Messages[0].Content, `"interval_shanghai":"09:30–10:00"`) || !strings.Contains(req.Messages[0].Content, `"prior_day_same_interval_turnover":42`)) {
 			t.Error("first interval or same-slot turnover missing")
 		}
+		if verified {
+			if replyNativeMarketCheck(w, req.Messages, req.Tools, &calls, &checks, &nativeMu, &nativeInput, &nativeOutput, &bound) {
+				return
+			}
+		}
 		n := calls.Add(1)
 		if n == 2 {
 			// A model that emits prose instead of the requested index must stay on that stage.
@@ -146,10 +148,20 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 		name := "submit_market_commentary"
 		ref := "rotation:industry:" + date
 		var args any = map[string]any{"summary": "按时点解释", "invalidation": "跌破", "findings": []any{map[string]any{"title": "观察", "detail": "证据事实", "evidence_refs": []string{ref}}}}
+		if verified {
+			args.(map[string]any)["summary"] = fmt.Sprint("按时点解释，上证前收经核验为 ", bound)
+		}
 		if n > 2 {
 			code := marketCore[n-3]
 			name = "submit_market_conclusion"
-			if len(req.Tools) != 1 || !strings.Contains(req.Messages[0].Content, "只提交指数 "+code) || !strings.Contains(req.Messages[0].Content, "按时点解释") {
+			scoped := true
+			if len(req.Tools) == 1 {
+				scoped = req.Tools[0].Function.Name == name
+			} else if len(req.Tools) == 0 || req.Tools[0].Function.Name != name || req.ToolChoice.Function.Name != "" {
+				scoped = false
+			}
+			scoped = scoped && strings.Contains(req.Messages[0].Content, "只提交指数 "+code)
+			if !scoped || !strings.Contains(req.Messages[0].Content, "按时点解释") {
 				t.Errorf("missing scoped context for %s", code)
 			}
 			fields := req.Tools[0].Function.Parameters["properties"].(map[string]any)
@@ -167,7 +179,28 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 			}
 			args = item
 		}
-		if len(req.Tools) != 1 || req.Tools[0].Function.Name != name || req.ToolChoice.Function.Name != name {
+		if len(req.Tools) != 1 {
+			if len(req.Tools) == 0 || req.Tools[0].Function.Name != name {
+				t.Errorf("wrong planned tool: %+v, expected %s", req.Tools, name)
+			}
+			if req.ToolChoice.Function.Name != "" {
+				t.Errorf("research turn forced a tool: %+v", req.ToolChoice)
+			}
+			for _, tool := range req.Tools[1:] {
+				switch tool.Function.Name {
+				case "query_market", "query_research", "validate_hypothesis", "query_events", "query_fundamentals", "read_market_bars":
+					if len(tool.Function.Parameters) == 0 {
+						t.Errorf("research tool missing schema: %s", tool.Function.Name)
+					}
+				case "analyze_native", "read_native_result", "verify_research", "discard_research":
+					if len(tool.Function.Parameters) == 0 {
+						t.Errorf("native tool missing schema: %s", tool.Function.Name)
+					}
+				default:
+					t.Errorf("research exposed %s", tool.Function.Name)
+				}
+			}
+		} else if len(req.Tools) != 1 || req.Tools[0].Function.Name != name || req.ToolChoice.Function.Name != name {
 			t.Errorf("wrong forced tool: %+v, expected %s", req.ToolChoice, name)
 		}
 		fmt.Fprintf(w, `{"choices":[{"message":{"tool_calls":[{"id":"call_%d","type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, n, name, marketJSONString(args))
@@ -178,7 +211,8 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	exec(`INSERT INTO job_definition(id,code,name) VALUES (1,'market_postclose_expectation','postclose')`)
 	exec(`INSERT INTO job_run(id,job_id,target_date,status,analysis_at,trigger_kind,attempt_count,formal,side_effect_policy,run_snapshot) VALUES (1,1,?,'running',?,'cron',1,1,'full','{"agents":[{"branch_id":"main","agent_id":1,"agent_version_id":1,"model_id":1,"tools":["market"]}]}')`, date, cutoff)
 	h := NewMarketAnalysisHandlers(s)["market_postclose_expectation"]
-	if md, err := h(ctx, 1, nil); err != nil || !strings.Contains(md, "按时点解释") {
+	md, err := h(ctx, 1, nil)
+	if err != nil || !strings.Contains(md, "按时点解释") {
 		t.Fatalf("run = %q %v", md, err)
 	}
 	var formal, count int
@@ -186,6 +220,9 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	err = s.OLTP.Reader.QueryRowContext(ctx, `SELECT i.formal,i.for_date,json_array_length(m.indices_json) FROM analysis_run_index i JOIN market_analysis_result m ON m.run_id=i.run_id WHERE i.run_id=1`).Scan(&formal, &next, &count)
 	if err != nil || formal != 1 || next != "2026-01-06" || count != 4 || calls.Load() != 6 {
 		t.Fatalf("publish = %d %s %d (%d calls), %v", formal, next, count, calls.Load(), err)
+	}
+	if verified && (!strings.Contains(md, "按时点解释") || !strings.Contains(md, bound)) {
+		t.Fatalf("verified calculation missing from publication: %q", md)
 	}
 	checkPublication := func() {
 		t.Helper()
@@ -204,7 +241,7 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	checkPublication()
 	duck(`UPDATE market_bar SET close=1 WHERE instrument_id=10`)
 	exec(`UPDATE job_run SET attempt_count=2,evidence_replay_only=1 WHERE id=1`)
-	if _, err := h(ctx, 1, nil); err != nil || calls.Load() != 6 || studies.Load() != 2 {
+	if _, err := h(ctx, 1, nil); err != nil || calls.Load() != 6 {
 		t.Fatalf("receipt replay called model or failed: %d %v", calls.Load(), err)
 	}
 	checkPublication()
@@ -212,6 +249,80 @@ func TestMarketAnalysisPublishesFrozenReceipts(t *testing.T) {
 	if _, err := h(ctx, 1, nil); err == nil || calls.Load() != 6 {
 		t.Fatal("corrupt research part accepted or model invoked")
 	}
+	if (!verified && checks.Load() != 0) || (verified && checks.Load() != 3) {
+		t.Fatalf("native verification = %d calls", checks.Load())
+	}
+}
+
+type marketTestTool struct {
+	Function struct {
+		Name       string
+		Parameters map[string]any
+	}
+}
+
+func replyNativeMarketCheck(w http.ResponseWriter, messages []llm.Message, _ []marketTestTool, calls, checks *atomic.Int32, mu *sync.Mutex, input, output, bound *string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	name, args := "", ""
+	turn := checks.Load()
+	if calls.Load() == 0 {
+		switch turn {
+		case 0:
+			name, args = "read_market_bars", `{"codes":["000001.SH"],"days":1}`
+		case 1, 2, 3:
+			last := messages[len(messages)-1]
+			if last.Role != "tool" || last.ToolCallID != fmt.Sprintf("native_%d", turn-1) {
+				http.Error(w, "missing tool response", http.StatusBadRequest)
+				return true
+			}
+			if turn == 1 {
+				var rows struct {
+					Tables []struct {
+						Handle string `json:"handle"`
+						Rows   int    `json:"rows"`
+					} `json:"native_tables"`
+				}
+				if json.Unmarshal([]byte(last.Content), &rows) != nil || len(rows.Tables) != 1 || rows.Tables[0].Rows != 1 || !strings.HasPrefix(rows.Tables[0].Handle, "n_") {
+					http.Error(w, "missing frozen source row", http.StatusBadRequest)
+					return true
+				}
+				*input = rows.Tables[0].Handle
+				name, args = "analyze_native", marketJSONString(map[string]any{"inputs": []any{map[string]string{"name": "bars", "handle": *input}}, "sql": "SELECT close FROM bars", "purpose": "核对上证前收"})
+			} else {
+				var result struct {
+					Handle   string `json:"handle"`
+					Rows     int    `json:"rows"`
+					Bound    string `json:"bound_statement"`
+					Replayed int    `json:"replayed"`
+				}
+				if json.Unmarshal([]byte(last.Content), &result) != nil {
+					http.Error(w, "invalid native response", http.StatusBadRequest)
+					return true
+				}
+				if turn == 2 {
+					if result.Rows != 1 || result.Handle == "" || result.Handle == *input {
+						http.Error(w, "native computation failed", http.StatusBadRequest)
+						return true
+					}
+					*output = result.Handle
+					name, args = "verify_research", marketJSONString(map[string]any{"statement": "冻结上证前收 {{1}}", "evidence": []any{map[string]any{"handle": *output, "row": 0, "col": "close", "value": "101"}}})
+				} else {
+					if result.Replayed < 1 || !strings.Contains(result.Bound, "101") {
+						http.Error(w, "native verification failed", http.StatusBadRequest)
+						return true
+					}
+					*bound = result.Bound
+				}
+			}
+		}
+	}
+	if name == "" {
+		return false
+	}
+	fmt.Fprintf(w, `{"choices":[{"message":{"tool_calls":[{"id":"native_%d","type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, turn, name, args)
+	checks.Add(1)
+	return true
 }
 
 func TestPostclosePathConsistency(t *testing.T) {

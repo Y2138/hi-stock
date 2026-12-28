@@ -19,6 +19,7 @@ type marketResult struct {
 }
 
 type marketCommentary struct {
+	Recomputed   []string        `json:"recomputed,omitempty"`
 	Summary      string          `json:"summary"`
 	Findings     []marketFinding `json:"findings"`
 	Invalidation string          `json:"invalidation"`
@@ -38,6 +39,8 @@ type closeForecast struct {
 }
 
 type marketConclusion struct {
+	Impact       *caseImpact      `json:"case_impact,omitempty"`
+	Recomputed   []string         `json:"recomputed,omitempty"`
 	Forecast     *closeForecast   `json:"close_forecast,omitempty"`
 	IndexCode    string           `json:"index_code"`
 	TrendSummary string           `json:"trend_summary"`
@@ -113,6 +116,7 @@ func (c *marketConclusion) validatePostclosePath() error {
 }
 
 type marketRecap struct {
+	Recomputed       []string                `json:"recomputed,omitempty"`
 	MemoryReview     []memoryReview          `json:"memory_review,omitempty"`
 	Rationale        string                  `json:"rationale"`
 	Deviations       []string                `json:"deviations"`
@@ -387,6 +391,7 @@ func conclusionSpec(kind string) map[string]any {
 	judgement := marketObject(map[string]any{"outlook": s, "action": s, "risk": s, "drivers": ss, "levels": marketArray(level)}, "outlook", "action", "risk", "drivers", "levels")
 	fields := map[string]any{"index_code": marketEnum(marketCore...), "trend_summary": s, "judgement": judgement, "facts_refs": ss, "evidence_refs": ss, "scenarios": marketArray(scenario)}
 	required := []string{"index_code", "trend_summary", "facts_refs", "scenarios"}
+	fields["case_impact"] = impactSpec()
 	num := marketJSONType("number")
 	fields["close_forecast"] = marketObject(map[string]any{"point_pct": num, "low_pct": num, "high_pct": num, "up_probability_pct": num}, "point_pct", "low_pct", "high_pct", "up_probability_pct")
 	if kind == "preopen" {

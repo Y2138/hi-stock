@@ -185,6 +185,9 @@ func publishMarketResult(ctx context.Context, s *storage.Store, r marketRun, f m
 			}
 			if result.Recap != nil {
 				envelope["deviations"], envelope["rationale"] = result.Recap.Deviations, result.Recap.Rationale
+				if len(result.Recap.Recomputed) > 0 {
+					envelope["recomputed"] = result.Recap.Recomputed
+				}
 				envelope["memory_candidates"] = candidates
 				if len(result.Recap.MemoryReview) > 0 {
 					envelope["memory_review"] = result.Recap.MemoryReview

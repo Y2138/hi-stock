@@ -10,15 +10,10 @@ import (
 	"hi-stock/backend/internal/llm"
 )
 
-func marketProjections(f marketFacts) []llm.RegisteredTool {
-	return []llm.RegisteredTool{
-		marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动。", []string{"history", "intervals", "breadth", "rotation"}, func(kind, code string) researchAnswer {
-			return projectMarket(f, kind, code)
-		}),
-		marketResearchTool(f, "query_research", "forecasts 按指数核对正式预测，变化为盘前减盘后（百分点），可选指数 code。recaps 查近期复盘，memory 查有效经验。仅作研究背景，不作行情。", []string{"forecasts", "recaps", "memory"}, func(kind, code string) researchAnswer {
-			return projectResearch(f, kind, code)
-		}),
-	}
+func marketProjection(f marketFacts) llm.RegisteredTool {
+	return marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动。", []string{"history", "intervals", "breadth", "rotation"}, func(kind, code string) researchAnswer {
+		return projectMarket(f, kind, code)
+	})
 }
 
 func projectMarket(f marketFacts, kind, code string) researchAnswer {

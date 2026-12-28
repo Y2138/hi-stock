@@ -71,6 +71,7 @@ type LoopOptions struct {
 	RequiredSubmission string
 	SubmissionComplete func() bool               // Optional completion predicate for multi-stage submissions.
 	PlanSubmission     func() (ToolSpec, string) // Next incomplete stage and its scoped prompt.
+	PlanResearchTools  []string                  // Optional registered non-submission tools co-exposed with the planned submission.
 	BeforeModel        func(context.Context) (release func(), err error)
 	Invoke             func(context.Context, RegisteredTool, json.RawMessage) (any, error)
 }
@@ -98,6 +99,18 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 	if opts.RequiredSubmission != "" && handlers[opts.RequiredSubmission].Handler == nil {
 		return nil, fmt.Errorf("required submission tool is not registered")
 	}
+	planResearchTools := make(map[string]RegisteredTool, len(opts.PlanResearchTools))
+	for _, name := range opts.PlanResearchTools {
+		tool, registered := handlers[name]
+		if _, duplicate := planResearchTools[name]; !registered || name == "" || tool.Handler == nil ||
+			(tool.Kind != "" && tool.Kind != ToolKindEvidence && tool.Kind != ToolKindAction) || name == opts.RequiredSubmission || duplicate {
+			return nil, fmt.Errorf("planned research tool %q is not an allowed registered non-submission tool", name)
+		}
+		planResearchTools[name] = tool
+	}
+	if len(opts.PlanResearchTools) > 0 && opts.PlanSubmission == nil {
+		return nil, fmt.Errorf("planned research tools require a planned submission")
+	}
 
 	messages := make([]Message, 0, 16)
 	if systemPrompt != "" {
@@ -107,6 +120,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 
 	result := &LoopResult{}
 	var lastFeedback string
+	resetPlanStage := true
 	consecutiveFail := map[string]int{}
 	tripped := map[string]bool{}
 	for step := 1; step <= maxSteps; step++ {
@@ -116,17 +130,37 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 		t0 := time.Now()
 		turnSpecs := specs
 		required := opts.RequiredSubmission
+		researchAllowed := false
 		if opts.PlanSubmission != nil {
 			spec, prompt := opts.PlanSubmission()
 			if handlers[spec.Name].Handler == nil {
 				return result, fmt.Errorf("planned submission tool is not registered")
 			}
 			required, turnSpecs = spec.Name, []ToolSpec{spec}
-			messages = messages[:0]
-			if systemPrompt != "" {
-				messages = append(messages, Message{Role: "system", Content: systemPrompt})
+			research := len(opts.PlanResearchTools) > 0
+			if !research || resetPlanStage {
+				messages = messages[:0]
+				if systemPrompt != "" {
+					messages = append(messages, Message{Role: "system", Content: systemPrompt})
+				}
+				messages = append(messages, Message{Role: "user", Content: prompt + lastFeedback})
 			}
-			messages = append(messages, Message{Role: "user", Content: prompt + lastFeedback})
+			resetPlanStage = false
+			researchAllowed = research && !resetPlanStage && step != maxSteps && required != ""
+			if researchAllowed {
+				for _, tool := range tools {
+					research, allowed := planResearchTools[tool.Spec.Name]
+					if allowed && research.Handler != nil && tool.Spec.Name != spec.Name {
+						turnSpecs = append(turnSpecs, tool.Spec)
+					}
+				}
+			}
+			if step == maxSteps {
+				turnSpecs = turnSpecs[:1]
+			}
+			if step > 2 {
+				compactStaleToolMessages(messages, 2)
+			}
 		} else if required != "" && step == maxSteps {
 			turnSpecs = []ToolSpec{handlers[required].Spec}
 			messages = append(messages, Message{Role: "user", Content: "现在仅能调用指定的提交工具。请用已有证据完成结构化提交，明确写出缺项。"})
@@ -203,9 +237,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				return result, nil
 			}
 			lastFeedback = "\n上一轮未收到有效调用。直接提交，不输出分析正文。"
-			if opts.PlanSubmission == nil {
-				messages = append(messages, Message{Role: "assistant", Content: resp.Content})
-			}
+			messages = append(messages, Message{Role: "assistant", Content: resp.Content})
 			messages = append(messages, Message{Role: "user", Content: "尚未收到有效提交，请调用 " + required})
 			continue
 		}
@@ -229,10 +261,11 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			var out any
 			var callErr error
 			args := json.RawMessage(tc.Arguments)
+			_, isResearch := planResearchTools[tc.Name]
 			switch {
 			case tripped[tc.Name] && tc.Name != required:
 				callErr = fmt.Errorf("TOOL_CIRCUIT_OPEN: tool %s tripped after repeated failures", tc.Name)
-			case !ok || tool.Handler == nil || ((opts.PlanSubmission != nil || step == maxSteps) && required != "" && tc.Name != required):
+			case !ok || tool.Handler == nil || ((opts.PlanSubmission != nil || step == maxSteps) && required != "" && tc.Name != required && !(researchAllowed && isResearch)):
 				callErr = fmt.Errorf("tool unavailable")
 			case len(args) > 65536 || !json.Valid(args) || !strings.HasPrefix(strings.TrimSpace(string(args)), "{"):
 				callErr = fmt.Errorf("tool arguments must be a JSON object within 64 KiB")
@@ -250,7 +283,9 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 					}
 				}
 				out = env
-				lastFeedback = "\n上一轮提交失败：" + callErr.Error() + "。请修正并直接提交。"
+				if tc.Name == required {
+					lastFeedback = "\n上一轮提交失败：" + callErr.Error() + "。请修正并直接提交。"
+				}
 			} else {
 				consecutiveFail[tc.Name] = 0
 			}
@@ -266,8 +301,8 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				return result, nil
 			}
 			messages = append(messages, Message{Role: "tool", ToolCallID: tc.ID, Content: string(payload)})
-			if callErr == nil && opts.PlanSubmission != nil {
-				// Once the planned receipt exists, the next turn targets the next missing stage.
+			if callErr == nil && !resetPlanStage && opts.PlanSubmission != nil && tc.Name == required {
+				resetPlanStage = true
 				break
 			}
 		}

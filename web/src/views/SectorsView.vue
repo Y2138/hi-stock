@@ -44,6 +44,8 @@ interface SnapshotSummary {
   complete: boolean; digest: string; gaps: string[]; parts: SnapshotPart[];
 }
 interface Candidate {
+  case_impact?: import('../utils/market-report').CaseImpact | null;
+  recomputed?: string[];
   instrument_code: string; board_code: string | null; name: string | null;
   reason: string | null; counter_evidence: string[]; evidence_refs: string[];
   indicators: Array<{ name?: string; value?: unknown; unit?: string | null }>;
@@ -52,6 +54,7 @@ interface Candidate {
 }
 interface SectorBoard { board_code: string; name: string | null; reason: string; evidence_refs: string[] }
 interface BranchView {
+  opinions?: import('../utils/sector-overview').SectorOpinion[];
   branch_id: string; agent_id: string; agent_name: string | null; version_no: number;
   status: string; error: string | null; completed: boolean; empty_reason: string | null;
   boards: SectorBoard[]; candidates: Candidate[];
@@ -628,7 +631,7 @@ onUnmounted(() => {
   <div class="page">
     <section class="card">
       <div class="card-head">
-        <h1 class="page-title">板块分析</h1>
+        <h1 class="page-title">机会发现</h1>
         <div class="head-actions">
           <SectorLimits :can-write="canWrite" />
           <UiDatePicker :model-value="date" aria-label="分析日期" @update:model-value="(day) => { lockedRun = null; void router.replace({ query: { date: day } }).then(() => loadDate(day, { ignoreRouteRun: true })); }" />
@@ -718,9 +721,9 @@ onUnmounted(() => {
 
         <template v-else-if="detail">
           <SectorShortlist v-if="detail.review" :key="'review'+runId" :review="detail.review" :branches="detail.branches" :applies="detail.for_date??''" :run="runId" />
-          <button v-if="detail.review && published" class="btn small" type="button" :aria-expanded="expandedRun===runId" @click="expandedRun=expandedRun===runId?'':runId">{{expandedRun===runId?'收起全部分支 ↑':'展开全部分支、候选与入池记录 ↓'}}</button>
-          <div v-show="!detail.review || !published || expandedRun===runId">
           <SectorOverview v-if="detail.branches.some(b=>b.completed)" :key="runId" :branches="detail.branches" :run="runId" :applies="detail.for_date??''" :produced="detail.run.target_date" :live="inProgress" @source="goToSource" />
+          <button v-if="detail.review && published" class="btn small" type="button" :aria-expanded="expandedRun===runId" @click="expandedRun=expandedRun===runId?'':runId">{{expandedRun===runId?'收起各派原文 ↑':'查看各派原文与入池记录 ↓'}}</button>
+          <div v-show="!detail.review || !published || expandedRun===runId">
           <div v-if="detail.branches.length" ref="original" class="original" tabindex="-1"><h2>各派研判</h2><span class="muted">选择派别查看原始理由、介入条件与入池状态</span></div>
           <div class="branches" role="group" aria-label="研究派别">
             <button v-for="b in detail.branches || []" :key="b.branch_id" type="button" class="btn small branch-tab"
@@ -755,6 +758,13 @@ onUnmounted(() => {
               <p v-for="board in branch.boards" :key="board.board_code" class="inline-hint">
                 <button type="button" class="link-code" @click="open(board.board_code, board.name, 'board')">{{ boardLabel(board.board_code) }}</button>
                 <span class="muted"> · {{ namedText(board.reason) }}</span>
+              </p>
+            </details>
+            <details v-if="branch.completed && branch.opinions?.length" class="boards" :key="'opinions:'+runId+':'+branch.branch_id">
+              <summary>未提名意见 · {{ branch.opinions.length }} 只</summary>
+              <p v-for="opinion in branch.opinions" :key="opinion.code" class="inline-hint">
+                <strong class="num">{{ opinion.code }}</strong> · {{ boardLabel(opinion.board_code) }} ·
+                {{ opinion.decision === 'oppose' ? '反对当前介入' : '证据不足' }}：{{ namedText(opinion.reason) }}
               </p>
             </details>
             <div v-if="branch.candidates?.length" class="table-wrap">
@@ -798,7 +808,8 @@ onUnmounted(() => {
                       <td class="col-reason" data-label="介入条件"><strong>{{namedText(candidate.entry?.condition||'未记录介入条件')}}</strong>
                         <details :key="runId+branch.branch_id+candidate.instrument_code" class="logic"><summary>入选理由、反证和指标</summary>
                           <p>{{namedText(candidate.reason||'未记录理由')}}</p>
-                          <p v-for="r in candidate.counter_evidence" :key="r">反证 · {{namedText(r)}}</p>
+                          <p v-for="r in candidate.counter_evidence" :key="r">本派反证 · {{namedText(r)}}</p>
+                          <p v-if="!candidate.counter_evidence?.length" class="muted">本派未记录反证，不代表没有风险。</p>
                           <div v-for="(m,i) in candidate.indicators" :key="i" class="num">{{m.name}} · {{m.value??'—'}} {{m.unit}}</div>
                         </details>
                         <small v-if="candidate.entry?.target_evidence && candidate.entry.target_price" class="quote-check">
@@ -888,7 +899,7 @@ onUnmounted(() => {
                     <h4>入选理由与风险</h4>
                     <p class="inline-hint"><strong>入选理由：</strong>{{ namedText(verify.candidate.reason ?? "") || "本次未记录" }}</p>
                     <p v-if="verify.candidate.counter_evidence?.length" class="inline-hint">
-                      <strong>反证：</strong>{{ namedText(verify.candidate.counter_evidence.join("；")) }}
+                      <strong>提名派反证：</strong>{{ namedText(verify.candidate.counter_evidence.join("；")) }}
                     </p>
                     <p v-if="verify.candidate.invalidation" class="inline-hint"><strong>失效条件：</strong>{{ namedText(verify.candidate.invalidation) }}</p>
                     <ul v-if="verify.candidate.indicators?.length" class="list">

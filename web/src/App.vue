@@ -22,6 +22,7 @@ const groups = [
     title: "工作区",
     items: [
       { to: "/", label: "首页驾驶舱" },
+      { to: "/research", label: "自主研究" },
       { to: "/expectation", label: "大盘结论" },
       { to: "/sectors", label: "板块分析" },
       { to: "/value", label: "价值研究" },

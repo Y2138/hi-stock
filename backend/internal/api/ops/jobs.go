@@ -1154,7 +1154,7 @@ func (a *API) allJobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	rows, err := a.store.OLTP.Reader.QueryContext(context.Background(),
 		`SELECT r.id, d.name, d.code, r.status, r.target_date, r.trigger_kind,
-		        r.started_at, r.scheduled_for, r.created_at, r.run_snapshot
+		        r.started_at, r.scheduled_for, r.created_at, r.run_snapshot,coalesce(r.scope_key,'')
 		   FROM job_run r JOIN job_definition d ON d.id = r.job_id
 		  WHERE `+strings.Join(where, " AND ")+`
 		  ORDER BY r.id DESC`, args...,
@@ -1170,8 +1170,12 @@ func (a *API) allJobRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 		var status, targetDate sql.NullString
 		var triggerKind sql.NullString
 		var startedAt, scheduledFor, createdAt, runSnapshot sql.NullString
-		if err := rows.Scan(&id, &taskName, &taskCode, &status, &targetDate, &triggerKind, &startedAt, &scheduledFor, &createdAt, &runSnapshot); err != nil {
+		var scope string
+		if err := rows.Scan(&id, &taskName, &taskCode, &status, &targetDate, &triggerKind, &startedAt, &scheduledFor, &createdAt, &runSnapshot, &scope); err != nil {
 			return nil, err
+		}
+		if scheduler.IsResearchShadow(scope) {
+			taskName.String = "影子研究 · " + map[string]string{"trend_shadow": "趋势波段", "market_shadow": "大盘研判", "chip_shadow": "筹码短线", "relay_shadow": "情绪接力"}[scope]
 		}
 		snapshot, err := a.resolveJSON(runSnapshot, map[string]any{})
 		if err != nil {
@@ -1753,7 +1757,7 @@ func (a *API) latestDataRunSummary(ctx context.Context, jobCode string) (any, er
 func (a *API) latestRunSummary(ctx context.Context, jobID int64) (any, error) {
 	rows, err := a.store.OLTP.Reader.QueryContext(ctx,
 		`SELECT id, target_date, status, attempt_count, scheduled_for, started_at, finished_at, data_gaps, run_snapshot
-		   FROM job_run WHERE job_id = ? ORDER BY created_at DESC, id DESC`, jobID,
+		   FROM job_run WHERE job_id = ? AND COALESCE(scope_key,'') NOT IN ('trend_shadow','market_shadow','chip_shadow','relay_shadow') ORDER BY created_at DESC, id DESC`, jobID,
 	)
 	if err != nil {
 		return nil, err
@@ -1796,7 +1800,7 @@ func (a *API) listJobRuns(ctx context.Context, definition *jobDefinition, limit 
 		        log, started_at, finished_at, created_at, run_snapshot,
 		        (scope_key = 'global' AND account_id IS NULL AND status IN ('missed','failed','partial')) AS can_backfill
 		   FROM job_run
-		  WHERE job_id = ? AND (? = '' OR target_date = ?)
+		  WHERE job_id = ? AND (? = '' OR target_date = ?) AND COALESCE(scope_key,'') NOT IN ('trend_shadow','market_shadow','chip_shadow','relay_shadow')
 		  ORDER BY COALESCE(started_at, scheduled_for, created_at) DESC, id DESC`,
 		definition.ID, targetDate, targetDate,
 	)

@@ -47,6 +47,7 @@ SELECT
   OR EXISTS(
     SELECT 1 FROM job_run r JOIN job_definition d ON d.id = r.job_id
      WHERE d.code = ?1 AND d.job_type != 'datasource'
+       AND coalesce(r.scope_key,'') NOT IN ('market_shadow','trend_shadow','chip_shadow','relay_shadow')
        AND r.target_date BETWEEN date(?2, ?3) AND ?2 AND r.status IN ('success', 'partial')
        AND CASE WHEN json_valid(r.run_snapshot)
          THEN COALESCE(json_extract(r.run_snapshot, '$.simulation'), 0) NOT IN (1, 'true')

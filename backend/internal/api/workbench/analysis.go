@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/research"
+	"hi-stock/backend/internal/scheduler"
 )
 
 func parseAnalysisDomain(raw string) (string, error) {
@@ -45,11 +47,69 @@ func (w *Workbench) analysisTrigger(_ http.ResponseWriter, r *http.Request) (int
 		TargetDate   string `json:"target_date"`
 		ScopeKey     string `json:"scope_key"`
 		ForceRefresh bool   `json:"force_refresh"`
+		Question     string `json:"question"`
+		Source       int64  `json:"source_run"`
 	}
 	if err := httpserver.ReadJSON(r, &body); err != nil {
 		return 0, nil, err
 	}
 	mode := strings.TrimSpace(body.Mode)
+	if mode == "intraday_shadow" || scheduler.IsResearchShadow(mode) {
+		key := mode
+		if key == "intraday_shadow" {
+			key = "market_shadow"
+		}
+		if !research.ShadowModes()[key] {
+			return 0, nil, httpserver.BadRequest("当前方向已暂停新影子委托，可继续回看历史记录")
+		}
+	}
+	if mode == "intraday_shadow" {
+		if domain != "market" || body.Source <= 0 || body.Question != "" || body.TargetDate != "" || body.ScopeKey != "" || body.ForceRefresh {
+			return 0, nil, httpserver.BadRequest("盘中重判仅接受原运行号")
+		}
+		pair, _, err := research.ReassessmentInputs(r.Context(), w.store, body.Source, w.now())
+		if err != nil {
+			return 0, nil, httpserver.BadRequest(research.ErrNoPair.Error())
+		}
+		result, called, err := w.callTrigger(r.Context(), "analysis.trigger", map[string]any{"domain": "market", "mode": "market_shadow", "session_phase": "intraday", "target_date": pair.Day, "scope_key": "market_shadow", "simulation": true, "source_run": strconvFormat(body.Source), "question": "依据前后两个冻结时点，独立判断上证综指收盘预期是否需要调整。"})
+		if err != nil {
+			return 0, nil, err
+		}
+		if !called {
+			return 0, nil, httpserver.BadRequest("影子执行器未配置")
+		}
+		return http.StatusAccepted, result, nil
+	}
+	if scheduler.IsResearchShadow(mode) {
+		question := strings.TrimSpace(body.Question)
+		if body.Source < 0 {
+			return 0, nil, httpserver.BadRequest("冻结来源编号无效")
+		}
+		if (mode != "market_shadow" && domain != "sector") || (mode == "market_shadow" && domain != "market") || body.ScopeKey != "" || body.ForceRefresh || body.TargetDate != "" || question == "" || len(question) > 1800 {
+			return 0, nil, httpserver.BadRequest("影子委托须匹配研究域，仅接受当日问题，不指定范围、日期或刷新")
+		}
+		day := beijingDate(w.now())
+		params := map[string]any{"domain": domain, "mode": mode, "session_phase": "postclose", "scope_key": mode, "question": question, "simulation": true}
+		if body.Source > 0 {
+			s, err := research.FrozenSource(r.Context(), w.store, body.Source, mode)
+			if err != nil {
+				return 0, nil, httpserver.BadRequest(research.ErrFrozenSource.Error())
+			}
+			params["frozen_parent"] = strconvFormat(body.Source)
+			day = beijingDate(s.Scope.At)
+		} else if err := w.validateMarketTrigger(r.Context(), w.now(), day, false); err != nil {
+			return 0, nil, err
+		}
+		params["target_date"] = day
+		result, called, err := w.callTrigger(r.Context(), "analysis.trigger", params)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !called {
+			return 0, nil, httpserver.BadRequest("影子执行器未配置")
+		}
+		return http.StatusAccepted, result, nil
+	}
 	if mode != "intraday" && mode != "postclose_rerun" {
 		return 0, nil, httpserver.BadRequest("mode 必须是 intraday 或 postclose_rerun")
 	}
@@ -1059,8 +1119,12 @@ func (w *Workbench) readAnalysisSectorBranches(
 		var boards []map[string]any
 		var candidates []map[string]any
 		var submissionID, versionNo, emptyReason any
+		var opinions []any
 		for _, submission := range submissions {
 			content := asMap(submission["content"])
+			if rows := asSlice(content["opinions"]); len(rows) > 0 {
+				opinions = rows
+			}
 			if submission["stage"] == "sector_complete" {
 				emptyReason = content["empty_reason"]
 			}
@@ -1088,7 +1152,9 @@ func (w *Workbench) readAnalysisSectorBranches(
 					"board_code":         nilIfEmpty(asString(candidate["board_code"])),
 					"name":               nil,
 					"reason":             nilIfEmpty(asString(candidate["reason"])),
-					"counter_evidence":   defaultEmptySlice(candidate["counter_evidence"]),
+					"recomputed":         defaultEmptySlice(candidate["recomputed"]),
+					"case_impact":        candidate["case_impact"],
+					"counter_evidence":   sectorCounterLabels(candidate["counter_evidence"]),
 					"evidence_refs":      defaultEmptySlice(candidate["evidence_refs"]),
 					"indicators":         defaultEmptySlice(candidate["indicators"]),
 					"entry":              entry,
@@ -1124,12 +1190,16 @@ func (w *Workbench) readAnalysisSectorBranches(
 			candidate["branch_id"] = branchID
 			allCandidates = append(allCandidates, candidate)
 		}
+		if !completed || !published {
+			opinions = nil
+		}
 		branches = append(branches, map[string]any{
 			"branch_id": branchID, "agent_id": asString(agent["agent_id"]),
 			"agent_name": nilIfEmpty(agentNames[asString(agent["agent_id"])]), "version_no": asInt(agent["version_no"]),
 			"status": status, "error": nil, "completed": completed,
 			"empty_reason": emptyReason, "read_only": evidenceOnly,
-			"boards": defaultEmptySlice(boards), "candidates": defaultEmptySlice(candidates),
+			"opinions": defaultEmptySlice(opinions),
+			"boards":   defaultEmptySlice(boards), "candidates": defaultEmptySlice(candidates),
 		})
 	}
 	if branches == nil {
@@ -1305,6 +1375,28 @@ func evidenceFromCandidate(candidate map[string]any, provenance string) string {
 			firstNonEmpty(asString(entry["invalidation"]), "—")))
 	}
 	return strings.Join(parts, "；")
+}
+
+// Keep the existing string-list response for historical and current reports.
+func sectorCounterLabels(value any) []string {
+	labels := []string{}
+	for _, item := range asSlice(value) {
+		if legacy, ok := item.(string); ok {
+			if strings.TrimSpace(legacy) != "" {
+				labels = append(labels, legacy)
+			}
+			continue
+		}
+		row := asMap(item)
+		text, _ := row["text"].(string)
+		ref, _ := row["evidence_ref"].(string)
+		kind, _, _ := strings.Cut(ref, ":")
+		source := map[string]string{"quote": "盘中行情", "market_bar": "日线行情", "fundamental_snapshot": "财报", "valuation_snapshot": "估值", "disclosure": "公告", "research_news": "消息"}[kind]
+		if source != "" && strings.TrimSpace(text) != "" {
+			labels = append(labels, source+" · "+text)
+		}
+	}
+	return labels
 }
 
 func defaultEmptySlice(value any) any {

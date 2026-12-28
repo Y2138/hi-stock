@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,33 @@ import (
 	"testing"
 	"time"
 )
+
+func TestValueFilingWindow(t *testing.T) {
+	ctx := t.Context()
+	s := maintenanceTestStore(t)
+	at := time.Date(2026, 12, 23, 16, 0, 0, 0, marketTZ)
+	w := &filingWindow{ReportPeriod: "2026-12-31", ForDate: "2027-04-30"}
+	b := sectorIdentity{Agent: 2, Tools: []string{"financial"}}
+	save := func(b sectorIdentity, role string) error {
+		return s.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
+			return registerValueFilings(ctx, tx, 19, b, []map[string]any{{"role": role, "code": "600001.SH", "filing": w}, {"role": "watch", "code": "600002.SH", "review_on": "2027-03-01"}}, at)
+		})
+	}
+	if save(sectorIdentity{}, "watch") == nil || save(b, "compare") == nil {
+		t.Fatal("unapproved scope")
+	}
+	if err := save(b, "watch"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.OLTP.Reader.QueryRow(`SELECT count(*) FROM research_claim WHERE domain='disclosure_shadow'`).Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	w.ReportPeriod = "2026-09-30"
+	if _, err := w.claim("600001.SH", at); err == nil {
+		t.Fatal("past report")
+	}
+}
 
 func TestValueBranchMixedReceiptsAndReplay(t *testing.T) {
 	ctx := t.Context()
@@ -24,7 +53,37 @@ func TestValueBranchMixedReceiptsAndReplay(t *testing.T) {
 			}
 		}
 		tool, args := valueSubmit, conclusions
-		switch calls.Add(1) {
+		n := calls.Add(1)
+		var req struct {
+			Tools []struct {
+				Function struct {
+					Name       string
+					Parameters struct{ Properties map[string]any }
+				}
+			}
+			Choice any `json:"tool_choice"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Error(err)
+		}
+		field := "conclusions"
+		if n == 1 {
+			field = "shortlist"
+		} else if n >= 5 {
+			field = "summary"
+		}
+		if field != "conclusions" && (len(req.Tools) != 1 || req.Choice == nil) {
+			t.Error("receipt stage is not forced")
+		}
+		for _, tool := range req.Tools {
+			if tool.Function.Name == valueSubmit {
+				props := tool.Function.Parameters.Properties
+				if len(props) != 2 || props[field] == nil {
+					t.Error("schema leaked unrelated stage", props)
+				}
+			}
+		}
+		switch n {
 		case 1:
 			args = `{"stage":"shortlist","shortlist":[{"code":"600001.SH","reason":"甲","comparison":"乙","gap":"年报"},{"code":"600002.SH","reason":"乙","comparison":"甲","gap":"年报"}]}`
 		case 2:
@@ -39,6 +98,15 @@ func TestValueBranchMixedReceiptsAndReplay(t *testing.T) {
 				t.Error("cross-company ref accepted")
 			}
 		case 5:
+			args = `{"stage":"complete","summary":"重交","shortlist":[]}`
+		case 6:
+			if !strings.Contains(string(raw), "SUBMISSION_REJECTED") {
+				t.Error("accepted conflicting receipt")
+			}
+			args = `{"stage":"complete","summary":""}`
+		case 7:
+			args = `{"stage":"complete","summary":" "}`
+		case 8:
 			args = `{"stage":"complete","summary":"甲待验证，乙受阻"}`
 		default:
 			t.Error("unexpected call")
@@ -68,14 +136,18 @@ func TestValueBranchMixedReceiptsAndReplay(t *testing.T) {
 		t.Fatal("unplanned formal run")
 	}
 	run.Trigger, run.Phase = "cron", "intraday"
+	out, err := executeValueBranch(ctx, store, run, b, "价值二-企业质量派", discovery)
+	if err == nil || !strings.Contains(err.Error(), "VALUE_COMPLETE_MISSING: complete") || out["status"] != "failed" || out["verified_count"] != 1 || calls.Load() != 7 {
+		t.Fatal(err, out, calls.Load())
+	}
 	for range 2 {
 		out, err := executeValueBranch(ctx, store, run, b, "价值二-企业质量派", discovery)
-		if err != nil || out["verified_count"] != 1 || out["checked_count"] != 2 || out["counts"].(map[string]int)["blocked"] != 1 || calls.Load() != 5 {
+		if err != nil || out["verified_count"] != 1 || out["checked_count"] != 2 || out["counts"].(map[string]int)["blocked"] != 1 || calls.Load() != 8 {
 			t.Fatal(err, out, calls.Load())
 		}
 	}
 	b.Version++
-	if _, err := executeValueBranch(ctx, store, run, b, "价值二-企业质量派", discovery); err == nil || calls.Load() != 5 {
+	if _, err := executeValueBranch(ctx, store, run, b, "价值二-企业质量派", discovery); err == nil || calls.Load() != 8 {
 		t.Fatal("version mismatch")
 	}
 }

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,12 +238,19 @@ func NewValueResearchHandler(s *storage.Store) scheduler.JobHandler {
 			var payload string
 			payload, saveErr = valueJSON(s, results)
 			if saveErr == nil {
-				res, saveErr = s.OLTP.Exec(ctx, `UPDATE job_run SET artifacts=? WHERE id=? AND status='running' AND attempt_count=1`, payload, id)
-				if saveErr == nil {
-					if n, _ := res.RowsAffected(); n != 1 {
-						saveErr = errors.New("价值研究已终止")
+				saveErr = s.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
+					res, err := tx.ExecContext(ctx, `UPDATE job_run SET artifacts=? WHERE id=? AND status='running' AND attempt_count=1`, payload, id)
+					if err != nil {
+						return err
 					}
-				}
+					if n, _ := res.RowsAffected(); n != 1 {
+						return errors.New("价值研究已终止")
+					}
+					if item["status"] != "completed" {
+						return nil
+					}
+					return registerValueFilings(ctx, tx, id, members[keys[f.index]], findings, time.Now().UTC())
+				})
 			}
 			if saveErr != nil {
 				cancel()
@@ -256,6 +264,35 @@ func NewValueResearchHandler(s *storage.Store) scheduler.JobHandler {
 		}
 		return valueReport(results)
 	}
+}
+
+// Only explicit windows in a completed, authorized branch are tracked. The
+// text of next_check and review_on never supply a predicted disclosure date.
+func registerValueFilings(ctx context.Context, tx *sql.Tx, id int64, b sectorIdentity, findings []map[string]any, at time.Time) error {
+	for _, f := range findings {
+		w, _ := f["filing"].(*filingWindow)
+		if w == nil {
+			continue
+		}
+		if f["role"] != "watch" || !slices.Contains(b.Tools, "financial") {
+			return errors.New("VALUE_FILING_NOT_AUTHORIZED")
+		}
+		code, _ := f["code"].(string)
+		c, err := w.claim(code, at)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("filing:%d:%d:%s:%s", id, b.Agent, code, c.ReportPeriod)
+		_, err = tx.ExecContext(ctx, `INSERT INTO research_claim(claim_id,run_id,domain,for_date,published_at,body) VALUES(?,?,'disclosure_shadow',?,?,?)`, key, id, c.ForDate, at.Format(time.RFC3339Nano), string(raw))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func valueJSON(s *storage.Store, v any) (string, error) {

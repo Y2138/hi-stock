@@ -4,6 +4,7 @@
 // 手动分析与下方正式归档分开，不触发正式发布和邮件。
 import { computed, onMounted, ref } from "vue";
 import ManualResearchPanel from "../components/ManualResearchPanel.vue";
+import TopicComparison from "../components/TopicComparison.vue";
 import { useRoute, useRouter } from "vue-router";
 import { apiClient } from "../api/client";
 import SideDrawer from "../components/SideDrawer.vue";
@@ -772,6 +773,7 @@ function openDrawerRun(): void {
       </template>
 
       <div class="hs-tiers">
+        <TopicComparison :topic="drawerRow.topic_code" :day="drawerRow.trade_date" :code="drawerRow.symbol_code" :run="Number(drawerRow.run_id)" />
         <!-- 第一层：结论 -->
         <section class="hs-tier">
           <h3 class="hs-tier-title">结论</h3>

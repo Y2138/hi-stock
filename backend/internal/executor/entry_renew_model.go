@@ -68,6 +68,9 @@ func entryRenewModel(ctx context.Context, s *storage.Store, id int64, day, next 
 	if err != nil {
 		return nil, errors.New("观察计划计量归属无效")
 	}
+	if t.VersionID > 0 && t.ModelID > 0 && slices.Contains(t.Tools, "memory") {
+		ctx = WithNativeFeedback(ctx, NativeFeedbackState{AsOf: cutoff.UTC(), Scope: "entry", Store: s, Targets: []string{t.Code}, Subjects: []string{t.Code}, RunID: id, ModelID: t.ModelID, AgentVersion: t.VersionID})
+	}
 	cfg, err := llm.ResolveActiveModel(ctx, s, t.ModelID)
 	if err != nil {
 		return nil, errors.New("观察计划模型配置不可用")
@@ -87,15 +90,26 @@ func entryRenewModel(ctx context.Context, s *storage.Store, id int64, day, next 
 		}
 		return "已核验", nil
 	}}
-	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, t.Prompt+"\n"+entryRenewRules, "", []llm.RegisteredTool{tool}, llm.LoopOptions{
-		MaxSteps: 3, Timeout: 3 * time.Minute, ForceRequiredTool: true, ModelOutputLimit: 4096,
+	tools := []llm.RegisteredTool{tool}
+	researchPrompt := strings.TrimSpace(NativeFeedbackPrompt(ctx))
+	opts := llm.LoopOptions{
+		MaxSteps: 12, Timeout: 3 * time.Minute, ForceRequiredTool: true, ModelOutputLimit: 4096,
 		PlanSubmission: func() (llm.ToolSpec, string) {
 			if rejection != nil {
-				return spec, prompt + "\n上次提交未通过：" + rejection.Error() + "。每项仅写一个短句，不要引用具体日期、数字或交易指令。"
+				return spec, prompt + "\n" + researchPrompt + "\n上次提交未通过：" + rejection.Error() + "。每项仅写一个短句，不要引用具体日期、数字或交易指令。"
 			}
-			return spec, prompt
+			return spec, prompt + "\n" + researchPrompt
 		}, BeforeModel: func(ctx context.Context) (func(), error) { return llm.ModelSlot(ctx, s, 2) },
-	})
+	}
+	if readable := entryResearchTool(day, "postclose", cutoff, t, stock, f); readable.Handler != nil {
+		base := append(tools, readable)
+		if bridged := withNativeResearch(base, cutoff, &opts); len(bridged) > len(base) {
+			tools = bridged
+			opts.PlanResearchTools = []string{"read_entry_research", "analyze_native", "read_native_result", "verify_research", "discard_research"}
+			researchPrompt = strings.TrimSpace(nativeResearchPrompt + "\n" + researchPrompt)
+		}
+	}
+	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, t.Prompt+"\n"+entryRenewRules, "", tools, opts)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

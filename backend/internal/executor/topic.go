@@ -386,6 +386,26 @@ func runTopicBranch(ctx context.Context, store *storage.Store, run topicRun, bra
 			return invoke(ctx, t, args)
 		},
 	}
+	if run.Attempt == 1 {
+		var subset []llm.RegisteredTool
+		submitIndex := -1
+		for i, t := range tools {
+			if t.Spec.Name == llm.ToolSubmitTopicVerdict {
+				submitIndex = i
+			} else if (t.Spec.Name == "query_commodity" || t.Spec.Name == "query_disclosures") && nativeSourceAllowed(t) {
+				subset = append(subset, t)
+			}
+		}
+		if submitIndex >= 0 && len(subset) > 0 {
+			subset = append(subset, tools[submitIndex])
+			wrapped := withNativeResearch(subset, run.Cutoff, &opts)
+			if len(wrapped) > len(subset) {
+				tools[submitIndex] = wrapped[len(subset)-1]
+				tools = append(tools, wrapped[len(subset):]...)
+				prompt += "\n\n" + nativeResearchPrompt
+			}
+		}
+	}
 	scheduler.EmitTimelineEvent(ctx, store, run.ID, item.BranchID, "run", run.Attempt, 1, "branch", "start", "running", 0, map[string]any{
 		"topic_code": item.TopicCode, "symbols": len(item.Symbols),
 	})

@@ -127,21 +127,18 @@ func (s *Scheduler) precheckAndExecute(ctx context.Context, h JobHandler, code s
 	}
 
 	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.store.OLTP.Exec(ctx, `UPDATE job_run SET status = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND status = ?`, StatusRunning, nowISO, runID, StatusPrechecking)
+	res, err := s.store.OLTP.Exec(ctx, `UPDATE job_run SET status = ?, started_at = COALESCE(started_at, ?) WHERE id = ? AND attempt_count=? AND status = ?`, StatusRunning, nowISO, runID, attempt, StatusPrechecking)
 	if err != nil {
 		return StatusFailed, "", fmt.Errorf("promote prechecked run: %w", err)
 	}
-	if affected, err := res.RowsAffected(); err == nil && affected == 0 {
+	if affected, err := res.RowsAffected(); err != nil || affected != 1 {
 		return StatusFailed, "", fmt.Errorf("%w: run %d is no longer prechecking", ErrPrecheckCancelled, runID)
 	}
 	EmitTimelineEvent(ctx, s.store, runID, "", "precheck", attempt, 2, "lifecycle", code, StatusRunning, 0, map[string]any{
 		"dependencies": gaps,
 	})
-	status, md, runErr := s.executeAgentRun(ctx, h, code, jobID, runID, targetDate, execInput, attempt)
-	if runErr != nil && ctx.Err() != nil {
-		return s.failPrecheck(ctx, code, jobID, runID, targetDate, attempt, gaps, precheckErr(ctx, timeout))
-	}
-	return status, md, runErr
+	// Once promoted, execution owns the only terminal transition, including cancellation.
+	return s.executeAgentRun(ctx, h, code, jobID, runID, targetDate, execInput, attempt)
 }
 
 // watchReadiness polls a dependency that no datasource job can refresh, until
@@ -230,10 +227,15 @@ func (s *Scheduler) failPrecheck(ctx context.Context, code string, jobID, runID 
 	msg := cause.Error()
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_, err := s.store.OLTP.Exec(finishCtx, `UPDATE job_run SET status = ?, log = ?, finished_at = ? WHERE id = ? AND status IN (?, ?)`, StatusFailed, msg, finISO, runID, StatusPrechecking, StatusRunning)
+	res, err := s.store.OLTP.Exec(finishCtx, `UPDATE job_run SET status = ?, log = ?, finished_at = ? WHERE id = ? AND attempt_count=? AND status IN (?, ?)`, StatusFailed, msg, finISO, runID, attempt, StatusPrechecking, StatusRunning)
 	if err != nil {
 		log.Printf("scheduler mark precheck failed for run %d: %v", runID, err)
+		return StatusFailed, "", err
 	}
+	if err := requireTerminalOwner(res, nil); err != nil {
+		return StatusFailed, "", err
+	}
+	s.runCommitted(res)
 	EmitTimelineEvent(finishCtx, s.store, runID, "", "precheck", attempt, 3, "lifecycle", code, StatusFailed, 0, map[string]any{
 		"dependencies": gaps,
 		"error":        msg,

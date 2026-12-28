@@ -291,7 +291,8 @@ func (w *WatchExecutors) Daily(ctx context.Context, runID int64, input map[strin
 	}
 	summary := fmt.Sprintf("%s 自选每日复核：成功 %d，部分完成 %d，失败 %d，等待 %d，未开启 %d", day, len(ran)-failed-partial, partial, failed, len(waiting), skipped)
 	artifact := map[string]any{"kind": "watch_daily", "date": day, "ran": ran, "waiting": waiting, "skipped": skipped}
-	if err = w.saveWatch(ctx, runID, []any{artifact}, gaps); err != nil {
+	attempt, _ := input["attempt"].(int)
+	if err = w.saveWatch(ctx, runID, []any{artifact}, gaps, max(1, attempt), "", watchSlot{}); err != nil {
 		return "", err
 	}
 	if failed > 0 && failed == len(ran) && len(waiting) == 0 {

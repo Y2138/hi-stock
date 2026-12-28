@@ -12,7 +12,7 @@ import (
 
 func runProjection(t *testing.T, f marketFacts, name, kind string) researchAnswer {
 	t.Helper()
-	for _, tool := range marketProjections(f) {
+	for _, tool := range marketStudyTools("recap", FrozenJobBranch{Tools: []string{"market"}}, f) {
 		if tool.Spec.Name != name {
 			continue
 		}
@@ -56,7 +56,7 @@ func TestMarketProjectionIntervalsAndHistory(t *testing.T) {
 }
 
 func TestMarketProjectionForecasts(t *testing.T) {
-	f := marketFacts{Indices: []marketBar{{Code: "000001.SH"}}, Previous: []marketPrior{
+	f := marketFacts{AsOf: time.Date(2026, 12, 15, 15, 0, 0, 0, marketTZ), Indices: []marketBar{{Code: "000001.SH"}}, Previous: []marketPrior{
 		{Kind: "postclose", Ref: "post", Version: "v1", Indices: json.RawMessage(`[{"index_code":"000001.SH","facts_refs":["foreign"],"scenarios":[{"key":"bull","probability":30},{"key":"base","probability":50},{"key":"bear","probability":20}]}]`)},
 		{Kind: "preopen", Ref: "pre", Version: "v2", Indices: json.RawMessage(`[{"index_code":"000001.SH","scenarios":[{"key":"base","probability":40},{"key":"bull","probability":40},{"key":"bear","probability":20}]}]`)},
 	}}

@@ -36,8 +36,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	`).Scan(&sqliteTables); err != nil {
 		t.Fatalf("count sqlite tables: %v", err)
 	}
-	if sqliteTables != 88 {
-		t.Fatalf("sqlite table count = %d, want 88", sqliteTables)
+	if sqliteTables != 98 {
+		t.Fatalf("sqlite table count = %d, want 98", sqliteTables)
 	}
 
 	var duckDBTables int

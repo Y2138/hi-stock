@@ -450,6 +450,37 @@ func TestSectorFormalRerunRequiresConfirmedEligibleSource(t *testing.T) {
 	}
 }
 
+func TestShadowDoesNotReplaceMarketTimeline(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("HISTOCK_DISABLE_MARKET_SHADOW", "1")
+	for _, mode := range []string{"market_shadow", "intraday_shadow"} {
+		got := h.post(t, "/api/workbench/analysis/market/trigger", map[string]any{"mode": mode, "source_run": 701}, 400)
+		if !strings.Contains(fmt.Sprint(got), "暂停新影子委托") {
+			t.Fatal(got)
+		}
+	}
+	w := &Workbench{store: h.store}
+	for _, scope := range []string{"global", "market_shadow"} {
+		_, _, err := w.insertRun(t.Context(), insertRunInput{JobCode: "market_postclose_expectation", JobName: "盘后预期", JobType: "analysis", TargetDate: "2025-01-02", TriggerKind: "manual", Status: "success", SessionPhase: "postclose", ScopeKey: scope, SideEffectPolicy: "none"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	items := arrayValue(t, mapValue(t, h.get(t, "/api/workbench/analysis/market/timeline?date=2025-01-02"), "items"))
+	if len(items) != 1 {
+		t.Fatal(items)
+	}
+	for _, scope := range []string{"global", "trend_shadow", "relay_shadow", "chip_shadow"} {
+		_, _, err := w.insertRun(t.Context(), insertRunInput{JobCode: "workbench_sector_analysis", JobName: "板块分析", JobType: "analysis", TargetDate: "2025-01-02", TriggerKind: "manual", Status: "success", SessionPhase: "postclose", ScopeKey: scope, SideEffectPolicy: "none"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := arrayValue(t, h.get(t, "/api/workbench/sectors/runs?date=2025-01-02")); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
 func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -570,6 +601,13 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 		return map[string]any{"run_id": params["run_id"], "status": "running"}, nil
 	})
 	h.post(t, "/api/workbench/analysis/market/runs/"+strconvFormat(marketID)+"/retry", nil, http.StatusAccepted)
+}
+
+func TestSectorCounterLabelsPreserveLegacyText(t *testing.T) {
+	labels := sectorCounterLabels([]any{"历史反证", map[string]any{"text": "冲高回落", "evidence_ref": "market_bar:600001.SH:2026-12-22"}, map[string]any{"text": "无来源"}})
+	if len(labels) != 2 || labels[0] != "历史反证" || labels[1] != "日线行情 · 冲高回落" || sectorCounterLabels(nil) == nil {
+		t.Fatal(labels)
+	}
 }
 
 func TestSectorDetailUsesLatestCumulativeCandidates(t *testing.T) {

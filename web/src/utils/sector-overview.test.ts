@@ -19,3 +19,15 @@ it('重复来源不抬高派别数，没有行情时不显示零价',()=>{
   const data=summarizeSector([b,{...b,branch_id:'b',candidates:[]}]);
   expect(data.boards[0]?.stocks.size).toBe(1);expect(data.stocks[0]?.branches.size).toBe(1);
 });
+it('只有明确反对与其他派提名并存才算分歧，未完成和非候选不混入',()=>{
+  const view = branch('b','02','B');
+  const opinion = {code:'A',board_code:'02',reason:'量价尚未确认',evidence_ref:'bar:A'};
+  view.opinions = [{...opinion,decision:'insufficient'}];
+  const pick = branch('a','01','A');
+  const pending = {...view,branch_id:'p',completed:false,opinions:[{...opinion,decision:'oppose' as const}]};
+  expect(summarizeSector([pending,view,pick]).stocks.find(s=>s.code==='A')?.disputed).toBe(false);
+  view.opinions = [{...opinion,decision:'oppose'},{...opinion,code:'C',decision:'oppose'}];
+  const result = summarizeSector([view,pick]);
+  expect(result.stocks.map(s=>s.code)).not.toContain('C');
+  expect(result.stocks.filter(s=>s.disputed).map(s=>s.code)).toEqual(['A']);
+});

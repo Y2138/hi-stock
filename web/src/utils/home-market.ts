@@ -27,6 +27,16 @@ export function forecasts(day:string, records:MarketReport[], next:boolean) {
   return valid.sort((a,b)=>score(b)-score(a) || Number(b.run_id)-Number(a.run_id));
 }
 export function signedPct(n:number|null|undefined){return n==null||!Number.isFinite(n)?'—':`${n>0?'+':''}${n.toFixed(2)}%`}
+
+export function forecastChange(active:MarketReport|undefined,versions:MarketReport[],code:string){
+  const f=active?.forecast_freeze;
+  if(!active?.formal||active.kind!=='preopen'||!f?.formal||f.kind!==active.kind||f.rule!=='index_close_v1'||f.replay!==false||!f.parent_run_id||String(f.run_id)!==active.run_id||f.for_date!==active.for_date)return null;
+  const parent=versions.find(r=>r.run_id===String(f.parent_run_id)&&r.kind==='postclose'&&r.formal&&r.for_date===active.for_date&&r.target_date<active.target_date);
+  const before=parent?.indices?.find(i=>i.index_code===code)?.close_forecast?.point_pct;
+  const index=active.indices?.find(i=>i.index_code===code),after=index?.close_forecast?.point_pct;
+  if(!parent||before==null||after==null||!Number.isFinite(before)||!Number.isFinite(after))return null;
+  return {parent:parent.run_id,before,after,reason:index?.adjust_reason?.trim()||'',changed:before!==after};
+}
 export function boardLeaders(p:Pulse|null,tab:string){
   const rows=(tab==='热门概念'?p?.concepts:p?.industries)??[];
   const dir=tab==='领跌行业'?-1:1;

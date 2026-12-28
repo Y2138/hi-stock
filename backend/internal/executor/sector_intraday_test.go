@@ -33,7 +33,7 @@ func TestSectorDiscoveryIsolation(t *testing.T) {
 		if strings.Contains(prompt, "未选") || !strings.Contains(prompt, "I B 已选") || strings.Contains(prompt, "候选 X B") != want {
 			t.Fatal(prompt)
 		}
-		if (rows[0].Code == "X") != want || strings.Contains(marketJSONString(rows), `"radar"`) != want || strings.Contains(branch.nextSessionResearch(), "先看全市场个股") != want {
+		if (rows[0].Code == "X") != want || strings.Contains(marketJSONString(rows), `"radar"`) != want || strings.Contains(branch.nextSessionResearch(), "可从个股反查行业与同行") != want {
 			t.Fatalf("%s 错误应用趋势筛选", name)
 		}
 	}

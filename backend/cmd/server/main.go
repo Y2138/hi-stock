@@ -24,11 +24,16 @@ import (
 	"hi-stock/backend/internal/executor"
 	"hi-stock/backend/internal/httpserver"
 	"hi-stock/backend/internal/llm"
+	"hi-stock/backend/internal/research"
 	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == research.WorkerArg {
+		research.Worker(os.Stdin, os.Stdout)
+		return
+	}
 	defaultAddr := defaultListenAddr()
 	defaultStatic := envOrDefault("WEB_STATIC_DIR", envOrDefault("HISTOCK_STATIC_DIR", resolveDefaultDir("public/app", "backend/public/app")))
 	defaultData := envOrDefault("HISTOCK_DATA_DIR", resolveDefaultDir("data", "backend/data"))
@@ -141,7 +146,7 @@ func main() {
 	sched.WrapHandler(func(handler scheduler.JobHandler) scheduler.JobHandler {
 		return executor.RunUsage(store, handler)
 	})
-	sched.Register("workbench_sector_analysis", executor.NewSectorAnalysisHandler(store))
+	sched.Register("workbench_sector_analysis", executor.WithTrendShadow(store, executor.NewSectorAnalysisHandler(store), opsAPI.ShadowAdmission))
 	sched.Register(scheduler.ValueResearchJobCode, executor.NewValueResearchHandler(store))
 	if err := scheduler.EnsureEntryCheck(ctx, store); err != nil {
 		log.Fatalf("买点检查任务初始化失败: %v", err)
@@ -178,12 +183,23 @@ func main() {
 	}
 	marketHandlers := executor.NewMarketAnalysisHandlers(store)
 	for code, handler := range marketHandlers {
+		if code == "market_postclose_expectation" {
+			handler = executor.WithMarketShadow(store, handler, opsAPI.ShadowAdmission)
+		}
 		sched.Register(code, handler)
 	}
 	// Realtime tasks share the scheduled pipelines: the wrapped handler only
 	// changes the data mode (run_mode=realtime) and never publishes formally.
 	registerRealtimeHandlers(sched, marketHandlers, executor.NewSectorAnalysisHandler(store))
+	if os.Getenv("HISTOCK_DISABLE_OBSERVE") != "1" {
+		observer := research.StartObserver(ctx, store)
+		sched.SetOnRunCommitted(observer.Wake)
+		defer observer.Stop()
+	}
 	sched.SetOnComplete(func(ctx context.Context, code string, runID int64, day, status, _ string, input map[string]any) {
+		if scheduler.IsResearchShadow(input["scope_key"]) {
+			return
+		}
 		executor.NotifyPublishedConclusion(ctx, store, code, runID, day, status)
 		if err := executor.NotifyScheduledIssue(ctx, store, code, runID, day, status, input); err != nil {
 			log.Printf("notification enqueue failed for run %d", runID)
@@ -335,10 +351,11 @@ func runPreflightCheck(absData, absStatic string) error {
 		return fmt.Errorf("verify job_definition table: %w", err)
 	}
 	out := map[string]any{
-		"ok":         true,
-		"data_dir":   absData,
-		"static_dir": absStatic,
-		"jobs":       taskCount,
+		"ok":               true,
+		"isolated_compute": research.ProbeWorker(ctx) == nil,
+		"data_dir":         absData,
+		"static_dir":       absStatic,
+		"jobs":             taskCount,
 	}
 	enc := json.NewEncoder(os.Stdout)
 	return enc.Encode(out)

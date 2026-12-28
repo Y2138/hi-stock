@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,12 +18,13 @@ import (
 const watchSubmit = "submit_watch_research"
 
 type watchOutput struct {
-	Summary      string   `json:"summary"`
-	Points       []string `json:"points"`
-	Evidence     []string `json:"evidence"`
-	Counter      []string `json:"counter_evidence"`
-	Invalidation string   `json:"invalidation"`
-	Gaps         []string `json:"gaps"`
+	Filing       *filingWindow `json:"filing,omitempty"`
+	Summary      string        `json:"summary"`
+	Points       []string      `json:"points"`
+	Evidence     []string      `json:"evidence"`
+	Counter      []string      `json:"counter_evidence"`
+	Invalidation string        `json:"invalidation"`
+	Gaps         []string      `json:"gaps"`
 }
 
 type watchData struct {
@@ -33,7 +35,7 @@ type watchData struct {
 func (w *WatchExecutors) watchTools(day, code string, cutoff time.Time, grants []string) []llm.RegisteredTool {
 	var tools []llm.RegisteredTool
 	add := func(name, description, source, grant, query string, args ...any) {
-		if !slices.Contains(grants, grant) {
+		if !slices.Contains(grants, grant) && !(grant == "financial" && slices.Contains(grants, "read_watch_panel")) {
 			return
 		}
 		tools = append(tools, llm.RegisteredTool{Version: name + "@v1", Spec: llm.ToolSpec{Name: name, Description: description, Parameters: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -100,7 +102,7 @@ func (w *WatchExecutors) watchTools(day, code string, cutoff time.Time, grants [
 	add("read_watch_valuation", "本标的估值及其独立时点", "valuation_snapshot", "valuation", `SELECT concat('valuation:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,v.pe_ttm,v.pb,v.ps_ttm,v.dividend_yield,v.market_cap,v.source FROM valuation_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.created_at<=? AND v.created_at>=(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') QUALIFY row_number() OVER(PARTITION BY v.as_of_date ORDER BY v.created_at DESC,v.id DESC)=1 ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC LIMIT 6`, code, day, cutoff)
 	add("read_watch_financials", "本标的财报及其公开/入库时点", "fundamental_snapshot", "financial", `SELECT concat('financial:',v.id) AS ref,(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') AS as_of,v.created_at AS available_at,CAST(v.report_period AS VARCHAR) AS report_period,v.revenue,v.net_profit,v.operating_cashflow,v.roe,v.gross_margin,v.debt_ratio,v.source FROM fundamental_snapshot v JOIN market_instrument i ON i.id=v.instrument_id WHERE i.code=? AND v.as_of_date<=?::DATE AND v.report_period<=?::DATE AND v.report_period<=v.as_of_date AND v.created_at<=? AND v.created_at>=(CAST(v.as_of_date AS TIMESTAMP) AT TIME ZONE 'Asia/Shanghai') QUALIFY row_number() OVER(PARTITION BY v.report_period ORDER BY v.as_of_date DESC,v.created_at DESC,v.id DESC)=1 ORDER BY v.report_period DESC LIMIT 8`, code, day, day, cutoff)
 	add("read_watch_industry", "本标的目标日有效行业及当日日线", "market_bar+market_board_membership", "board", `SELECT concat('industry:',board.code,':',b.bar_date) AS ref,b.bar_time AS as_of,greatest(b.fetched_at,m.created_at) AS available_at,board.code,board.name,b.close,b.prev_close,b.turnover,b.adjustment,b.channel FROM market_board_membership m JOIN market_instrument i ON i.id=m.member_instrument_id JOIN market_instrument board ON board.id=m.board_instrument_id JOIN market_bar b ON b.instrument_id=board.id WHERE i.code=? AND board.kind='industry' AND b.freq='day' AND b.bar_date=?::DATE AND m.effective_from<=b.bar_date AND (m.effective_to IS NULL OR m.effective_to>b.bar_date) AND b.bar_time<=? AND b.fetched_at<=? AND b.fetched_at>=b.bar_time AND m.created_at<=? QUALIFY row_number() OVER(PARTITION BY board.code ORDER BY b.fetched_at DESC,b.channel)=1 ORDER BY board.code LIMIT 12`, code, day, cutoff, cutoff, cutoff)
-	if slices.Contains(grants, "financial") {
+	if slices.Contains(grants, "financial") || slices.Contains(grants, "read_watch_panel") {
 		tools = append(tools, llm.RegisteredTool{Version: "read_watch_panel@v1", Spec: llm.ToolSpec{Name: "read_watch_panel", Description: "本标的多年财务、单季和营运余额同比相对营收增速差（百分点），结合经营事实解释，不作自动判定", Parameters: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if string(raw) != "{}" {
 				return nil, errors.New("this scoped tool takes no arguments")
@@ -116,7 +118,10 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 	if err != nil || cfg.APIKey == "" {
 		return nil, "模型配置不可用"
 	}
-	tools := append(w.watchTools(day, code, cutoff, v.tools), llm.ExperienceSearchTool(w.store))
+	tools := w.watchTools(day, code, cutoff, v.tools)
+	if slices.Contains(v.tools, "memory") && !replay {
+		tools = append(tools, llm.ExperienceSearchTool(w.store))
+	}
 	var bars llm.RegisteredTool
 	names := []string{}
 	for _, t := range tools {
@@ -162,10 +167,17 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 		}
 	}
 	var accepted *watchOutput
-	experience := experienceBlock(ctx, w.store, llm.ExperienceDomainStock, cutoff)
+	experience := ""
+	if slices.Contains(v.tools, "memory") && !replay {
+		experience = experienceBlock(ctx, w.store, llm.ExperienceDomainStock, cutoff)
+	}
 	text := map[string]any{"type": "string", "minLength": 1, "maxLength": 4000}
 	list := map[string]any{"type": "array", "items": text, "maxItems": 20}
 	props := map[string]any{"summary": text, "points": list, "evidence": list, "counter_evidence": list, "invalidation": text, "gaps": list}
+	allowFiling := !replay && attempt == 1 && slices.Contains(v.tools, "financial") && day == time.Now().In(marketTZ).Format(time.DateOnly)
+	if allowFiling {
+		props["filing"] = filingSchema()
+	}
 	tools = append(tools, llm.RegisteredTool{Version: watchSubmit + "@v1", Spec: llm.ToolSpec{Name: watchSubmit, Description: "提交自选研究。evidence 填至少一条已看到的 ref；没有证据则勿提交。", Parameters: map[string]any{"type": "object", "properties": props, "required": []string{"summary", "points", "evidence", "counter_evidence", "invalidation", "gaps"}, "additionalProperties": false}}, Handler: func(_ context.Context, request json.RawMessage) (any, error) {
 		var out watchOutput
 		d := json.NewDecoder(strings.NewReader(string(request)))
@@ -197,9 +209,22 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 				return nil, errors.New("unknown watch evidence reference")
 			}
 		}
+		if out.Filing != nil {
+			if !allowFiling || !slices.ContainsFunc(out.Evidence, func(ref string) bool {
+				return strings.HasPrefix(ref, "financial:") || strings.HasPrefix(ref, "fundamental_snapshot:"+code+":") || strings.HasPrefix(ref, "disclosure:"+code+":")
+			}) {
+				return nil, errors.New("披露观察需本次同股财务或公告引用，否则 filing 填 null")
+			}
+			if _, err := out.Filing.claim(code, time.Now()); err != nil {
+				return nil, err
+			}
+		}
 		return out, nil
 	}})
 	prompt := fmt.Sprintf("研究自选标的 %s，目标交易日 %s，可信截止 %s。依据已读本地行情，并按授权查阅日内量价、行业、估值、财报。先回答问题，再根据行情位置、强压力与风险写结论及失效条件，区分判断和已核事实；别将不同复权基准混用。不可补造缺项、新闻、数值或来源。最后调用 %s；evidence 只填写已经看到的精确 ref。\n研究问题：%s\n已知缺项：%s\n本地行情：%s", code, day, cutoff.Format(time.RFC3339Nano), watchSubmit, agentTaskJSON(question), strings.Join(standardGaps, "；"), raw)
+	if allowFiling {
+		prompt += "\n若有同股财务或公告引用且需跟踪未来定期报告，可选 filing：report_period 为未来93日内季末，for_date 是其后240日内观察截止日，日期用 YYYY-MM-DD。只观察首发目录，不推测预约日。其他情况填 null。"
+	}
 	if experience != "" {
 		prompt += "\n\n" + experience + "\n需要更多历史规则时可调用 search_experiences；经验只作参考，与本轮可信行情冲突时以行情为准并写明失效条件。"
 	}
@@ -207,7 +232,7 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 	if err != nil {
 		return nil, "模型用量计量不可用"
 	}
-	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(v.prompt+"\n\n"+v.workflow), prompt, tools, llm.LoopOptions{RequiredSubmission: watchSubmit, SubmissionComplete: func() bool { return accepted != nil }, BeforeModel: func(ctx context.Context) (func(), error) {
+	opts := llm.LoopOptions{RequiredSubmission: watchSubmit, SubmissionComplete: func() bool { return accepted != nil }, BeforeModel: func(ctx context.Context) (func(), error) {
 		for r := range pending {
 			refs[r] = true
 		}
@@ -249,7 +274,22 @@ func (w *WatchExecutors) watchBranch(ctx context.Context, id int64, attempt int,
 			}
 		}
 		return result, nil
-	}})
+	}}
+	if !replay && attempt == 1 && slices.Contains(v.tools, "memory") && slices.Contains(v.tools, "financial") {
+		versionID, _ := strconv.ParseInt(v.id, 10, 64)
+		if feedback := NativeFeedbackPrompt(WithNativeFeedback(ctx, NativeFeedbackState{Store: w.store, AsOf: cutoff, Scope: "watch", Targets: []string{code}, Subjects: []string{code}, RunID: id, ModelID: v.modelID, AgentVersion: versionID})); feedback != "" {
+			prompt += "\n\n" + feedback
+		}
+	}
+	// Bind the original submit through the single research wrapper on new runs.
+	if !replay && attempt == 1 {
+		before := len(tools)
+		tools = withNativeResearch(tools, cutoff, &opts)
+		if len(tools) > before {
+			prompt += "\n\n" + nativeResearchPrompt
+		}
+	}
+	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(v.prompt+"\n\n"+v.workflow), prompt, tools, opts)
 	if accepted != nil {
 		return accepted, ""
 	}

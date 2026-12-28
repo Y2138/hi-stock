@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/storage"
@@ -20,11 +21,19 @@ type sectorBoardPick struct {
 	Reason    string   `json:"reason"`
 	Refs      []string `json:"evidence_refs"`
 }
+type sectorCounter struct {
+	Text string `json:"text"`
+	Ref  string `json:"evidence_ref"`
+}
+
 type sectorCandidate struct {
-	Code       string   `json:"code"`
-	BoardCode  string   `json:"board_code"`
-	Reason     string   `json:"reason"`
-	Refs       []string `json:"evidence_refs"`
+	Counter    []sectorCounter `json:"counter_evidence,omitempty"`
+	Impact     *caseImpact     `json:"case_impact,omitempty"`
+	Recomputed []string        `json:"recomputed,omitempty"`
+	Code       string          `json:"code"`
+	BoardCode  string          `json:"board_code"`
+	Reason     string          `json:"reason"`
+	Refs       []string        `json:"evidence_refs"`
 	Indicators []struct {
 		Name  string  `json:"name"`
 		Value string  `json:"value"`
@@ -46,12 +55,14 @@ type sectorCandidate struct {
 	} `json:"entry"`
 }
 type sectorState struct {
+	Opinions    []sectorOpinion `json:"opinions,omitempty"`
 	Boards      []sectorBoardPick
 	Candidates  []sectorCandidate
 	Completed   bool
 	EmptyReason *string
 }
 type sectorStageRequest struct {
+	Opinions    []sectorOpinion   `json:"opinions,omitempty"`
 	Stage       string            `json:"stage"`
 	Boards      []sectorBoardPick `json:"boards"`
 	Candidates  []sectorCandidate `json:"candidates"`
@@ -84,7 +95,11 @@ func readSectorState(ctx context.Context, db interface {
 			state.Boards = val.Boards
 		case "sector_candidates":
 			state.Candidates = val.Candidates
+			state.Opinions = val.Opinions
 		case "sector_complete":
+			if val.Opinions != nil {
+				state.Opinions = val.Opinions
+			}
 			state.Completed = true
 			state.EmptyReason = val.EmptyReason
 		}
@@ -115,10 +130,16 @@ func (branch sectorIdentity) submissionSpec(run sectorRun) llm.ToolSpec {
 	spec := llm.ToolSpec{Name: sectorSubmit, Description: "分阶段提交板块、候选和完成回执。" + limits.rule() + sectorCandidateRule, Parameters: sectorSchema(sectorSubmitSchema)}
 	props := spec.Parameters["properties"].(map[string]any)
 	props["boards"].(map[string]any)["maxItems"] = float64(limits.Boards)
-	props["candidates"].(map[string]any)["maxItems"] = float64(limits.Stocks)
-	for _, key := range []string{"candidates", "items", "properties", "entry", "properties"} {
-		props = props[key].(map[string]any)
+	if run.snapshot() != nil {
+		props["opinions"] = sectorOpinionsSpec()
 	}
+	props["candidates"].(map[string]any)["maxItems"] = float64(limits.Stocks)
+	candidate := props["candidates"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	candidate["case_impact"] = impactSpec()
+	counters := marketArray(marketObject(map[string]any{"text": map[string]any{"type": "string", "maxLength": 180}, "evidence_ref": marketJSONType("string")}, "text", "evidence_ref"))
+	counters["maxItems"] = 3
+	candidate["counter_evidence"] = counters
+	props = candidate["entry"].(map[string]any)["properties"].(map[string]any)
 	if run.Live == nil || run.Live.PriceBasis != "" {
 		delete(props, "target_price")
 		delete(props, "target_basis")
@@ -127,6 +148,19 @@ func (branch sectorIdentity) submissionSpec(run sectorRun) llm.ToolSpec {
 		delete(props, "stop_price")
 	}
 	return spec
+}
+
+func onlyReceiptFields(raw json.RawMessage, keys ...string) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || len(fields) != len(keys) {
+		return false
+	}
+	for _, k := range keys {
+		if fields[k] == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIdentity, state *sectorState, visible map[string]bool) llm.RegisteredTool {
@@ -138,6 +172,29 @@ func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIden
 		var req sectorStageRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return nil, errors.New("SECTOR_STAGE_PAYLOAD: " + err.Error())
+		}
+		if req.Stage == "complete" {
+			keys := []string{"stage"}
+			if req.Opinions != nil && len(state.Candidates) == 0 {
+				keys = append(keys, "opinions")
+			}
+			if len(state.Candidates) == 0 {
+				keys = append(keys, "empty_reason")
+			}
+			if !onlyReceiptFields(raw, keys...) {
+				return nil, errors.New("SECTOR_STAGE_PAYLOAD: complete 不得重交 boards 或 candidates；仅空选时必须另交 empty_reason")
+			}
+		}
+		for i := range req.Candidates {
+			c := &req.Candidates[i]
+			if err := bindImpact(ctx, c.Code, c.Impact); err != nil {
+				return nil, err
+			}
+			texts := []string{c.Reason, c.Entry.Condition, c.Entry.Invalidation}
+			for _, counter := range c.Counter {
+				texts = append(texts, counter.Text)
+			}
+			c.Recomputed = citedNativeStatements(ctx, texts...)
 		}
 		if err := validateMarketText(nil, marketJSONString(req)); err != nil {
 			return nil, err
@@ -153,6 +210,33 @@ func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIden
 		}
 		return out, err
 	}}
+}
+
+func sectorCompanySource(kind string) bool {
+	return kind == "fundamental_snapshot" || kind == "valuation_snapshot" || kind == "disclosure" || kind == "research_news"
+}
+
+// Candidate refs must already have passed delivery and board checks.
+func validateSectorCounters(c sectorCandidate, quote string) error {
+	if len(c.Counter) > 3 {
+		return errors.New("每股最多三条反证")
+	}
+	seen := map[string]bool{}
+	for i := range c.Counter {
+		item := &c.Counter[i]
+		item.Text = strings.TrimSpace(item.Text)
+		if item.Text == "" || utf8.RuneCountInString(item.Text) > 180 || seen[item.Text] {
+			return errors.New("反证须非空、不重复，每条最多180字")
+		}
+		seen[item.Text] = true
+		item.Ref = strings.TrimPrefix(strings.TrimSpace(item.Ref), c.BoardCode+"/")
+		parts := strings.Split(item.Ref, ":")
+		company := len(parts) == 3 && sectorCompanySource(parts[0]) && parts[1] == c.Code && strings.TrimSpace(parts[2]) != ""
+		if item.Ref == "" || !slices.Contains(c.Refs, item.Ref) || (item.Ref != quote && !company) {
+			return errors.New("反证须引用本候选 evidence_refs 内的同股行情或公司证据")
+		}
+	}
+	return nil
 }
 
 func validateSectorStage(run sectorRun, state sectorState, req sectorStageRequest, visible map[string]bool) (map[string]any, sectorState, error) {
@@ -179,6 +263,9 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 	}
 	day := run.Anchor.Format(time.DateOnly)
 	snapshot := run.snapshot()
+	if len(req.Opinions) > 0 && req.Stage != "candidates" && !(req.Stage == "complete" && len(state.Candidates) == 0) {
+		return reject("仅在提交候选或空选完成时可附未提名意见")
+	}
 	next := state
 	value := map[string]any{"stage": req.Stage}
 	if state.Completed {
@@ -275,12 +362,23 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 			for rIdx, r := range c.Refs {
 				c.Refs[rIdx] = strings.TrimPrefix(strings.TrimSpace(r), c.BoardCode+"/")
 				parts := strings.Split(c.Refs[rIdx], ":")
-				if (parts[0] == "fundamental_snapshot" || parts[0] == "valuation_snapshot" || parts[0] == "disclosure" || parts[0] == "research_news") && (len(parts) != 3 || parts[1] != c.Code) {
+				if sectorCompanySource(parts[0]) && (len(parts) != 3 || parts[1] != c.Code) {
 					return reject("FINANCE_REFERENCE_OUT_OF_SCOPE")
 				}
 			}
 			if !refsValid(c.Refs, ref) || !visible[c.BoardCode+"/"+ref] {
 				return reject("EVIDENCE_NOT_DELIVERED: expected " + ref)
+			}
+			if err := validateSectorCounters(c, ref); err != nil {
+				return reject(err.Error())
+			}
+			if run.requiresSectorPlan() {
+				stock := run.Daily.Stocks[c.Code]
+				for _, item := range c.Counter {
+					if sectorStreakConflict(strings.ReplaceAll(item.Text, stock.Name, ""), stock.Streak) {
+						return reject("反证板数与本股冻结记录冲突")
+					}
+				}
 			}
 			priceConfirmed := false
 			for idx := range c.Indicators {
@@ -334,6 +432,23 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 		value["request"] = map[string]any{"empty_reason": req.EmptyReason}
 	default:
 		return reject("SECTOR_STAGE_PAYLOAD")
+	}
+	if len(req.Opinions) > 0 || req.Stage == "candidates" && len(state.Opinions) > 0 {
+		// Previously accepted opinions were checked against their own delivery
+		// context. A resumed branch must not need to fetch those rows again.
+		if len(state.Opinions)+len(req.Opinions) > 8 {
+			return reject("每派最多记录 8 条未提名意见")
+		}
+		for _, prior := range state.Opinions {
+			if slices.ContainsFunc(req.Opinions, func(o sectorOpinion) bool { return o.Code == prior.Code }) || slices.ContainsFunc(req.Candidates, func(c sectorCandidate) bool { return c.Code == prior.Code }) {
+				return reject("本派已记录该股未提名意见，不可重复或另作提名")
+			}
+		}
+		if err := validateSectorOpinions(run, next, visible, req.Opinions); err != nil {
+			return reject(err.Error())
+		}
+		next.Opinions = append(slices.Clone(state.Opinions), req.Opinions...)
+		value["opinions"] = next.Opinions
 	}
 	value["boards_count"] = len(next.Boards)
 	value["candidates_count"] = len(next.Candidates)

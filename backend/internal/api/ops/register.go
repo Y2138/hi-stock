@@ -36,6 +36,7 @@ type API struct {
 	hooks Hooks
 
 	volumeMu sync.Mutex
+	evalMu   sync.Mutex
 }
 
 type queryer interface {
@@ -80,6 +81,32 @@ func Register(mux *http.ServeMux, store *storage.Store, hooks Hooks) *API {
 	// 经验管理：与旧 /api/memory/* 并行挂载，旧路由保持完全可用。
 	// 口径见 specs/经验管理与Agent进化闭环/评审说明.md §4。
 	mux.HandleFunc("GET /api/ops/experiences", httpserver.Wrap(api.experiencesList))
+	mux.HandleFunc("GET /api/ops/research/catalog", httpserver.Wrap(api.researchCatalog))
+	mux.HandleFunc("GET /api/ops/research/industry/{board}", httpserver.Wrap(api.industrySnapshot))
+	mux.HandleFunc("GET /api/ops/research/concept/{concept}", httpserver.Wrap(api.industrySnapshot))
+	mux.HandleFunc("GET /api/ops/research/baseline", httpserver.Wrap(api.researchBaseline))
+	mux.HandleFunc("GET /api/ops/research/readiness", httpserver.Wrap(api.researchReadiness))
+	mux.HandleFunc("GET /api/ops/research/handover", httpserver.Wrap(api.researchHandover))
+	mux.HandleFunc("GET /api/ops/research/checkpoint", httpserver.Wrap(api.researchCheckpoint))
+	mux.HandleFunc("POST /api/ops/research/checkpoint", httpserver.Wrap(api.researchCheckpoint))
+	mux.HandleFunc("GET /api/ops/research/quality", httpserver.Wrap(api.researchQuality))
+	mux.HandleFunc("POST /api/ops/research/audit", httpserver.Wrap(api.researchAudit))
+	mux.HandleFunc("GET /api/ops/research/comparisons", httpserver.Wrap(api.researchComparisons))
+	mux.HandleFunc("GET /api/ops/research/blind/{id}", httpserver.Wrap(api.blindPanel))
+	mux.HandleFunc("GET /api/ops/research/shadow/{id}", httpserver.Wrap(api.shadowReport))
+	mux.HandleFunc("GET /api/ops/research/desk", httpserver.Wrap(api.researchDesk))
+	mux.HandleFunc("GET /api/ops/research/outcomes", httpserver.Wrap(api.researchOutcomes))
+	mux.HandleFunc("GET /api/ops/research/cases/{claim}", httpserver.Wrap(api.researchCases))
+	mux.HandleFunc("GET /api/ops/research/case-links", httpserver.Wrap(api.caseLinks))
+	mux.HandleFunc("GET /api/ops/research/trials", httpserver.Wrap(api.researchTrials))
+	mux.HandleFunc("POST /api/ops/research/trials/{id}/withdraw", httpserver.Wrap(api.withdrawTrial))
+	mux.HandleFunc("GET /api/ops/research/disclosure", httpserver.Wrap(api.disclosureReview))
+	mux.HandleFunc("POST /api/ops/research/shadow/{id}/replay/{handle}", httpserver.Wrap(api.shadowReport))
+	mux.HandleFunc("POST /api/ops/research/shadow/{id}/verify", httpserver.Wrap(api.shadowReport))
+	mux.HandleFunc("GET /api/ops/research/suite", httpserver.Wrap(api.researchSuite))
+	mux.HandleFunc("POST /api/ops/research/score", httpserver.Wrap(api.researchScore))
+	mux.HandleFunc("POST /api/ops/research/evaluations", httpserver.Wrap(api.runEvaluation))
+	mux.HandleFunc("GET /api/ops/research/evaluations/{id}", httpserver.Wrap(api.readEvaluation))
 	mux.HandleFunc("POST /api/ops/experiences/distill", httpserver.WrapStatus(api.experienceDistill))
 	mux.HandleFunc("GET /api/ops/experiences/proposals", httpserver.Wrap(api.experienceProposalsList))
 	mux.HandleFunc("POST /api/ops/experiences/proposals/{id}/approve", httpserver.Wrap(api.experienceApprove))

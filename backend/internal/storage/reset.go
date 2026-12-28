@@ -17,6 +17,13 @@ var TaskRunTableResetOrder = []string{
 	"run_timeline_event",
 	"data_readiness",
 	"task_submission",
+	"research_shadow",
+	"research_case_link",
+	"research_pair",
+	"research_trial_event",
+	"research_trial",
+	"research_outcome",
+	"research_claim",
 }
 
 // TaskRunSequenceTables lists the run tables whose numbering restarts so the

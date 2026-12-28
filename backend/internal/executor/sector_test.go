@@ -3,13 +3,40 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/storage"
 )
+
+func TestSectorOpinionRequiresDeliveredMemberAndCannotNominate(t *testing.T) {
+	run := sectorRun{Phase: "postclose"}
+	run.Boards = map[string]sectorBoard{"B": {Members: map[string]int64{"X": 1}}}
+	run.Daily = &sectorSnapshot{Eligible: map[string]bool{"B": true}, Stocks: map[string]sectorStock{"X": {Code: "X", Ref: "quote-X"}}}
+	state := sectorState{Boards: []sectorBoardPick{{BoardCode: "B"}}}
+	why := "无合格候选"
+	op := sectorOpinion{Code: "X", BoardCode: "B", Decision: "oppose", Reason: "放量未能突破", Ref: "quote-X"}
+	req := sectorStageRequest{Stage: "complete", EmptyReason: &why, Opinions: []sectorOpinion{op}}
+	visible := map[string]bool{"quote-X": true}
+	if _, _, err := validateSectorStage(run, state, req, visible); err == nil {
+		t.Fatal("missing board-specific delivery accepted")
+	}
+	visible["B/quote-X"] = true
+	_, next, err := validateSectorStage(run, state, req, visible)
+	if err != nil || !next.Completed || len(next.Opinions) != 1 || len(next.Candidates) != 0 {
+		t.Fatal(next, err)
+	}
+	state.Candidates = []sectorCandidate{{Code: "X"}}
+	if validateSectorOpinions(run, state, visible, req.Opinions) == nil {
+		t.Fatal("conflicting opinion and nomination from one branch")
+	}
+}
 
 func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 	ctx := context.Background()
@@ -183,6 +210,66 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 	}
 }
 
+func TestSectorRepairCompleteOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		fix   bool
+	}{{"candidate limit", 1, true}, {"mixed complete", 2, true}, {"never valid", 2, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := maintenanceTestStore(t)
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var payload struct {
+					Tools []struct {
+						Function llm.ToolSpec `json:"function"`
+					} `json:"tools"`
+					Choice any `json:"tool_choice"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				if n > 1 || tc.limit == 1 {
+					if len(payload.Tools) != 1 || payload.Choice == nil || payload.Tools[0].Function.Name != sectorSubmit || len(payload.Tools[0].Function.Parameters["properties"].(map[string]any)) != 1 {
+						t.Error("not scoped to completion")
+					}
+				}
+				args := `{"stage":"complete","boards":[{"board_code":"A"}],"candidates":[{"code":"forged"}]}`
+				if n == 2 {
+					args = `{"stage":"complete","candidates":[]}`
+				}
+				if n == 3 && tc.fix {
+					args = `{"stage":"complete"}`
+				}
+				fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, sectorSubmit, args)
+			}))
+			defer server.Close()
+			for _, q := range []string{
+				`INSERT INTO job_run(id,status,attempt_count) VALUES(913,'running',1)`,
+				`INSERT INTO llm_provider(id,provider_key,api_protocol,base_url,api_key,enabled) VALUES(71,'fixture','openai-completions','` + server.URL + `','fixture-only',1)`,
+				`INSERT INTO llm_model(id,provider_id,model_key,enabled) VALUES(72,71,'fixture-sector',1)`,
+				`INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,agent_id,agent_version_id,model_id,content) VALUES
+				(913,'workbench_sector_analysis','agent:1','sector_boards','v1',1,1,1,72,'{"boards":[{"board_code":"A"}]}'),
+				(913,'workbench_sector_analysis','agent:1','sector_candidates','v1',1,1,1,72,'{"candidates":[{"board_code":"A","code":"X"}]}')`,
+			} {
+				if _, err := store.OLTP.Exec(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at := time.Date(2026, 1, 5, 15, 0, 0, 0, marketTZ)
+			run := sectorRun{ID: 913, Attempt: 1, Scope: "global", Policy: "none", Day: "2026-01-05", Anchor: at, Cutoff: at}
+			b := sectorIdentity{Branch: "agent:1", Agent: 1, Version: 1, Model: 72, BoardLimit: 1, StockLimit: tc.limit, Tools: []string{"board", sectorSubmit}}
+			issue := executeSectorBranch(ctx, store, run, b)
+			s, err := loadSectorState(ctx, store, run.ID, b)
+			if err != nil || s.Completed != tc.fix || (issue == "") != tc.fix || calls.Load() != 3 || len(s.Candidates) != 1 || s.Candidates[0].Code != "X" {
+				t.Fatal(err, issue, s, calls.Load())
+			}
+		})
+	}
+}
+
 func TestSectorCandidateLimitAcrossBoardsAndBatches(t *testing.T) {
 	props := sectorSubmitSpec.Parameters["properties"].(map[string]any)
 	if props["candidates"].(map[string]any)["maxItems"] != float64(sectorCandidateLimit) {
@@ -242,5 +329,51 @@ func TestSectorEmptyCompletionRequiresReason(t *testing.T) {
 	why := "没有合格候选"
 	if _, next, err := validateSectorStage(run, state, sectorStageRequest{Stage: "complete", EmptyReason: &why}, nil); err != nil || !next.Completed {
 		t.Fatalf("valid empty completion rejected: %v", err)
+	}
+}
+
+func TestSectorCountersValidation(t *testing.T) {
+	const quote = "quote-X"
+	validRefs := []string{quote, "fundamental_snapshot:600001.SH:metric", "valuation_snapshot:600001.SH:pe", "disclosure:600001.SH:2026-12-07", "research_news:600001.SH:n1"}
+	for _, c := range []sectorCandidate{{}, {Counter: []sectorCounter{}}} {
+		if err := validateSectorCounters(c, quote); err != nil {
+			t.Fatalf("omitted or empty counters rejected: %v", err)
+		}
+	}
+	for _, c := range []sectorCandidate{
+		{Refs: validRefs, Counter: []sectorCounter{{Text: "上涨", Ref: quote}, {Text: strings.Repeat("界", 180), Ref: validRefs[1]}, {Text: "  利好  ", Ref: validRefs[2]}}},
+		{Refs: validRefs, Counter: []sectorCounter{{Text: "新闻", Ref: validRefs[3]}, {Text: "公告", Ref: validRefs[4]}}},
+	} {
+		c.Code = "600001.SH"
+		if err := validateSectorCounters(c, quote); err != nil {
+			t.Fatalf("valid counters rejected: %v", err)
+		}
+	}
+	bad := []struct {
+		name string
+		c    sectorCandidate
+	}{
+		{"blank", sectorCandidate{Refs: validRefs, Counter: []sectorCounter{{Text: "  ", Ref: quote}}}},
+		{"count", sectorCandidate{Refs: validRefs, Counter: []sectorCounter{{Text: "一", Ref: quote}, {Text: "二", Ref: quote}, {Text: "三", Ref: quote}, {Text: "四", Ref: quote}}}},
+		{"duplicates trim", sectorCandidate{Refs: validRefs, Counter: []sectorCounter{{Text: " 利好 ", Ref: quote}, {Text: "利好", Ref: validRefs[1]}}}},
+		{"length", sectorCandidate{Refs: validRefs, Counter: []sectorCounter{{Text: strings.Repeat("界", 181), Ref: quote}}}},
+		{"length after trim", sectorCandidate{Refs: validRefs, Counter: []sectorCounter{{Text: " " + strings.Repeat("界", 181) + " ", Ref: quote}}}},
+		{"unreferenced quote", sectorCandidate{Refs: validRefs[1:], Counter: []sectorCounter{{Text: "利好", Ref: quote}}}},
+		{"unreferenced", sectorCandidate{Refs: []string{quote}, Counter: []sectorCounter{{Text: "利好", Ref: validRefs[1]}}}},
+		{"other stock", sectorCandidate{Refs: []string{"valuation_snapshot:600002.SH:pe"}, Counter: []sectorCounter{{Text: "利好", Ref: "valuation_snapshot:600002.SH:pe"}}}},
+		{"stock segment", sectorCandidate{Refs: []string{"valuation_snapshot:X:metric", "valuation_snapshot:600001.SH:metric"}, Counter: []sectorCounter{{Text: "利好", Ref: "valuation_snapshot:X:metric"}}}},
+		{"unsupported type", sectorCandidate{Refs: []string{"market_bar:600001.SH:2026-12-07"}, Counter: []sectorCounter{{Text: "利好", Ref: "market_bar:600001.SH:2026-12-07"}}}},
+		{"raw nonquote ref", sectorCandidate{Refs: []string{"quote-X-ref"}, Counter: []sectorCounter{{Text: "利好", Ref: "quote-X-ref"}}}},
+		{"missing identifier", sectorCandidate{Refs: []string{"disclosure:600001.SH:"}, Counter: []sectorCounter{{Text: "公告", Ref: "disclosure:600001.SH:"}}}},
+		{"extra segment", sectorCandidate{Refs: []string{"disclosure:600001.SH:2026-12-07:extra"}, Counter: []sectorCounter{{Text: "公告", Ref: "disclosure:600001.SH:2026-12-07:extra"}}}},
+	}
+	for _, tc := range bad {
+		tc.c.Code = "600001.SH"
+		if err := validateSectorCounters(tc.c, quote); err == nil {
+			t.Errorf("%s accepted", tc.name)
+		}
+	}
+	if err := validateSectorCounters(sectorCandidate{Refs: []string{quote}, Counter: []sectorCounter{{Text: "利好", Ref: quote}}}, "quote-600002.SH"); err == nil {
+		t.Error("other stock quote accepted")
 	}
 }

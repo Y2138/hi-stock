@@ -66,6 +66,17 @@ var defaultDependencies = map[string][]dependency{
 	"workbench_sector_analysis":    {{code: "workbench_collect_daily", readiness: "sector_coverage"}, {code: "market_postclose_expectation", maxAgeDays: 2}, {code: "data_board_membership", maxAgeDays: 10}},
 }
 
+// BlockingPlan returns an independent copy for migration audits.
+func BlockingPlan() map[string][]map[string]any {
+	out := map[string][]map[string]any{}
+	for code, deps := range defaultDependencies {
+		for _, d := range deps {
+			out[code] = append(out[code], map[string]any{"upstream": d.code, "max_age_days": d.maxAgeDays, "readiness": d.readiness})
+		}
+	}
+	return out
+}
+
 // Scheduler manages Asia/Shanghai cron jobs and deduplicated single-flight execution per job code.
 type Scheduler struct {
 	store         *storage.Store
@@ -82,6 +93,7 @@ type Scheduler struct {
 	stopExecution context.CancelFunc
 	stopping      bool
 	wg            sync.WaitGroup
+	onRunCommit   func()
 	onComplete    func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any)
 
 	// Layered admission: agent runs and datasource pulls have their own
@@ -139,6 +151,14 @@ func (s *Scheduler) WrapHandler(wrap func(JobHandler) JobHandler) {
 	for code, h := range s.handlers {
 		s.handlers[code] = wrap(h)
 	}
+}
+
+// SetOnRunCommitted binds a nonblocking wake-up for the durable watermark.
+// It does not opt the job into completion notifications or publication.
+func (s *Scheduler) SetOnRunCommitted(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRunCommit = fn
 }
 
 func (s *Scheduler) SetOnComplete(fn func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any)) {
@@ -374,7 +394,7 @@ func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[st
 	if err != nil {
 		return nil, err
 	}
-	if attempt < 1 || raw == "" {
+	if attempt < 1 || raw == "" || IsResearchShadow(scope) {
 		return nil, ErrRunNotRetryable
 	}
 	raw, err = s.store.Blobs.Resolve(raw)
@@ -786,16 +806,19 @@ func (s *Scheduler) executeDataRun(ctx context.Context, h JobHandler, code strin
 	finISO := time.Now().UTC().Format(time.RFC3339Nano)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	var terminal sql.Result
 	if err := s.store.OLTP.WithTx(finishCtx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(finishCtx, `
+		var err error
+		terminal, err = tx.ExecContext(finishCtx, `
 			UPDATE data_job_run
 			   SET status = ?, log = ?, finished_at = ?, updated_at = ?
-			 WHERE id = ? AND attempt_count = ?
+			 WHERE id = ? AND attempt_count = ? AND status='running'
 		`, status, logMsg, finISO, finISO, runID, attempt)
-		return err
+		return requireTerminalOwner(terminal, err)
 	}); err != nil {
 		return StatusFailed, "", fmt.Errorf("persist data run terminal state: %w", err)
 	}
+	s.runCommitted(terminal)
 	EmitTimelineEvent(finishCtx, s.store, runID, "", "finish", attempt, 999, "lifecycle", code, status, elapsedMs, map[string]any{
 		"error":       logMsg,
 		"result_size": len(resultMD),
@@ -805,6 +828,69 @@ func (s *Scheduler) executeDataRun(ctx context.Context, h JobHandler, code strin
 	}
 	_ = jobID
 	return status, storedMD, runErr
+}
+
+func IsResearchShadow(scope any) bool {
+	return scope == "trend_shadow" || scope == "market_shadow" || scope == "chip_shadow" || scope == "relay_shadow"
+}
+
+// Intraday reassessment has a fixed question, unlike a free-form mandate.
+// Join by source, never by the parent job alone, even after a restart.
+func ExistingReassessment(ctx context.Context, store *storage.Store, source int64, day string) (int64, string, error) {
+	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT id,status,run_snapshot FROM job_run WHERE scope_key='market_shadow' AND formal=0 AND side_effect_policy='none' AND session_phase='intraday' AND trigger_kind='manual' AND target_date=? AND status IN ('success','running','acquiring','committing','prechecking') ORDER BY id`, day)
+	if err != nil {
+		return 0, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var status, raw string
+		if err := rows.Scan(&id, &status, &raw); err != nil {
+			return 0, "", err
+		}
+		body, err := store.Blobs.Resolve(raw)
+		if err != nil {
+			return 0, "", err
+		}
+		var snap struct {
+			Source string `json:"source_run"`
+		}
+		if json.Unmarshal([]byte(body), &snap) != nil || snap.Source == "" {
+			return 0, "", errors.New("INVALID_REASSESSMENT_SOURCE")
+		}
+		if snap.Source == strconv.FormatInt(source, 10) {
+			return id, status, nil
+		}
+	}
+	return 0, "", rows.Err()
+}
+
+var errTerminalLost = errors.New("run attempt no longer owns terminal transition")
+
+func requireTerminalOwner(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return errTerminalLost
+	}
+	return nil
+}
+
+func (s *Scheduler) runCommitted(result sql.Result) {
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return
+	}
+	s.mu.Lock()
+	wake := s.onRunCommit
+	s.mu.Unlock()
+	if wake != nil {
+		wake()
+	}
 }
 
 // completeHook returns the configured completion callback under the lock.
@@ -856,6 +942,10 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	}
 	accountID := int64Field(input, "account_id")
 	scopeKey := stringField(input, "scope_key")
+	shadow := IsResearchShadow(scopeKey) || IsResearchShadow(input["mode"])
+	if shadow && (input["mode"] != scopeKey || !simulation || triggerKind != "manual" || retryID != 0 || forceRefresh || boolField(input, "formal") || stringField(input, "side_effect_policy") != "none" || (scopeKey == "market_shadow" && code != "market_postclose_expectation") || (scopeKey != "market_shadow" && code != "workbench_sector_analysis")) {
+		return nil, errors.New("SHADOW_SCOPE_INVALID")
+	}
 	sectorScheduled := code == "workbench_sector_analysis" && triggerKind == "cron" && stringField(input, "scheduled_for") != ""
 	sectorRerun := sectorScheduled && retryID == 0 && supersedesRunID > 0
 	if scopeKey == "" {
@@ -878,6 +968,26 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 		return nil, context.Canceled
 	}
 	// Join an existing run even when all execution slots are occupied.
+	if shadow && scopeKey == "market_shadow" && stringField(input, "session_phase") == "intraday" {
+		source, err := strconv.ParseInt(stringField(input, "source_run"), 10, 64)
+		if err != nil || source <= 0 {
+			s.mu.Unlock()
+			return nil, errors.New("INVALID_REASSESSMENT_SOURCE")
+		}
+		prior, status, err := ExistingReassessment(ctx, s.store, source, targetDate)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		if prior > 0 {
+			s.mu.Unlock()
+			return map[string]any{"id": prior, "run_id": prior, "reused": true, "job_code": code, "run_table": RunTableAgent, "status": status, "target_date": targetDate}, nil
+		}
+		if s.running[lockKey] > 0 {
+			s.mu.Unlock()
+			return nil, errors.New("已有其他大盘影子研究在执行，请稍后再试")
+		}
+	}
 	admitted := s.running[lockKey] == 0
 	if admitted {
 		if err := s.acquireAgentSlotLocked(ctx, pendingAgentRunID(targetDate, attempt)); err != nil {
@@ -976,7 +1086,11 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 		accountArg = accountID
 	}
 
-	gaps := s.checkBlockingDependencies(ctx, code, targetDate, intraday)
+	// Shadow reads only retained data. Legacy precheck may initiate external pulls.
+	var gaps []string
+	if !shadow {
+		gaps = s.checkBlockingDependencies(ctx, code, targetDate, intraday)
+	}
 	pending := len(gaps) > 0
 	initialStatus := StatusRunning
 	if pending {
@@ -1230,6 +1344,7 @@ func (g *agentGate) isReleased() bool {
 }
 
 func (s *Scheduler) executeAgentRun(ctx context.Context, h JobHandler, code string, jobID, runID int64, targetDate string, execInput map[string]any, attempt int) (string, string, error) {
+	shadow := IsResearchShadow(execInput["scope_key"]) || IsResearchShadow(execInput["mode"])
 	execCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	stop := context.AfterFunc(s.execution, cancelRun)
@@ -1252,19 +1367,24 @@ func (s *Scheduler) executeAgentRun(ctx context.Context, h JobHandler, code stri
 	finISO := time.Now().UTC().Format(time.RFC3339Nano)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
+	var terminal sql.Result
 	if err := s.store.OLTP.WithTx(finishCtx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(finishCtx, `
-			UPDATE job_run SET status = ?, result_md = CASE WHEN ? != '' THEN ? ELSE result_md END, log = ?, finished_at = ? WHERE id = ? AND attempt_count = ?
+		var err error
+		if terminal, err = tx.ExecContext(finishCtx, `
+			UPDATE job_run SET status = ?, result_md = CASE WHEN ? != '' THEN ? ELSE result_md END, log = ?, finished_at = ? WHERE id = ? AND attempt_count = ? AND status IN ('running','acquiring','committing')
 		`, status, storedMD, storedMD, logMsg, finISO, runID, attempt); err != nil {
 			return err
 		}
-		if (status == StatusSuccess || status == StatusPartial) && strings.TrimSpace(resultMD) != "" {
+		if err := requireTerminalOwner(terminal, nil); err != nil {
+			return err
+		}
+		if !shadow && (status == StatusSuccess || status == StatusPartial) && strings.TrimSpace(resultMD) != "" {
 			sum := sha256.Sum256([]byte(resultMD))
 			var accountArg any
 			if account := int64Field(execInput, "account_id"); account > 0 {
 				accountArg = account
 			}
-			_, err := tx.ExecContext(finishCtx, `
+			_, err = tx.ExecContext(finishCtx, `
 				INSERT INTO job_run_output (job_id, run_id, output_type, target_date, markdown, sha256, status, source, created_at, account_id)
 				VALUES (?, ?, 'markdown', ?, ?, ?, 'ready', 'go-scheduler', ?, ?)
 			`, jobID, runID, targetDate, storedMD, hex.EncodeToString(sum[:]), finISO, accountArg)
@@ -1274,12 +1394,12 @@ func (s *Scheduler) executeAgentRun(ctx context.Context, h JobHandler, code stri
 	}); err != nil {
 		return StatusFailed, "", fmt.Errorf("persist run terminal state: %w", err)
 	}
-
+	s.runCommitted(terminal)
 	EmitTimelineEvent(finishCtx, s.store, runID, "", "finish", attempt, 999, "lifecycle", code, status, elapsedMs, map[string]any{
 		"error":       logMsg,
 		"result_size": len(resultMD),
 	})
-	if onComplete := s.completeHook(code); onComplete != nil {
+	if onComplete := s.completeHook(code); !shadow && onComplete != nil {
 		onComplete(finishCtx, code, runID, targetDate, status, resultMD, execInput)
 	}
 	return status, storedMD, runErr

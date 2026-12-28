@@ -750,6 +750,104 @@ CREATE TABLE IF NOT EXISTS "llm_model" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS llm_model_provider_id_model_key_key ON "llm_model" (provider_id, model_key);
 
+-- Synthetic diagnostics only. No credentials, raw completions or business data.
+CREATE TABLE IF NOT EXISTS research_evaluation (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  model_id INTEGER NOT NULL,
+  suite_hash TEXT NOT NULL,
+  checked_at TEXT NOT NULL,
+  report_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_shadow (
+  run_id INTEGER PRIMARY KEY,
+  manifest_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_case_link (
+  run_id INTEGER NOT NULL,
+  claim_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  fact_version TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  cutoff TEXT NOT NULL,
+  PRIMARY KEY(run_id,claim_id)
+);
+CREATE INDEX IF NOT EXISTS research_case_source ON research_case_link(claim_id,run_id);
+
+-- Audit-only. Never execute serialized settings or replay notifications.
+CREATE TABLE IF NOT EXISTS research_checkpoint (
+  digest TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  manifest TEXT NOT NULL
+);
+
+-- Coalesced outbox: advancing done never clears a newer arrival.
+CREATE TABLE IF NOT EXISTS research_watermark (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  requested INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0,
+  checked_at TEXT,
+  issue TEXT
+);
+INSERT OR IGNORE INTO research_watermark(singleton) VALUES(1);
+CREATE TRIGGER IF NOT EXISTS research_data_arrived AFTER UPDATE OF finished_at ON data_job_run
+WHEN NEW.finished_at IS NOT NULL AND NEW.finished_at IS NOT OLD.finished_at
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS research_run_finished AFTER UPDATE OF finished_at ON job_run
+WHEN NEW.finished_at IS NOT NULL AND NEW.finished_at IS NOT OLD.finished_at
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
+
+CREATE TABLE IF NOT EXISTS research_claim (
+  claim_id TEXT PRIMARY KEY,
+  run_id INTEGER NOT NULL,
+  domain TEXT NOT NULL,
+  for_date TEXT NOT NULL,
+  published_at TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS research_claim_run ON research_claim(run_id);
+CREATE TABLE IF NOT EXISTS research_outcome (
+  claim_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  fact_version TEXT NOT NULL,
+  evaluator TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  body TEXT NOT NULL,
+  PRIMARY KEY(claim_id,revision)
+);
+
+CREATE TABLE IF NOT EXISTS research_trial (
+  lesson_id TEXT PRIMARY KEY,
+  locked_at TEXT NOT NULL,
+  plan_json TEXT NOT NULL,
+  source_json TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  method TEXT NOT NULL,
+  UNIQUE(scope,method)
+);
+CREATE TABLE IF NOT EXISTS research_pair (
+  lesson_id TEXT NOT NULL,
+  cluster TEXT NOT NULL,
+  claim_id TEXT NOT NULL,
+  decided_at TEXT NOT NULL,
+  baseline_pct REAL NOT NULL,
+  shadow_pct REAL NOT NULL,
+  PRIMARY KEY(lesson_id,cluster)
+);
+
+CREATE TABLE IF NOT EXISTS research_trial_event (
+  lesson_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  changed_at TEXT NOT NULL,
+  state TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  validation_json TEXT NOT NULL,
+  PRIMARY KEY(lesson_id,revision)
+);
+
 CREATE TABLE IF NOT EXISTS "llm_provider" (
   "id" INTEGER,
   "provider_key" TEXT,
@@ -899,6 +997,19 @@ CREATE TABLE IF NOT EXISTS disclosure_text (
   fetched_at TEXT NOT NULL,
   fetch_run_id INTEGER NOT NULL
 );
+
+CREATE TRIGGER IF NOT EXISTS research_notice_arrived AFTER INSERT ON company_disclosure
+WHEN EXISTS(SELECT 1 FROM research_claim WHERE domain='disclosure_shadow')
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS research_notice_changed AFTER UPDATE ON company_disclosure
+WHEN EXISTS(SELECT 1 FROM research_claim WHERE domain='disclosure_shadow')
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS research_text_arrived AFTER INSERT ON disclosure_text
+WHEN EXISTS(SELECT 1 FROM research_claim WHERE domain='disclosure_shadow')
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
+CREATE TRIGGER IF NOT EXISTS research_text_changed AFTER UPDATE ON disclosure_text
+WHEN EXISTS(SELECT 1 FROM research_claim WHERE domain='disclosure_shadow')
+BEGIN UPDATE research_watermark SET requested=requested+1 WHERE singleton=1; END;
 
 CREATE TABLE IF NOT EXISTS research_web_source (
   id INTEGER PRIMARY KEY,

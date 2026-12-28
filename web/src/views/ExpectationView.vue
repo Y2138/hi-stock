@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import MarketMatrix from '../components/MarketMatrix.vue';
 import MarketJourney from '../components/MarketJourney.vue';
-import { computed, ref, watch } from 'vue';
+import IntradayReview from '../components/IntradayReview.vue';
+import { priorRun } from '../api/intraday-review';
+import { computed, ref, watch, onBeforeUnmount } from 'vue';
 import { today } from '@internationalized/date';
 import { apiClient } from '../api/client';
 import AnalysisTimePoints from "../components/AnalysisTimePoints.vue";
 import { openMarketDrawer } from '../utils/market-drawer';
 import { openTaskRunDrawer } from '../utils/task-run-drawer';
 import { namedText, recordedText, resolveNames } from '../utils/instrument-names';
+import RecomputedFacts from '../components/RecomputedFacts.vue';
 import { PHASE_LABELS, STATUS_LABELS, formatEvidenceList, parseGapItem, type AnalysisTimeline } from '../utils/analysis-format';
 import UiDatePicker from '../components/forms/UiDatePicker.vue';
 import UiSelect from '../components/forms/UiSelect.vue';
@@ -59,11 +62,16 @@ const notes = computed(() => reportNotes(current.value));
 const materialGaps = computed(() => notes.value.gaps);
 const detailLoading = ref(false), detailError = ref('');
 let detailSeq = 0;
+let tracking:number|undefined;
+const inProgress=computed(()=>['prechecking','acquiring','running','committing','queued'].includes(detail.value?.run.status??''));
+onBeforeUnmount(()=>{window.clearTimeout(tracking);detailSeq++});
 /** 按原运行号读详情；过时响应丢弃，旧 v1 404 不当作错误。 */
 async function loadDetail(runId: string, options: { force?: boolean } = {}) {
   if (!runId) return;
   if (!options.force && detail.value?.run.run_id === runId) return;
-  detail.value = null; detailError.value = '';
+  window.clearTimeout(tracking);
+  if(detail.value?.run.run_id!==runId||!inProgress.value)detail.value=null;
+  detailError.value = '';
   const seq = ++detailSeq;
   detailLoading.value = true;
   const result = await apiClient.get<RunDetail>(`/api/workbench/analysis/market/runs/${runId}`);
@@ -78,15 +86,33 @@ async function loadDetail(runId: string, options: { force?: boolean } = {}) {
     detailError.value = `运行 #${runId} 的分析日期为 ${result.data.run.target_date}`;
     return;
   }
+  const wasActive=inProgress.value;
   detail.value = result.data;
+  if(inProgress.value)tracking=window.setTimeout(()=>{if(seq===detailSeq&&runId===selectedRun.value)void loadDetail(runId,{force:true})},6000);
+  else if(wasActive){
+    const updated=await apiClient.get<AnalysisTimeline>(`/api/workbench/analysis/market/timeline?date=${date.value}`);
+    if(seq!==detailSeq||runId!==selectedRun.value)return;
+    if(updated.ok)timeline.value=updated.data;
+  }
   void resolveNames(reportOfDetail(result.data));
 }
 const quotes = computed(() => new Map(board.value?.indices.map(q => [q.code,q])));
 const primaryMap = new Map(primary.map(p => [p.code, p]));
 const otherQuotes = computed(() => board.value?.indices.filter(q => !primary.some(p => p.code === q.code)) ?? []);
 const scenarios = computed(() => current.value?.scenarios ?? []);
+const commentarySummary = computed(() => recordedText(current.value?.commentary?.summary, ''));
+const commentaryFindings = computed(() => (current.value?.commentary?.findings ?? []).map((finding) => {
+  const title = recordedText(finding.title);
+  return {
+    title,
+    detail: recordedText(finding.detail),
+    counter: recordedText(finding.counter, ''),
+    sources: formatEvidenceList(finding.evidence_refs ?? []),
+  };
+}));
 const refreshKey = ref(0);
 const selectedName = computed(()=>primaryMap.get(selectedCode.value)?.name??selectedCode.value);
+const selectedConclusion = computed(() => current.value?.indices?.find(i => i.index_code === selectedCode.value));
 const headline = computed(()=>{
   const r=current.value;
   if(!r)return '';
@@ -223,7 +249,11 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
       </div>
       <span class="sk-note muted num">正在读取 {{ date || "所选日" }} 的行情与分析…</span>
     </div>
-    <section v-if="isViewingFailedRun && detail" class="card" data-testid="run-failure">
+    <section v-if="inProgress && detail" class="card" role="status">
+      <div class="card-head"><h2>正在分析 · #{{detail.run.run_id}}</h2><span class="pill">{{STATUS_LABELS[detail.run.status]??'处理中'}}</span></div>
+      <p class="muted">{{beijingMinutes(detail.run.analysis_at)}} · {{detailError?'自动更新已暂停，请刷新当前记录。':'完成后将自动显示本次报告，无需重新执行。'}}</p>
+    </section>
+    <section v-else-if="isViewingFailedRun && detail" class="card" data-testid="run-failure">
       <div class="card-head">
         <h2>{{ detail.run.status === 'cancelled' ? '本次运行已取消' : detail.run.status === 'failed' ? '本次运行失败，未产出报告' : '本次运行尚未产出报告' }}</h2>
         <span class="pill" :class="detail.run.status === 'failed' ? 'bad' : 'warn'">
@@ -245,7 +275,7 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
     <p v-if="detailError" role="alert">所选运行读取失败 · {{ detailError }} <button class="btn" @click="loadDetail(selectedRun)">重试</button></p>
     <p v-if="error" role="alert" class="form-actions">读取失败 · {{ error }} <button class="btn" @click="loadLocation(true)">重试</button></p>
     <template v-if="!loading">
-      <section v-if="current && !isViewingFailedRun" class="card briefing">
+      <section v-if="current && !isViewingFailedRun" id="commentary" class="card briefing">
         <div class="meta-line">
           <h2>{{kinds[current.kind]}}</h2>
           <span class="pill" :class="current.formal?'ok':'warn'">{{detail?.unpublished?'未发布':current.formal?'正式':current.late?'非正式 · 迟到补录':'非正式'}}</span>
@@ -255,6 +285,23 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
           <span v-if="runAsOf">基准行情 {{beijingMinutes(runAsOf)}}</span>
         </div>
         <div v-if="headline" class="lead">{{headline}}</div>
+        <p v-if="commentarySummary && commentarySummary !== headline" class="commentary-summary">{{commentarySummary}}</p>
+        <p v-if="recordedText(current.commentary?.invalidation, '')" class="commentary-invalidation">改判条件 · {{recordedText(current.commentary?.invalidation, '')}}</p>
+        <RecomputedFacts :key="selectedRun" label="盘面解读" :items="current.commentary?.recomputed" />
+        <RecomputedFacts :key="selectedRun + ':' + selectedCode" :label="selectedName" :items="selectedConclusion?.recomputed" :impact="selectedConclusion?.case_impact" />
+        <details v-if="commentaryFindings.length" class="commentary-research">
+          <summary>研究依据 {{ commentaryFindings.length }} 条 · 反证 {{ commentaryFindings.filter(f => f.counter).length }} 条</summary>
+          <ol class="findings"><li v-for="(f, i) in commentaryFindings" :key="i">
+            <strong v-if="f.title">{{ f.title }}</strong>
+            <p v-if="f.detail">{{ f.detail }}</p>
+            <p v-if="f.counter" class="muted">反证 · {{ f.counter }}</p>
+            <p v-else class="muted">反证 · 未记录</p>
+            <div v-if="f.sources.length" class="evidence-tags">
+              <span v-for="(ev, idx) in f.sources" :key="idx" class="evidence-tag">{{ ev }}</span>
+            </div>
+            <p v-if="!f.sources.length" class="muted">依据来源 · 未记录</p>
+          </li></ol>
+        </details>
         <div v-if="current.kind==='preopen'&&current.overseas_indices?.length" class="highlights num">
           <span v-for="q in current.overseas_indices" :key="q.code" :title="q.source">{{q.name}}
             <template v-if="q.session==='asia_morning'">开盘 <b v-if="q.open_change_pct!=null" :class="q.open_change_pct>0?'up':q.open_change_pct<0?'down':''">{{signed(q.open_change_pct)}}%</b><template v-else>缺失</template> → </template>
@@ -263,9 +310,9 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
         </div>
         <p v-if="detail?.unpublished">已收 {{current.indices?.length??0}} / 4 项，仅展示本次有效回执。{{failureReason}}</p>
         <p v-else-if="nonFormalNotice" class="muted">{{nonFormalNotice}}<template v-if="detail?.run.finished_at"> · 完成于 {{beijingMinutes(detail.run.finished_at)}}</template></p>
-        <div v-if="current.commentary?.findings?.length" class="highlights"><span v-for="f in current.commentary.findings.filter(f=>f.title!==headline).slice(0,3)" :key="f.title">{{recordedText(f.title)}}</span></div>
         <details v-if="materialGaps.length" class="gap-notes" data-testid="material-gaps"><summary>影响判断的缺项 · {{materialGaps.length}} 项</summary><ul><li v-for="gap in materialGaps" :key="gap">{{gap}}</li></ul></details>
       </section>
+      <IntradayReview v-if="current?.kind==='intraday' && !detail?.unpublished && !isViewingFailedRun" :run="selectedRun" :prior="priorRun(timeline?.items||[],selectedRun)" :code="selectedCode" :name="selectedName" />
       <div v-if="detailLoading" role="status" class="card">正在读取所选分析时点…</div>
       <MarketMatrix v-else-if="current?.indices?.length && !isViewingFailedRun" v-model:code="selectedCode" :report="current" :as-of="runAsOf" :unpublished="!!detail?.unpublished" />
       <section v-else-if="!isViewingFailedRun" class="card"><div class="card-head"><h2>指数情况</h2><small class="muted">{{ date }} 日线<span v-if="board?.prev_open_date"> · 对比 {{ board.prev_open_date }}</span></small></div>
@@ -277,7 +324,7 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
         <details v-if="otherQuotes.length" class="quiet"><summary>其他指数（{{ otherQuotes.length }}）</summary><div class="form-actions"><button v-for="q in otherQuotes" :key="q.code" class="btn small" @click="openMarketDrawer({...q,kind:'index'})">{{ q.name }} {{ q.close?.toFixed(2) ?? '暂无收盘' }}<template v-if="q.change_pct != null"> · {{ signed(q.change_pct) }}%</template></button></div></details>
       </section>
 
-      <section v-else class="card quiet-board">
+      <section v-else-if="!inProgress" class="card quiet-board">
         <details>
           <summary>查看 {{ date }} 当日收盘行情参考（与上述未成功运行无关）</summary>
           <div v-if="quotesAvailable" class="quote-grid" style="margin-top:10px"><button v-for="index in primary" :key="index.code" class="quote" :style="{'--index-color':index.color}" :aria-label="`${index.name}，查看行情`" @click="openMarketDrawer({...index,kind:'index'})">
@@ -286,21 +333,6 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
             <span :class="{ up:(quotes.get(index.code)?.change_pct ?? 0)>0, down:(quotes.get(index.code)?.change_pct ?? 0)<0 }">{{ quotes.get(index.code)?.change_pct == null ? '涨跌幅暂无' : `${signed(quotes.get(index.code)!.change_pct!)}%` }}</span>
           </button></div>
         </details>
-      </section>
-
-      <section v-if="current?.commentary && !isViewingFailedRun" id="commentary" class="card"><div class="card-head"><h2>今日盘面解读</h2><span class="muted">{{ current.target_date }}</span></div>
-        <p class="commentary-summary">{{ recordedText(current.commentary.summary) }}</p>
-        <ol class="findings"><li v-for="(f, i) in current.commentary.findings" :key="i"><strong>{{ recordedText(f.title) }}</strong>
-          <p>{{ recordedText(f.detail) }}</p>
-          <p v-if="f.counter" class="muted">反证 · {{ recordedText(f.counter) }}</p>
-          <details v-if="f.evidence_refs?.length" class="evidence-fold">
-            <summary>依据来源（{{ formatEvidenceList(f.evidence_refs).length }}）</summary>
-            <div class="evidence-tags">
-              <span v-for="(ev, idx) in formatEvidenceList(f.evidence_refs)" :key="idx" class="evidence-tag">{{ ev }}</span>
-            </div>
-          </details>
-        </li></ol>
-        <p class="muted">改判条件 · {{ recordedText(current.commentary.invalidation) }}</p>
       </section>
 
       <section v-if="!isViewingFailedRun && !detailLoading && !current?.indices?.length" class="card">
@@ -319,6 +351,7 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
       </section>
       <section v-if="!isViewingFailedRun" id="recap" class="card"><div class="card-head"><h2>{{selectedName}} · 预期变化与复盘</h2><span v-if="recap" class="pill">{{ states[recap.artifact_class] }}</span><UiSelect v-if="recaps.length > 1" v-model="selectedRecap" aria-label="复盘版本" :options="recaps.map(r => ({value:r.run_id,label:versionLabel(r)}))" /></div>
         <p v-if="!recapsAvailable" class="muted">复盘读取失败。</p><p v-else-if="!recap" class="muted">{{ date }} 暂无复盘记录。</p>
+        <RecomputedFacts :key="selectedRecap" label="复盘" :items="recap?.recomputed" />
         <MarketJourney :day="date" :previous="board?.prev_open_date??''" :code="selectedCode" :name="selectedName" :recap="recap??null" :selected-run="selectedRun" :refresh-key="refreshKey" />
       </section>
     </template>
@@ -370,14 +403,16 @@ summary { cursor:pointer;width:fit-content }
 .overview .muted { margin:5px 0 }
 .quote,.forecast-option { transition:background-color var(--hs-dur-fast) var(--hs-ease-out),border-color var(--hs-dur-fast) var(--hs-ease-out) }
 .quote:hover,.forecast-option:hover { background:var(--hs-bg-surface-hover);border-color:var(--hs-border-strong) }
-.commentary-summary { margin:4px 0 12px;font-size:15px;line-height:1.7 }
-.findings { margin:0 0 10px;padding-left:20px;display:grid;gap:10px }
-.findings li { font-size:14px;line-height:1.65 }
+.commentary-summary { margin:6px 0 0;font-size:15px;line-height:1.7;color:var(--hs-text-primary) }
+.commentary-invalidation { color:var(--hs-status-warn);font-size:13px;line-height:1.65 }
+.commentary-research { margin-top:8px;font-size:13px;color:var(--hs-text-secondary) }
+.commentary-research summary { cursor:pointer;color:var(--hs-text-secondary) }
+.commentary-research .findings { margin:10px 0 0;padding-left:20px;display:grid;gap:10px }
+.findings li { font-size:13px;line-height:1.65 }
+.findings strong { color:var(--hs-text-primary) }
 .findings p { margin:4px 0 0 }
-.evidence-fold { margin-top:6px;font-size:12px;color:var(--ink-2) }
-.evidence-fold summary { cursor:pointer;color:var(--ink-2) }
 .evidence-tags { display:flex;flex-wrap:wrap;gap:6px;margin-top:6px }
-.evidence-tag { padding:2px 8px;border-radius:999px;background:var(--hs-bg-inset);color:var(--ink-2);font-size:12px }
+.evidence-tag { padding:2px 8px;border-radius:999px;background:var(--hs-bg-inset);color:var(--hs-text-secondary);font-size:12px }
 .failure-line { font-size:13px;overflow-wrap:anywhere }
 .quiet-board summary { font-size:13px;color:var(--ink-2) }
 /* 加载骨架：卡片等高，替换原来的单行「正在读取…」文字（DESIGN.md §6.2）。 */
@@ -408,5 +443,5 @@ summary { cursor:pointer;width:fit-content }
 
 .overview{min-width:0;overflow-wrap:anywhere}.briefing{border-left:3px solid var(--hs-accent);margin:12px 0;padding:13px 16px}.meta-line,.highlights,.references{display:flex;align-items:baseline;gap:6px 12px;flex-wrap:wrap;font-size:13px;color:var(--hs-text-secondary)}.meta-line h2{font-size:15px;color:var(--hs-text-primary);margin:0}.stamp{margin-left:auto}.lead{font-size:17px;font-weight:650;line-height:1.55;margin-top:6px}.highlights{margin-top:8px}.highlights span{background:var(--hs-bg-inset);padding:4px 8px;border-radius:5px}.gap-notes summary{color:var(--hs-status-warn);font-size:13px}.gap-notes,.briefing p{font-size:13px;margin:6px 0 0}.references details[open]{flex-basis:100%}.references summary{font-size:13px}.overview :deep(.analysis-points){margin-bottom:8px}.overview :deep(.points-head){margin-bottom:3px}.overview :deep(.points-list){padding:3px 0}.overview #recap{scroll-margin-top:72px}.overview .card{min-width:0}.overview :deep(.point){min-height:32px}
 @media(max-width:767px){.stamp{margin:0}.meta-line{gap:4px 8px;font-size:12px}.lead{font-size:15px}.overview-head{gap:6px}.overview-head .date-control{gap:5px}.scenario-grid{grid-template-columns:1fr}.overview :deep(.point),.overview-head button{min-height:44px}.references{display:block}.references summary{padding:8px 0}}
-@media(max-width:767px){.briefing .highlights:not(.num){display:none}.briefing{padding:10px 12px}.overview-head{margin-bottom:6px}}
+@media(max-width:767px){.briefing .highlights:not(.num){display:none}.briefing{padding:10px 12px}.overview-head{margin-bottom:6px}.commentary-research summary{padding:8px 0}}
 </style>

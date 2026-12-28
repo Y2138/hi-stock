@@ -231,8 +231,7 @@ func TestPoolExperienceAnchorUsesFrozenBarDate(t *testing.T) {
 	}
 }
 
-// TestWatchToolsExposeExperienceSearch checks the watch Agent always gets the
-// read-only experience tool on top of its granted market tools.
+// Explicitly granted live sessions may include the read-only experience tool.
 func TestWatchToolsExposeExperienceSearch(t *testing.T) {
 	store := maintenanceTestStore(t)
 	w := &WatchExecutors{store: store}

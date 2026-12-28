@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 type researchMeter func(context.Context, *ModelConfig, []Message, []ToolSpec, ChatOptions) (*ChatResponse, error)
@@ -16,72 +15,6 @@ func (m researchMeter) NextTurn(context.Context, *CallOwner, string, int64) erro
 }
 func (m researchMeter) Call(ctx context.Context, cfg *ModelConfig, msgs []Message, tools []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
 	return m(ctx, cfg, msgs, tools, opts)
-}
-
-func researchTestTools() []RegisteredTool {
-	h := func(context.Context, json.RawMessage) (any, error) { panic("bypassed evidence hook") }
-	return []RegisteredTool{
-		{Spec: ToolSpec{Name: "read"}, FrozenProjection: true, Handler: h},
-		{Spec: ToolSpec{Name: "live"}, Kind: ToolKindEvidence, Handler: h},
-		{Spec: ToolSpec{Name: "write"}, Kind: ToolKindAction, FrozenProjection: true, Handler: h},
-		{Spec: ToolSpec{Name: "submit"}, Kind: ToolKindSubmit, FrozenProjection: true, Handler: h},
-	}
-}
-
-func TestRunResearchBounded(t *testing.T) {
-	for _, tc := range []struct{ rounds, calls, wantTurns, wantReads int }{
-		{0, 2, 0, 0}, {1, 0, 0, 0}, {1, 4, 1, 1}, {2, 2, 2, 2}, {3, 4, 3, 3},
-	} {
-		var turns, reads, reports, events, held int
-		meter := researchMeter(func(ctx context.Context, _ *ModelConfig, msgs []Message, specs []ToolSpec, opts ChatOptions) (*ChatResponse, error) {
-			turns++
-			if held != 1 || len(specs) != 1 || specs[0].Name != "read" || opts.MaxTokens != 100 || opts.ForceTool != "" {
-				t.Fatalf("slot=%d specs=%v opts=%v", held, specs, opts)
-			}
-			if turns > 1 && (msgs[len(msgs)-1].Content != `{"rows":[1]}` || msgs[2].Content != "") {
-				t.Fatalf("unexpected history: %+v", msgs)
-			}
-			resp := &ChatResponse{Content: "fabricated", Usage: Usage{TotalTokens: 20}}
-			if turns == 1 {
-				resp.ToolCalls = []ToolCall{{ID: "a", Name: "read", Arguments: `{}`}}
-			} else if turns == 2 {
-				resp.ToolCalls = []ToolCall{{ID: "b", Name: "read", Arguments: `{"k":1}`}, {ID: "c", Name: "read", Arguments: `{"k":2}`}}
-			}
-			return resp, nil
-		})
-		opts := LoopOptions{ModelOutputLimit: 100, RequiredSubmission: "submit", ForceRequiredTool: true,
-			PlanSubmission: func() (ToolSpec, string) { panic("unexpected submission") },
-			BeforeModel:    func(context.Context) (func(), error) { held++; return func() { held-- }, nil },
-			OnModelTurn: func(_ int, _ time.Duration, u Usage, err error) {
-				if err != nil || u.TotalTokens != 20 || held != 0 {
-					t.Fatal(u, err, held)
-				}
-				reports++
-			},
-			Invoke: func(_ context.Context, tool RegisteredTool, args json.RawMessage) (any, error) {
-				if held != 0 || tool.Spec.Name != "read" {
-					t.Fatal(held, tool.Spec.Name)
-				}
-				reads++
-				return EvidenceResult{Payload: json.RawMessage(`{"rows":[1]}`)}, nil
-			},
-			OnToolCall: func(_ int, _ ToolCall, _ time.Duration, n int, err error) {
-				if n != len(`{"rows":[1]}`) || err != nil {
-					t.Fatal(n, err)
-				}
-				events++
-			},
-		}
-		got, err := RunResearch(WithMeter(t.Context(), meter, CallOwner{}), NewClient(0), &ModelConfig{BaseURL: "https://example.invalid"}, "system", "prompt", researchTestTools(), opts, tc.rounds, tc.calls)
-		if err != nil || turns != tc.wantTurns || reports != turns || reads != tc.wantReads || events != reads || len(got) != reads {
-			t.Fatalf("%+v: turns=%d reports=%d reads=%d events=%d results=%s err=%v", tc, turns, reports, reads, events, got, err)
-		}
-		for _, raw := range got {
-			if string(raw) != `{"rows":[1]}` {
-				t.Fatal(string(raw))
-			}
-		}
-	}
 }
 
 func TestPlannedSubmissionsKeepUsageAcrossIndependentRequests(t *testing.T) {
@@ -106,64 +39,79 @@ func TestPlannedSubmissionsKeepUsageAcrossIndependentRequests(t *testing.T) {
 	}
 }
 
-func TestRunResearchGuardrails(t *testing.T) {
-	for _, name := range []string{"submit", "live", "write", "args", "duplicate", "invalid", "oversized", "missing-hook", "context", "overrun", "timeout", "retry"} {
-		t.Run(name, func(t *testing.T) {
-			var turns, reads int
-			meter := researchMeter(func(ctx context.Context, _ *ModelConfig, _ []Message, _ []ToolSpec, _ ChatOptions) (*ChatResponse, error) {
-				turns++
-				call := ToolCall{Name: "read", Arguments: `{"x":1}`}
-				resp := &ChatResponse{Usage: Usage{TotalTokens: 50}}
-				switch name {
-				case "submit", "live", "write":
-					call.Name = name
-				case "args":
-					call.Arguments = `[]`
-				case "duplicate":
-					if turns > 1 {
-						call.Arguments = `{ "x" : 1 }`
-					}
-				case "overrun":
-					resp.Usage.PromptTokens = 2000001
-				case "timeout":
-					<-ctx.Done()
-					return nil, ctx.Err()
-				case "retry":
-					return nil, errProviderConnection
-				}
-				resp.ToolCalls = []ToolCall{call}
-				return resp, nil
-			})
-			cfg := &ModelConfig{BaseURL: "https://example.invalid"}
-			opts := LoopOptions{Timeout: time.Second, Invoke: func(context.Context, RegisteredTool, json.RawMessage) (any, error) {
-				reads++
-				switch name {
-				case "invalid":
-					return json.RawMessage(`{`), nil
-				case "oversized":
-					return strings.Repeat("a", 256<<10), nil
-				}
-				return json.RawMessage(`{}`), nil
-			}}
-			wantTurns, wantReads, wantResults, wantErr := 1, 0, 0, true
-			switch name {
-			case "duplicate", "overrun":
-				wantTurns, wantReads, wantResults, wantErr = 2, 1, 1, false
-			case "invalid", "oversized":
-				wantReads = 1
-			case "missing-hook":
-				opts.Invoke = nil
-				wantTurns = 0
-			case "context":
-				cfg.ContextWindow = 1
-				wantTurns, wantErr = 0, false
-			case "timeout":
-				opts.ModelTurnTimeout = time.Millisecond
+func TestPlanResearchToolsKeepStageHistory(t *testing.T) {
+	tool := func(name string, kind ToolKind) RegisteredTool {
+		return RegisteredTool{Spec: ToolSpec{Name: name}, Kind: kind, Handler: func(context.Context, json.RawMessage) (any, error) {
+			panic("bypassed Invoke")
+		}}
+	}
+	read, action, submit := tool("read", ""), tool("action", ToolKindAction), tool("submit", ToolKindSubmit)
+	var turn, attempts, accepted int
+	opts := LoopOptions{MaxSteps: 5, PlanResearchTools: []string{"read", "action"}, ForceRequiredTool: true,
+		PlanSubmission:     func() (ToolSpec, string) { return submit.Spec, "submit" },
+		SubmissionComplete: func() bool { return accepted == 2 },
+		Invoke: func(_ context.Context, t RegisteredTool, args json.RawMessage) (any, error) {
+			if t.Spec.Name == "read" && string(args) == `{"fail":true}` {
+				return nil, errors.New("research unavailable")
 			}
-			got, err := RunResearch(WithMeter(t.Context(), meter, CallOwner{}), NewClient(0), cfg, "", "prompt", researchTestTools(), opts, 3, 4)
-			if (err != nil) != wantErr || turns != wantTurns || reads != wantReads || len(got) != wantResults || name == "timeout" && !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("turns=%d reads=%d results=%s err=%v", turns, reads, got, err)
+			if t.Spec.Name == "submit" {
+				if attempts == 0 {
+					attempts++
+					return nil, errors.New("SUBMISSION_REJECTED: invalid report")
+				}
+				accepted++
 			}
-		})
+			return t.Spec.Name, nil
+		},
+	}
+	meter := researchMeter(func(_ context.Context, _ *ModelConfig, msgs []Message, specs []ToolSpec, chat ChatOptions) (*ChatResponse, error) {
+		turn++
+		if len(specs) != map[bool]int{true: 3, false: 1}[turn < 5] || specs[0].Name != submit.Spec.Name || (chat.ForceTool != "") != (turn == 5) {
+			t.Fatalf("turn %d specs=%v force=%q", turn, specs, chat.ForceTool)
+		}
+		want := []int{1, 3, 5, 7, 1}[turn-1]
+		if len(msgs) != want {
+			t.Fatalf("turn %d messages=%+v", turn, msgs)
+		}
+		if turn == 2 && msgs[2].Content != `"read"` {
+			t.Fatalf("turn %d read=%+v", turn, msgs[2])
+		}
+		if turn == 3 && (!strings.Contains(msgs[4].Content, "SUBMISSION_REJECTED") || msgs[2].Content != `"read"`) {
+			t.Fatalf("turn %d rejected/multi result history=%+v", turn, msgs)
+		}
+		if turn == 5 && (msgs[0].Role != "user" || len(msgs) != 1) {
+			t.Fatalf("turn %d history=%+v", turn, msgs)
+		}
+		next := []ToolCall{{"1", "read", "{}"}, {"2", "submit", `{"bad":true}`}, {"3", "action", "{}"}, {"4", "submit", "{}"}, {"5", "submit", "{}"}}[turn-1]
+		return &ChatResponse{ToolCalls: []ToolCall{next}}, nil
+	})
+	result, err := RunAgentLoopWithOptions(WithMeter(t.Context(), meter, CallOwner{}), NewClient(0), &ModelConfig{BaseURL: "https://example.invalid"}, "", "", []RegisteredTool{read, action, submit}, opts)
+	if err != nil || turn != 5 || accepted != 2 || result.FinalText != `"submit"` {
+		t.Fatal(turn, accepted, result, err)
+	}
+}
+
+func TestPlanResearchToolsStopOnLastStep(t *testing.T) {
+	invoke := 0
+	research, submit := RegisteredTool{Spec: ToolSpec{Name: "read"}, Handler: func(context.Context, json.RawMessage) (any, error) { invoke++; return "read", nil }},
+		RegisteredTool{Spec: ToolSpec{Name: "submit"}, Kind: ToolKindSubmit, Handler: func(context.Context, json.RawMessage) (any, error) { invoke++; return "submit", nil }}
+	turn := 0
+	meter := researchMeter(func(_ context.Context, _ *ModelConfig, _ []Message, specs []ToolSpec, _ ChatOptions) (*ChatResponse, error) {
+		turn++
+		if len(specs) != 1 || specs[0].Name != "submit" || turn > 1 {
+			t.Fatalf("turn=%d specs=%v", turn, specs)
+		}
+		return &ChatResponse{ToolCalls: []ToolCall{{ID: "read", Name: "read", Arguments: `{}`}, {ID: "submit", Name: "submit", Arguments: `{}`}}}, nil
+	})
+	opts := LoopOptions{MaxSteps: 1, ForceRequiredTool: true, PlanResearchTools: []string{"read"}, PlanSubmission: func() (ToolSpec, string) { return submit.Spec, "submit" }, Invoke: func(_ context.Context, tool RegisteredTool, _ json.RawMessage) (any, error) {
+		if tool.Spec.Name != "submit" {
+			t.Fatal("invoked research on last step")
+		}
+		invoke++
+		return "submit", nil
+	}}
+	result, err := RunAgentLoopWithOptions(WithMeter(t.Context(), meter, CallOwner{}), NewClient(0), &ModelConfig{BaseURL: "https://example.invalid"}, "", "", []RegisteredTool{research, submit}, opts)
+	if err != nil || invoke != 1 || result.FinalText != `"submit"` {
+		t.Fatal(err, invoke, result)
 	}
 }

@@ -18,7 +18,19 @@ export function mainScenario(scenarios?: ScenarioView[]) {
     .sort((a,b) => b.probability - a.probability || Number(b.key==='base') - Number(a.key==='base'))[0];
 }
 
+export interface CaseImpact {
+  claim_id: string;
+  decision: '采纳' | '不采纳' | '暂缓';
+  reason: string;
+  run_id: number;
+  revision: number;
+  for_date: string;
+}
+
 export interface IndexConclusionView {
+  case_impact?: CaseImpact | null;
+  recomputed?: string[];
+  close_forecast?: {point_pct?:number|null; up_probability_pct?:number|null};
   judgement?: {outlook:string;action:string;risk:string;drivers:string[];levels:{kind:'支撑'|'压力'|'确认'|'失效';low:number;high:number;basis:string}[]};
   decision?: string; opening_outlook?:string; adjust_reason?: string; evidence_refs?: string[];
   index_code: string;
@@ -27,6 +39,7 @@ export interface IndexConclusionView {
 }
 
 export interface CommentaryView {
+  recomputed?: string[];
   summary: string;
   findings: Array<{ title: string; detail: string; evidence_refs: string[]; counter?: string | null }>;
   invalidation: string;
@@ -34,6 +47,8 @@ export interface CommentaryView {
 }
 
 export interface MarketReport {
+  recomputed?: string[];
+  forecast_freeze?: {parent_run_id?:number;run_id:number;kind:string;formal:boolean;for_date:string;replay:boolean;rule:string};
   plan_date?:string; created_at?:string; late?:boolean; snapshot?:{as_of?:string}; adjust_reason?:string;
   run_id: string;
   kind: 'postclose' | 'preopen' | 'recap' | 'intraday';

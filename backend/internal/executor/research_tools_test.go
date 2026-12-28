@@ -26,7 +26,9 @@ func TestResearchToolScope(t *testing.T) {
 }
 
 func TestMarketStudyScope(t *testing.T) {
+	at := time.Date(2025, 1, 6, 10, 0, 0, 0, marketTZ)
 	f := marketFacts{History: []marketBar{{Code: "A", Ref: "a"}, {Code: "B", Ref: "b"}}, Previous: []marketPrior{{Indices: json.RawMessage(`[{"index_code":"A","facts_refs":["hidden"]},{"index_code":"B"}]`)}}}
+	f.AsOf, f.Cutoff = at, at
 	branch := FrozenJobBranch{}
 	if len(marketStudyTools("postclose", branch, f)) != 0 {
 		t.Fatal("unauthorized branch")
@@ -38,12 +40,6 @@ func TestMarketStudyScope(t *testing.T) {
 	}
 	if _, err := tools[1].Handler(t.Context(), json.RawMessage(`{"kind":"memory"}`)); err == nil {
 		t.Fatal("memory bypass")
-	}
-	if room := marketStudyRoom("postclose", branch, f, marketResult{}, 4096); room > 0 {
-		t.Fatal("research crowded out submission")
-	}
-	if room := marketStudyRoom("postclose", branch, marketFacts{Gaps: []string{strings.Repeat("a", 72000)}}, marketResult{}, 128000); room <= 0 {
-		t.Fatal("independent receipts incorrectly consumed a shared allowance")
 	}
 	stage := marketStageFacts(f, "intraday", "A")
 	refs := marketFactRefs(stage)

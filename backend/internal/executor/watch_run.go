@@ -120,15 +120,31 @@ func (w *WatchExecutors) ready(ctx context.Context, day, code string) ([]string,
 	return gaps, nil
 }
 
-func (w *WatchExecutors) saveWatch(ctx context.Context, id int64, artifacts []any, gaps []string) error {
+func (w *WatchExecutors) saveWatch(ctx context.Context, id int64, artifacts []any, gaps []string, attempt int, code string, slot watchSlot) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	raw, _, err := w.store.Blobs.MaybeOffload(string(agentTaskJSON(artifacts)), storage.DefaultOffloadThreshold)
 	if err != nil {
 		return err
 	}
-	_, err = w.store.OLTP.Exec(ctx, `UPDATE job_run SET artifacts=?,data_gaps=? WHERE id=? AND status='running'`, raw, string(agentTaskJSON(append([]string{}, gaps...))), id)
-	return err
+	return w.store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE job_run SET artifacts=?,data_gaps=? WHERE id=? AND status='running' AND attempt_count=?`, raw, string(agentTaskJSON(append([]string{}, gaps...))), id, attempt)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errors.New("STALE_ATTEMPT")
+		}
+		if attempt != 1 || slot.Status != "success" || slot.Output == nil || slot.Output.Filing == nil {
+			return nil
+		}
+		claim, err := slot.Output.Filing.claim(code, slot.Updated)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO research_claim(claim_id,run_id,domain,for_date,published_at,body) VALUES(?,?,'disclosure_shadow',?,?,?)`, fmt.Sprintf("watch-filing:%d:%s:%s:%s", id, slot.AgentID, code, claim.ReportPeriod), id, claim.ForDate, slot.Updated.Format(time.RFC3339Nano), string(agentTaskJSON(claim)))
+		return err
+	})
 }
 
 func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[string]any) (string, error) {
@@ -269,7 +285,7 @@ func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[st
 		}
 		return out
 	}
-	if err = w.saveWatch(ctx, runID, []any{a}, gaps()); err != nil {
+	if err = w.saveWatch(ctx, runID, []any{a}, gaps(), attempt, code, watchSlot{}); err != nil {
 		return "", err
 	}
 	for _, k := range slices.Sorted(maps.Keys(a.Slots)) {
@@ -298,7 +314,7 @@ func (w *WatchExecutors) Research(ctx context.Context, runID int64, input map[st
 			s.Output = nil
 		}
 		a.Slots[k] = s
-		if err = w.saveWatch(ctx, runID, []any{a}, gaps()); err != nil {
+		if err = w.saveWatch(ctx, runID, []any{a}, gaps(), attempt, code, s); err != nil {
 			return "", err
 		}
 	}

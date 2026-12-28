@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hi-stock/backend/internal/indicators"
 )
 
 const renewSubmission = `{"entry_id":"8","code":"600001.SH","day":"2026-12-22","next":"2026-12-23","close":10,"decision":"ready","anchor":"最高价","focus":"回款改善能否延续","intraday":"观察缩量回踩后的承接","check":"年报核实应收周转","cancel":"若应收恶化则暂停","reason":"缩量回落，需放量确认趋势，回款改善仍须经营现金流印证。","gaps":[]}`
@@ -42,9 +44,10 @@ func TestEntryRenewModelSingleSource(t *testing.T) {
 	const code, day, next = "600001.SH", "2026-12-22", "2026-12-23"
 	at := time.Date(2026, 12, 22, 15, 0, 0, 0, marketTZ)
 	target := manualTarget{ID: "8", Code: code, AgentID: 1, VersionID: 1, ModelID: 72, Tools: []string{"market", "financial"}, Prompt: "负责人提示", Facts: map[string]any{"entry_id": int64(8), "preset": "价值二-企业质量派", "instrument_code": code, "entry_evidence": "回款改善", "review_reason": "旧条件过期", "review_next_check": "核实现金流", "private": "不应出现"}}
+	target.Tools = []string{"market", "financial", "indicator"}
 	target.Finance = map[string]any{"financial": map[string]any{"rows": []map[string]any{{"code": code, "available_at": at, "net_profit": 100}, {"code": "600002.SH", "available_at": at, "ref": "不应出现"}, {"code": code, "available_at": at.Add(time.Hour), "ref": "不应出现"}}}}
 	high, low, volume := 10.4, 9.8, 12345678.0
-	f := manualStockFacts{Price: &marketBar{Code: code, Date: day, Freq: "day", At: at, Close: 10, High: &high, Low: &low}, Phase: "postclose", Volume: &volume, VolumeUnit: "股"}
+	f := manualStockFacts{Price: &marketBar{Code: code, Date: day, Freq: "day", At: at, Close: 10, High: &high, Low: &low}, Phase: "postclose", Volume: &volume, VolumeUnit: "股", Indicators: &indicators.IndicatorPoint{MA60: &high}}
 	st := manualStock{Code: code, Price: 10, AsOf: at, Facts: f}
 	out, err := entryRenewModel(ctx, s, 915, day, next, at, target, st)
 	if err != nil || !strings.Contains(out["condition"].(string), "最高价 10.4 元") || out["focus"] != "回款改善能否延续" || out["gaps"].([]string) == nil {

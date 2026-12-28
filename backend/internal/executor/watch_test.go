@@ -27,7 +27,12 @@ func TestWatchDailyResearchAndReplay(t *testing.T) {
 	const secret = "watch-fixture-key-not-for-use"
 	model := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
 		var body struct {
-			Model    string
+			Model string
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
 			Messages []struct{ Role, Content string }
 		}
 		if e := json.NewDecoder(req.Body).Decode(&body); e != nil {
@@ -39,6 +44,11 @@ func TestWatchDailyResearchAndReplay(t *testing.T) {
 			t.Error("expected frozen evidence and model credentials")
 			res.WriteHeader(400)
 			return
+		}
+		for _, tool := range body.Tools {
+			if tool.Function.Name == "search_experiences" {
+				t.Error("market-only watch received memory")
+			}
 		}
 		if body.Model == "one" {
 			a.Add(1)

@@ -87,7 +87,7 @@ const jobRunSelect = `SELECT r.id, r.job_id, COALESCE(d.code, ''), COALESCE(r.ta
          ELSE COALESCE(r.formal, 0) END, COALESCE(r.artifacts, '[]'),
        COALESCE(r.data_gaps, '[]'), COALESCE(r.log, ''), COALESCE(r.result_md, ''),
        COALESCE(r.run_snapshot, ''), COALESCE(r.evidence_anchor_at, '')
-  FROM job_run r LEFT JOIN job_definition d ON d.id = r.job_id`
+  FROM (SELECT * FROM job_run WHERE COALESCE(scope_key,'') NOT IN ('trend_shadow','market_shadow','chip_shadow','relay_shadow')) r LEFT JOIN job_definition d ON d.id = r.job_id`
 
 func (w *Workbench) now() time.Time {
 	return time.Now()

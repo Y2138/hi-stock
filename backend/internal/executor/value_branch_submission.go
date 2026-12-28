@@ -12,19 +12,52 @@ import (
 	"time"
 
 	"hi-stock/backend/internal/llm"
+	"hi-stock/backend/internal/research"
 	"hi-stock/backend/internal/storage"
 )
 
-func valueSubmitSpec() llm.ToolSpec {
+type filingWindow struct {
+	ReportPeriod string `json:"report_period"`
+	ForDate      string `json:"for_date"`
+}
+
+func (f filingWindow) claim(code string, published time.Time) (research.DisclosureClaim, error) {
+	c := research.DisclosureClaim{Code: code, ReportPeriod: f.ReportPeriod, ForDate: f.ForDate, PublishedAt: published}
+	day := published.In(marketTZ)
+	if c.Validate() != nil || c.ReportPeriod <= day.Format(time.DateOnly) || c.ReportPeriod > day.AddDate(0, 0, 93).Format(time.DateOnly) || c.ForDate > day.AddDate(0, 0, 240).Format(time.DateOnly) {
+		return c, errors.New("filing 只接受未来93日内的季度末与期末之后、240日内的截止日")
+	}
+	return c, nil
+}
+
+func filingSchema() map[string]any {
 	str := marketJSONType("string")
-	picks := marketArray(marketObject(map[string]any{"code": str, "reason": str, "comparison": str, "gap": str}, "code", "reason", "comparison", "gap"))
-	picks["maxItems"] = 5
-	findings := marketArray(marketObject(map[string]any{
-		"code": str, "status": marketEnum("opportunity", "pending", "blocked", "no_opportunity"),
-		"role": marketEnum("watch", "compare", "exclude"), "watch_reason": str, "review_on": str,
-		"reason": str, "hypothesis": str, "counterexample": str, "next_check": str, "gap": str, "evidence_refs": marketArray(str),
-	}, "code", "status", "role", "reason", "next_check", "evidence_refs"))
-	return llm.ToolSpec{Name: valueSubmit, Description: "分三次依次提交短名单、逐股核验结论、总结。", Parameters: marketObject(map[string]any{"stage": marketEnum("shortlist", "conclusions", "complete"), "shortlist": picks, "conclusions": findings, "summary": str}, "stage")}
+	w := marketObject(map[string]any{"report_period": str, "for_date": str}, "report_period", "for_date")
+	w["type"] = []string{"object", "null"}
+	return w
+}
+
+func valueSubmitSpec(stage string, financial bool) llm.ToolSpec {
+	str := marketJSONType("string")
+	field, schema := stage, str
+	switch stage {
+	case "shortlist":
+		schema = marketArray(marketObject(map[string]any{"code": str, "reason": str, "comparison": str, "gap": str}, "code", "reason", "comparison", "gap"))
+		schema["minItems"], schema["maxItems"] = 1, 5
+	case "conclusions":
+		fields := map[string]any{
+			"code": str, "status": marketEnum("opportunity", "pending", "blocked", "no_opportunity"),
+			"role": marketEnum("watch", "compare", "exclude"), "watch_reason": str, "review_on": str,
+			"reason": str, "hypothesis": str, "counterexample": str, "next_check": str, "gap": str, "evidence_refs": marketArray(str),
+		}
+		if financial {
+			fields["filing"] = filingSchema()
+		}
+		schema = marketArray(marketObject(fields, "code", "status", "role", "reason", "next_check", "evidence_refs"))
+	case "complete":
+		field = "summary"
+	}
+	return llm.ToolSpec{Name: valueSubmit, Description: "仅提交当前阶段 " + stage + "；只传 stage 和 " + field + "。", Parameters: marketObject(map[string]any{"stage": marketEnum(stage), field: schema}, "stage", field)}
 }
 
 // Match blanket claims only: a missing period or metric is still a valid gap.
@@ -155,14 +188,34 @@ func (s *valueBranchState) accept(r valueReceipt) {
 }
 
 func (s *valueBranchState) submission(store *storage.Store, run sectorRun, b sectorIdentity) llm.RegisteredTool {
-	spec := valueSubmitSpec()
+	stage := "shortlist"
+	if s.Stage == "shortlist" {
+		stage = "conclusions"
+	} else if s.Stage == "conclusions" {
+		stage = "complete"
+	}
+	financial := slices.Contains(b.Tools, "financial")
+	spec := valueSubmitSpec(stage, financial)
 	return llm.RegisteredTool{Spec: spec, Version: valueReceiptVersion, Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
 		var r valueReceipt
 		if decodeMarketSubmission(args, &r) != nil {
 			return nil, errors.New("请检查价值研究提交字段与类型")
 		}
+		if r.Stage != stage || !onlyReceiptFields(args, spec.Parameters["required"].([]string)...) {
+			return nil, errors.New(spec.Description)
+		}
 		if err := s.validate(&r); err != nil {
 			return nil, err
+		}
+		for _, f := range r.Conclusions {
+			if f.Filing != nil {
+				if !financial || f.Role != "watch" {
+					return nil, errors.New("仅获财务授权的 watch 可登记报告窗口")
+				}
+				if _, err := f.Filing.claim(f.Code, run.Cutoff); err != nil {
+					return nil, err
+				}
+			}
 		}
 		scope := llm.SubmissionScope{RunID: run.ID, TaskCode: valueReceiptTask, BranchID: b.Branch, Stage: "value_" + r.Stage, SchemaVersion: valueReceiptVersion, AgentID: b.Agent, AgentVersionID: b.Version, ModelID: b.Model, Attempt: run.Attempt}
 		out, err := llm.SubmissionTool(store, scope, spec, func(json.RawMessage) (any, error) { return r, nil }).Handler(ctx, args)

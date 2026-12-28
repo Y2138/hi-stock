@@ -2,9 +2,12 @@ package workbench
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 
 	"hi-stock/backend/internal/httpserver"
+	"hi-stock/backend/internal/research"
 	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
@@ -41,6 +44,32 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 
 	mux.HandleFunc("GET /api/workbench/expectations", httpserver.Wrap(w.expectationList))
 	mux.HandleFunc("GET /api/workbench/analysis/market/runs/{runId}/forecast", httpserver.Wrap(w.marketForecast))
+	mux.HandleFunc("GET /api/workbench/analysis/market/runs/{runId}/intraday-review", httpserver.Wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		id, err := parseID(r.PathValue("runId"))
+		if err != nil || id <= 0 {
+			return nil, httpserver.BadRequest("无效盘中运行号")
+		}
+		v, err := research.IntradayReview(r.Context(), store, id, w.now())
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, research.ErrIntradayFreeze) {
+			return nil, httpserver.NotFound("该版本未保存可核验的盘中判断")
+		}
+		if errors.Is(err, research.ErrIntradayCutoff) {
+			return nil, httpserver.BadRequest("尚未到原判断发布时间")
+		}
+		if err != nil {
+			return nil, err
+		}
+		child, status, err := scheduler.ExistingReassessment(r.Context(), store, id, v.Day)
+		if err != nil {
+			return nil, err
+		}
+		return struct {
+			research.IntradayReport
+			Child   int64  `json:"shadow_run,omitempty"`
+			Status  string `json:"shadow_status,omitempty"`
+			Enabled bool   `json:"shadow_enabled"`
+		}{v, child, status, research.ShadowModes()["market_shadow"]}, nil
+	}))
 	mux.HandleFunc("GET /api/workbench/expectations/next-open", httpserver.Wrap(w.expectationNextOpen))
 	mux.HandleFunc("POST /api/workbench/expectations/postclose", httpserver.WrapStatus(w.expectationPostclose))
 	mux.HandleFunc("POST /api/workbench/expectations/preopen", httpserver.WrapStatus(w.expectationPreopen))
@@ -72,6 +101,19 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 		return scheduler.ValuePlanAt(r.Context(), store, w.now())
 	}))
 	mux.HandleFunc("GET /api/workbench/entry/plans", httpserver.Wrap(w.entryPlans))
+	mux.HandleFunc("GET /api/workbench/topic-review/{topic}", httpserver.Wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
+		v, err := research.VerifyTopic(r.Context(), store, r.PathValue("topic"), r.URL.Query().Get("day"), w.now())
+		if errors.Is(err, research.ErrTopicWindow) {
+			return nil, httpserver.BadRequest("主题核验日期无效")
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, httpserver.NotFound("所选日期暂无已发布主题结论")
+		}
+		if err != nil {
+			return nil, err
+		}
+		return v, nil
+	}))
 	mux.HandleFunc("GET /api/workbench/value/sources", httpserver.Wrap(w.valueSourcesList))
 	mux.HandleFunc("POST /api/workbench/value/adopt", httpserver.WrapStatus(w.valueAdoption))
 	mux.HandleFunc("GET /api/workbench/pool", httpserver.Wrap(w.pool))
