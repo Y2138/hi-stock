@@ -47,13 +47,80 @@ export function anchorLabel(anchorType: string | null | undefined): string {
   return key ? ANCHOR_LABEL[key] ?? key : "无锚";
 }
 
-/** 主题分组：有色金属（铜 / 锂 / 金 / 铝）与非有色单列主题。 */
+/** 周期分组与主题列表行：支持新版周期研究字段与旧版主题研究回退。 */
+export interface CyclicalSignal {
+  kind: string;
+  severity: "high" | "medium" | "info" | string;
+  label: string;
+  detail: string;
+}
+
+export interface CyclicalMetricsSummary {
+  trade_date: string;
+  driver_mode: "futures" | "capacity" | string;
+  commodity_code: string;
+  commodity_close: number | null;
+  commodity_ret_5d: number | null;
+  commodity_ret_20d: number | null;
+  commodity_ret_60d: number | null;
+  commodity_pct_rank: number | null;
+  window_days: number;
+  term_structure: string;
+  roll_yield_annual: number | null;
+  spread_label: string;
+  spread_value: number | null;
+  spread_delta_20d: number | null;
+  spread_pct_rank: number | null;
+  spread_trend: string;
+  divergence_state: string;
+  divergence_20d: number | null;
+  industry_ret_20d: number | null;
+  signals: CyclicalSignal[];
+  data_gaps: string[];
+  computed_at: string;
+}
+
+export interface CyclicalReportSummary {
+  topic_code: string;
+  trade_date: string;
+  run_id: string;
+  revision_no: number;
+  trigger_kind: string;
+  cycle_stage: string;
+  profit_transmission_md: string;
+  weekly_delta_md: string;
+  core_hypothesis: string;
+  counter_evidence: string;
+  falsification_triggers: string[];
+  value_handoff: { recommended?: boolean; reason?: string; priority_codes?: string[] };
+  symbols: Array<{
+    symbol_code: string;
+    symbol_name?: string;
+    chain_role?: string;
+    stance: string;
+    recommend_score: number;
+    valuation_note: string;
+    cost_edge?: string;
+    price_note: string;
+    entry_trigger?: string;
+    risk_note: string;
+  }>;
+  summary_md: string;
+  data_gaps: string[];
+  evidence_refs: string[];
+  created_at: string;
+}
+
 export interface TopicListRow {
   topic_code: string;
   name: string;
   job_code: string;
   branch_id: string;
   category: string;
+  driver_mode?: string;
+  spread_formula?: string;
+  commodity_codes?: string[];
+  industry_index_code?: string;
   latest_date: string;
   symbol_count: number;
   top_score: number | null;
@@ -61,6 +128,8 @@ export interface TopicListRow {
   verdict_count: number;
   latest_run_id: string;
   run_status: string;
+  latest_metrics?: CyclicalMetricsSummary | null;
+  latest_report?: CyclicalReportSummary | null;
 }
 
 export interface TopicGroup {
@@ -69,23 +138,37 @@ export interface TopicGroup {
   topics: TopicListRow[];
 }
 
-/** 有色金属分组键：同一任务下多条并行分支归为一组。 */
+/** 有色金属分组键：同一任务下多条并行分支归为一组（旧版兼容）。 */
 export const NONFERROUS_JOB = "topic_nonferrous";
 
+export const CYCLICAL_CATEGORY_ORDER = ["metals", "energy", "agri", "capacity"] as const;
+
+export const CYCLICAL_CATEGORY_LABEL: Record<string, string> = {
+  metals: "有色与能源金属",
+  energy: "能源与黑色",
+  agri: "农化与农牧",
+  capacity: "产能与运价周期",
+};
+
 /**
- * 按任务把主题分组：有色金属单成一组的四条分支，其余任务一任务一组。
+ * 分组规则：
+ * - 新版周期研究按 category（metals/energy/agri/capacity）聚成 4 大分组；
+ * - 旧版主题数据按 job_code 分组，保持向后兼容。
  * 组内顺序沿用接口顺序（sort_order），不重排。
  */
 export function groupTopics(topics: TopicListRow[]): TopicGroup[] {
   const groups: TopicGroup[] = [];
   const index = new Map<string, TopicGroup>();
   for (const topic of topics) {
-    const key = topic.job_code || topic.topic_code;
+    const isCyclicalCat = topic.category in CYCLICAL_CATEGORY_LABEL;
+    const key = isCyclicalCat ? topic.category : (topic.job_code || topic.topic_code);
     let group = index.get(key);
     if (!group) {
       group = {
         key,
-        label: key === NONFERROUS_JOB ? "有色金属" : topic.name,
+        label: isCyclicalCat
+          ? CYCLICAL_CATEGORY_LABEL[key]!
+          : (key === NONFERROUS_JOB ? "有色金属" : topic.name),
         topics: [],
       };
       index.set(key, group);
@@ -94,6 +177,124 @@ export function groupTopics(topics: TopicListRow[]): TopicGroup[] {
     group.topics.push(topic);
   }
   return groups;
+}
+
+// ---------------------------------------------------------------------------
+// 周期研究语义标签与格式化
+// ---------------------------------------------------------------------------
+
+export function driverModeLabel(mode: string | null | undefined): string {
+  return mode === "capacity" ? "产能驱动" : "期货驱动";
+}
+
+export function cycleStageLabel(stage: string | null | undefined): string {
+  switch ((stage ?? "").trim()) {
+    case "clearing": return "出清期";
+    case "bottoming": return "左侧筑底";
+    case "recovery": return "右侧复苏";
+    case "overheating": return "景气高点";
+    case "uncertain": return "待核";
+    default: return "未建档";
+  }
+}
+
+export function cycleStageTone(stage: string | null | undefined): "ok" | "warn" | "danger" | "accent" | "muted" {
+  switch ((stage ?? "").trim()) {
+    case "bottoming": return "accent";
+    case "recovery": return "ok";
+    case "overheating": return "danger";
+    case "clearing": return "warn";
+    default: return "muted";
+  }
+}
+
+export function termStructureLabel(structure: string | null | undefined): string {
+  switch ((structure ?? "").trim()) {
+    case "backwardation": return "Back 升水";
+    case "contango": return "Contango 贴水";
+    case "flat": return "平水";
+    default: return "—";
+  }
+}
+
+export function termStructureTone(structure: string | null | undefined): "ok" | "warn" | "danger" | "muted" {
+  switch ((structure ?? "").trim()) {
+    case "backwardation": return "danger";
+    case "contango": return "ok";
+    case "flat": return "muted";
+    default: return "muted";
+  }
+}
+
+export function divergenceLabel(state: string | null | undefined): string {
+  switch ((state ?? "").trim()) {
+    case "bottom_divergence": return "底部抗跌";
+    case "top_divergence": return "高位滞涨";
+    case "aligned": return "同向";
+    default: return "—";
+  }
+}
+
+export function divergenceTone(state: string | null | undefined): "accent" | "warn" | "muted" {
+  switch ((state ?? "").trim()) {
+    case "bottom_divergence": return "accent";
+    case "top_divergence": return "warn";
+    default: return "muted";
+  }
+}
+
+export function spreadTrendLabel(trend: string | null | undefined): string {
+  switch ((trend ?? "").trim()) {
+    case "expanding": return "扩张";
+    case "compressing": return "收窄";
+    case "stable": return "平稳";
+    default: return "—";
+  }
+}
+
+export function chainRoleLabel(role: string | null | undefined): string {
+  switch ((role ?? "").trim()) {
+    case "upstream_resource": return "上游资源";
+    case "integrated_leader": return "一体化龙头";
+    case "cost_leader": return "低成本龙头";
+    case "midstream_smelting": return "中游冶炼加工";
+    default: return "产业链标的";
+  }
+}
+
+export function stanceLabel(stance: string | null | undefined): string {
+  switch ((stance ?? "").trim()) {
+    case "left_watch": return "左侧跟踪";
+    case "right_entry": return "右侧关注";
+    case "hold_watch": return "中性观察";
+    case "avoid": return "回避";
+    default: return "待评估";
+  }
+}
+
+export function stanceTone(stance: string | null | undefined): "accent" | "strong" | "neutral" | "muted" {
+  switch ((stance ?? "").trim()) {
+    case "right_entry": return "strong";
+    case "left_watch": return "accent";
+    case "avoid": return "muted";
+    default: return "neutral";
+  }
+}
+
+export function triggerKindLabel(kind: string | null | undefined): string {
+  switch ((kind ?? "").trim()) {
+    case "weekly": return "周度研究";
+    case "event": return "异动复核";
+    case "manual": return "手动运行";
+    default: return kind ? kind : "研究";
+  }
+}
+
+export function formatSignedPct(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const sign = value > 0 ? "+" : value < 0 ? "" : "";
+  const arrow = value > 0 ? "▲" : value < 0 ? "▼" : "";
+  return `${arrow}${arrow ? " " : ""}${sign}${value.toFixed(2)}%`;
 }
 
 /** 在途状态：只有 running / prechecking 视为在途，其余（成功、失败、无运行）都不标点。 */

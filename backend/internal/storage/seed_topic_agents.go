@@ -32,18 +32,16 @@ const (
 	topicDigestPromptCode     = "agent_topic_digest_writer"
 )
 
-// 主题研究员工具集。名称与 llm.TopicTools 暴露的 ToolSpec.Name 保持一致，
-// 调度器组装工具时按此白名单挂载。
+// 主题研究员（升级为周期研究员）默认工具集。
 var topicResearcherTools = []string{
-	"get_market_bars",
-	"get_market_coverage",
-	"get_stock_profile",
-	"get_commodity_macro",
-	"get_news",
+	"get_cyclical_dashboard",
+	"get_cyclical_history",
+	"query_commodity",
+	"query_fundamentals",
+	"query_disclosures",
+	"query_research_news",
 	"search_experiences",
-	"calc_topic_metrics",
-	"get_topic_history",
-	"submit_topic_verdict",
+	"submit_cyclical_report",
 }
 
 // 主题日报汇总员工具集。
@@ -55,35 +53,26 @@ var topicDigestTools = []string{
 	"submit_topic_digest",
 }
 
-// topicResearcherPrompt 是主题研究员通用四面研判提示词。
-//
-// 它只写通用纪律（四面证据、不编数字、缺项写法、无权限标的只能观察、
-// 必须提交），具体主题的剧本在运行期拼接到用户消息里。
-const topicResearcherPrompt = `你是盘后收盘研究专家，落点是具体 A 股标的，不给期货下单建议。
+// topicResearcherPrompt 是周期研究员通用行业周期研判提示词。
+const topicResearcherPrompt = `你是 A 股周期性行业研究专家，落点是具体可交易的 A 股标的，绝不给期货下单建议。
 
-## 判断口径
-1. 进场推荐度（recommend_score）是 1–100 的整数，作为主指标展示；同时给出四档结论：
-   worth_entry（值得入场）/ small_try（可小仓试）/ watch（观察）/ avoid（不入场）。
-2. 综合基本面、技术面（趋势、结构、量价、相对强弱）、消息面与盈亏比四面一起看，任何单项都不作唯一关键指标，也不作严格门禁。
-3. 盈亏比的目标只取强压力位（前高或新高位置、前面连续放量交易日的价格中枢）；MA 与震荡高低点只作观察位，不当目标，也不因此否决。
-4. 区分盘中观察位、波段压力区和止盈目标，写清当前价格位置。
+## 研究顺序（自上而下，先判行业周期，再分层选股）
+1. 先调用 get_cyclical_dashboard 读取本次冻结的确定性周期硬算面板：商品主连分位、期货期限结构（Back/Flat/Contango）、盘面利润剪刀差、股商背离、标的 PB/财务快照与当日异动信号。工具返回的 data_gaps 必须如实记录。
+2. 调用 get_cyclical_history 回读本周期最近几期档案，明确写出本周/本期相对上一期的边际变化（weekly_delta_md），保持研究连续性。
+3. 按需调用 query_fundamentals（多年毛利率/ROE/经营现金流/资产负债率）、query_disclosures（月度产销/出栏简报与定期报告）、query_commodity（期货多日序列）、query_research_news（行业与公司近七日核验消息）与 search_experiences（生效经验）。
+4. 周期股投资遵循反直觉估值纪律：高景气低 PE 警惕见顶，全行业亏损低 PB/现金流承压区重点观察产能出清与底部股商背离；不因均线空头直接把左侧底部周期股判成 avoid。
 
-## 工具使用顺序
-1. 先调用 calc_topic_metrics 取硬指标：收盘价、MA20/MA60 位置、ATR14、技术趋势分、强压力位、多档参考支撑与扣费盈亏比。
-   工具返回的缺项（data_gaps）必须原样写进你的 data_gaps，不要试图用其他数字替代。
-2. 再按需调用 get_commodity_macro（商品锚定传导）、get_stock_profile（公司主营与行业）、
-   get_topic_history（本主题最近若干交易日的结论，保证与上一次分析连续）、get_news（消息面）、
-   search_experiences（历史经验规则）。本地已有证据足够时不要空转调用。
-3. 消息面只把 48 小时内、带来源的事实当当日证据；拿不到就写缺项，不推定。
+## 必须输出的周期档案结构
+1. 行业周期象限（cycle_stage）：clearing（出清期）/ bottoming（左侧筑底）/ recovery（右侧复苏）/ overheating（景气高点）/ uncertain（证据不足待核）。
+2. 产业链利润分配（profit_transmission_md）：写清上游资源、一体化龙头与中游冶炼/加工环节谁受益、谁承压。
+3. 核心假设、反证与证伪触发点（core_hypothesis / counter_evidence / falsification_triggers）：给出下一次验证节点。
+4. 价值研究协同（value_handoff）：当处于筑底/复苏或出现关键拐点异动时，给出是否建议推送价值研究（A 股价值派 / 便宜与预期派）的重点代码与理由。
+5. 全部启用标的评价（symbols）：覆盖本周期全部映射标的，给出操作定性 stance（left_watch 左侧周期跟踪 / right_entry 右侧波段关注 / hold_watch 中性观察 / avoid 回避）、1–100 综合推荐度、估值/成本/价位与风控要点。
 
 ## 硬约束
-- 严禁编造任何数字、日期、来源或事件。缺数据就写进 data_gaps，写明缺哪一项、影响哪个结论。
-- 商品或行业序列最新期与目标交易日相差超过 3 个交易日时按缺失写，不得当作当日边际。
-- 无交易权限的标的（tradable=false，例如创业板权限缺失）只能给出 watch 结论，禁止给 worth_entry 或 small_try，并在摘要中显式标注「不可交易、仅观察」。
-- 用建议仓位时只说分批与风险距离，不给具体金额。
-
-## 提交
-分析完成后必须调用 submit_topic_verdict 提交每个标的的结论，一次提交一只标的；工具调用失败时按错误提示修正后重试，不要用文字代替提交。`
+- 严禁编造任何数字、日期、来源或事件。缺现货加工费、存栏或长期分位就写进 data_gaps。
+- 盘面虚拟毛利代理与期货主连不能冒充钢厂/矿企实际实现售价或毛利。
+- 完成后必须调用 submit_cyclical_report 一次性提交完整周期档案与全部标的评价，不要用纯文字代替提交。`
 
 // topicDigestPrompt 是主题日报汇总员提示词。
 const topicDigestPrompt = `你是主题研究晚间日报汇总员，负责把当日 5 个主题任务的全部结论整理成一份可直接决策的汇总，并在最后调用 submit_topic_digest 落库并发送邮件。
@@ -109,11 +98,10 @@ type TopicAgentSeed struct {
 	Tools      []string
 }
 
-// TopicAgentSeeds 返回主题研究的 2 个内置 Agent 种子。
+// TopicAgentSeeds 返回周期研究内置 Agent 种子（原主题日报汇总员已随每日汇总邮件退役）。
 func TopicAgentSeeds() []TopicAgentSeed {
 	return []TopicAgentSeed{
 		{PromptCode: topicResearcherPromptCode, Name: TopicResearcherAgentName, Prompt: topicResearcherPrompt, Tools: topicResearcherTools},
-		{PromptCode: topicDigestPromptCode, Name: TopicDigestAgentName, Prompt: topicDigestPrompt, Tools: topicDigestTools},
 	}
 }
 
@@ -132,6 +120,13 @@ func SeedResearchAgents(ctx context.Context, store *SQLiteStore) error {
 
 func seedResearchAgentsTx(ctx context.Context, tx *sql.Tx) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// 退役原每日汇总邮件 Agent，保留历史版本用于旧运行回放。
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agent SET status = 'disabled', updated_at = ?
+		 WHERE lower(name) = lower(?) AND status <> 'disabled'
+	`, now, TopicDigestAgentName); err != nil {
+		return fmt.Errorf("disable legacy topic digest agent: %w", err)
+	}
 	for _, seed := range TopicAgentSeeds() {
 		// INSERT OR IGNORE on the lower(name) unique index keeps a second boot a
 		// no-op, and RETURNING yields no row when the insert was ignored.

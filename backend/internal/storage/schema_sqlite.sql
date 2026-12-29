@@ -1554,8 +1554,8 @@ CREATE TABLE IF NOT EXISTS "workbench_watch_item" (
 CREATE UNIQUE INDEX IF NOT EXISTS workbench_watch_item_active_key ON "workbench_watch_item" (lower(instrument_code)) WHERE active;
 CREATE INDEX IF NOT EXISTS workbench_watch_item_daily_idx ON "workbench_watch_item" (daily_enabled) WHERE active;
 
--- 主题研究：主题/分支配置、主题标的、每日逐标的结论、每日汇总简报。
--- 口径见 specs/主题研究/评审说明.md 第 1、4 节。
+-- 周期研究（原主题研究）：主题/分支配置、主题标的、每日零 Token 硬算面板、周度/异动周期档案及历史兼容表。
+-- 口径见 specs/周期研究升级/评审说明.md。
 CREATE TABLE IF NOT EXISTS "research_topic" (
   "code" TEXT PRIMARY KEY,
   "job_code" TEXT NOT NULL,
@@ -1565,6 +1565,9 @@ CREATE TABLE IF NOT EXISTS "research_topic" (
   "industry_index_code" TEXT NOT NULL DEFAULT '',
   "commodity_codes_json" TEXT NOT NULL DEFAULT '[]',
   "focus_prompt" TEXT NOT NULL DEFAULT '',
+  "driver_mode" TEXT NOT NULL DEFAULT 'futures',
+  "spread_formula" TEXT NOT NULL DEFAULT '',
+  "config_json" TEXT NOT NULL DEFAULT '{}',
   "enabled" INTEGER NOT NULL DEFAULT 1,
   "sort_order" INTEGER NOT NULL DEFAULT 0,
   "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
@@ -1580,11 +1583,65 @@ CREATE TABLE IF NOT EXISTS "research_topic_symbol" (
   "industry_code" TEXT NOT NULL DEFAULT '',
   "anchor_type" TEXT NOT NULL DEFAULT 'none',
   "anchor_note" TEXT NOT NULL DEFAULT '',
+  "chain_role" TEXT NOT NULL DEFAULT 'integrated_leader',
   "tradable" INTEGER NOT NULL DEFAULT 1,
   "sort_order" INTEGER NOT NULL DEFAULT 0,
   UNIQUE ("topic_code", "symbol_code")
 );
 CREATE INDEX IF NOT EXISTS research_topic_symbol_topic_idx ON "research_topic_symbol" (topic_code, sort_order);
+
+CREATE TABLE IF NOT EXISTS "cyclical_daily_metrics" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "topic_code" TEXT NOT NULL,
+  "trade_date" TEXT NOT NULL,
+  "driver_mode" TEXT NOT NULL DEFAULT 'futures',
+  "commodity_code" TEXT NOT NULL DEFAULT '',
+  "commodity_close" REAL,
+  "commodity_ret_5d" REAL,
+  "commodity_ret_20d" REAL,
+  "commodity_ret_60d" REAL,
+  "commodity_pct_rank" REAL,
+  "window_days" INTEGER NOT NULL DEFAULT 0,
+  "term_structure" TEXT NOT NULL DEFAULT 'unknown',
+  "roll_yield_annual" REAL,
+  "spread_label" TEXT NOT NULL DEFAULT '',
+  "spread_value" REAL,
+  "spread_delta_20d" REAL,
+  "spread_pct_rank" REAL,
+  "spread_trend" TEXT NOT NULL DEFAULT '',
+  "divergence_state" TEXT NOT NULL DEFAULT 'unknown',
+  "divergence_20d" REAL,
+  "industry_ret_20d" REAL,
+  "signals_json" TEXT NOT NULL DEFAULT '[]',
+  "metrics_json" TEXT NOT NULL DEFAULT '{}',
+  "data_gaps_json" TEXT NOT NULL DEFAULT '[]',
+  "computed_at" TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE ("topic_code", "trade_date")
+);
+CREATE INDEX IF NOT EXISTS cyclical_daily_metrics_date_idx ON "cyclical_daily_metrics" (trade_date DESC, topic_code);
+
+CREATE TABLE IF NOT EXISTS "cyclical_cycle_report" (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "topic_code" TEXT NOT NULL,
+  "trade_date" TEXT NOT NULL,
+  "run_id" INTEGER NOT NULL DEFAULT 0,
+  "revision_no" INTEGER NOT NULL DEFAULT 1,
+  "trigger_kind" TEXT NOT NULL DEFAULT 'weekly',
+  "cycle_stage" TEXT NOT NULL DEFAULT 'uncertain',
+  "profit_transmission_md" TEXT NOT NULL DEFAULT '',
+  "weekly_delta_md" TEXT NOT NULL DEFAULT '',
+  "core_hypothesis" TEXT NOT NULL DEFAULT '',
+  "counter_evidence" TEXT NOT NULL DEFAULT '',
+  "falsification_triggers_json" TEXT NOT NULL DEFAULT '[]',
+  "value_handoff_json" TEXT NOT NULL DEFAULT '{}',
+  "symbols_json" TEXT NOT NULL DEFAULT '[]',
+  "summary_md" TEXT NOT NULL DEFAULT '',
+  "data_gaps_json" TEXT NOT NULL DEFAULT '[]',
+  "evidence_refs_json" TEXT NOT NULL DEFAULT '[]',
+  "created_at" TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE ("topic_code", "trade_date", "revision_no")
+);
+CREATE INDEX IF NOT EXISTS cyclical_cycle_report_topic_date_idx ON "cyclical_cycle_report" (topic_code, trade_date DESC, revision_no DESC);
 
 CREATE TABLE IF NOT EXISTS "research_daily_verdict" (
   "id" INTEGER PRIMARY KEY AUTOINCREMENT,

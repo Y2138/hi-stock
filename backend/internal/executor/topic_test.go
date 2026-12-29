@@ -4,14 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
 	"hi-stock/backend/internal/storage"
 )
 
-// TestEnsureTopicJobDefinitionsIsIdempotent 校验 6 条主题任务定义的幂等写入。
+// TestEnsureTopicJobDefinitionsIsIdempotent 校验旧 6 条主题定时任务平滑退役与 2 条新周期任务幂等写入。
 func TestEnsureTopicJobDefinitionsIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, t.TempDir())
@@ -20,28 +19,43 @@ func TestEnsureTopicJobDefinitionsIsIdempotent(t *testing.T) {
 	}
 	defer store.Close()
 
+	// 模拟旧库仍启用的 6 条历史任务，升级后必须全部置 enabled=0, cron=''。
+	for _, legacy := range RetiredTopicJobCodes() {
+		if _, err := store.OLTP.Exec(ctx, `
+			INSERT INTO job_definition(code, name, cron, job_type, enabled, created_at, updated_at)
+			VALUES (?, ?, '0 20 * * 1-5', 'analysis', 1, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')
+		`, legacy, legacy); err != nil {
+			t.Fatalf("seed legacy %s: %v", legacy, err)
+		}
+	}
+
 	for round := 0; round < 3; round++ {
 		if err := EnsureTopicJobDefinitions(ctx, store); err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
 	}
 
-	want := map[string]string{
-		TopicNonferrousJobCode:  "0 20 * * 1-5",
-		TopicSteelJobCode:       "0 20 * * 1-5",
-		TopicPVJobCode:          "0 20 * * 1-5",
-		TopicLivestockJobCode:   "0 20 * * 1-5",
-		TopicElectronicsJobCode: "0 20 * * 1-5",
-		TopicDailyDigestJobCode: "0 21 * * 1-5",
+	for _, legacy := range RetiredTopicJobCodes() {
+		var cron string
+		var enabled int
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT COALESCE(cron,''), COALESCE(enabled,0) FROM job_definition WHERE code = ?`, legacy,
+		).Scan(&cron, &enabled); err != nil {
+			t.Fatalf("read legacy %s: %v", legacy, err)
+		}
+		if enabled != 0 || cron != "" {
+			t.Fatalf("legacy %s not retired: cron=%q enabled=%d", legacy, cron, enabled)
+		}
 	}
-	var total int
-	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM job_definition WHERE code LIKE 'topic_%'`).Scan(&total); err != nil {
-		t.Fatalf("count topic jobs: %v", err)
+
+	want := map[string]struct {
+		cron    string
+		jobType string
+	}{
+		CyclicalMetricsJobCode: {cron: "10 18 * * 1-5", jobType: "datasource"},
+		CyclicalWeeklyJobCode:  {cron: "30 19 * * 5", jobType: "analysis"},
 	}
-	if total != len(want) {
-		t.Fatalf("topic job definitions = %d, want %d", total, len(want))
-	}
-	for code, cron := range want {
+	for code, expected := range want {
 		var gotCron, jobType string
 		var enabled int
 		err := store.OLTP.Reader.QueryRowContext(ctx,
@@ -50,13 +64,13 @@ func TestEnsureTopicJobDefinitionsIsIdempotent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", code, err)
 		}
-		if gotCron != cron || jobType != "analysis" || enabled != 1 {
+		if gotCron != expected.cron || jobType != expected.jobType || enabled != 1 {
 			t.Fatalf("%s = cron %q type %q enabled %d", code, gotCron, jobType, enabled)
 		}
 	}
 
-	// An operator edit must survive a later boot.
-	if _, err := store.OLTP.Exec(ctx, `UPDATE job_definition SET enabled = 0, cron = '0 19 * * 1-5' WHERE code = 'topic_steel'`); err != nil {
+	// An operator edit on the new job must survive a later boot.
+	if _, err := store.OLTP.Exec(ctx, `UPDATE job_definition SET enabled = 0, cron = '0 20 * * 5' WHERE code = ?`, CyclicalWeeklyJobCode); err != nil {
 		t.Fatalf("operator edit: %v", err)
 	}
 	if err := EnsureTopicJobDefinitions(ctx, store); err != nil {
@@ -65,11 +79,11 @@ func TestEnsureTopicJobDefinitionsIsIdempotent(t *testing.T) {
 	var cron string
 	var enabled int
 	if err := store.OLTP.Reader.QueryRowContext(ctx,
-		`SELECT COALESCE(cron,''), COALESCE(enabled,0) FROM job_definition WHERE code = 'topic_steel'`,
+		`SELECT COALESCE(cron,''), COALESCE(enabled,0) FROM job_definition WHERE code = ?`, CyclicalWeeklyJobCode,
 	).Scan(&cron, &enabled); err != nil {
-		t.Fatalf("read topic_steel: %v", err)
+		t.Fatalf("read weekly job: %v", err)
 	}
-	if cron != "0 19 * * 1-5" || enabled != 0 {
+	if cron != "0 20 * * 5" || enabled != 0 {
 		t.Fatalf("seed overwrote an operator edit: cron=%q enabled=%d", cron, enabled)
 	}
 }
@@ -222,7 +236,7 @@ func seedTestModel(t *testing.T, ctx context.Context, store *storage.Store) int6
 	return modelID
 }
 
-// TestLoadTopicBranchesForJobCodes 校验按 job_code 取出的分支与标的。
+// TestLoadTopicBranchesForJobCodes 校验周期周度任务的 11 个周期分支与全可交易标的。
 func TestLoadTopicBranchesForJobCodes(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, t.TempDir())
@@ -231,54 +245,32 @@ func TestLoadTopicBranchesForJobCodes(t *testing.T) {
 	}
 	defer store.Close()
 
-	counts := map[string]int{
-		TopicNonferrousJobCode:  4,
-		TopicSteelJobCode:       1,
-		TopicPVJobCode:          1,
-		TopicLivestockJobCode:   1,
-		TopicElectronicsJobCode: 1,
-	}
-	for code, want := range counts {
-		branches, err := loadTopicBranches(ctx, store, code)
-		if err != nil {
-			t.Fatalf("%s: %v", code, err)
-		}
-		if len(branches) != want {
-			t.Fatalf("%s branches = %d, want %d", code, len(branches), want)
-		}
-		for _, branch := range branches {
-			if branch.TopicCode == "" || branch.FocusPrompt == "" || len(branch.Symbols) == 0 {
-				t.Fatalf("%s branch is incomplete: %+v", code, branch)
-			}
-		}
-	}
-	// 有色金属的四条分支必须能并发执行：铜/锂/金/铝各一份。
-	branches, err := loadTopicBranches(ctx, store, TopicNonferrousJobCode)
+	branches, err := loadTopicBranches(ctx, store, CyclicalWeeklyJobCode)
 	if err != nil {
-		t.Fatalf("nonferrous: %v", err)
+		t.Fatalf("load cyclical branches: %v", err)
+	}
+	if len(branches) != 11 {
+		t.Fatalf("cyclical branches = %d, want 11", len(branches))
 	}
 	seen := map[string]bool{}
 	for _, branch := range branches {
+		if branch.TopicCode == "" || branch.FocusPrompt == "" || len(branch.Symbols) == 0 {
+			t.Fatalf("branch is incomplete: %+v", branch)
+		}
+		for _, s := range branch.Symbols {
+			if !s.Tradable {
+				t.Fatalf("expected all seeded cyclical symbols to be tradable: %s/%s", branch.TopicCode, s.Code)
+			}
+		}
 		seen[branch.BranchID] = true
 	}
-	for _, want := range []string{"copper", "lithium", "gold", "aluminum"} {
+	for _, want := range []string{"copper", "aluminum", "gold", "lithium", "coal", "steel", "chemicals", "potash", "livestock", "pv", "shipping"} {
 		if !seen[want] {
 			t.Fatalf("branch %s missing: %v", want, seen)
 		}
 	}
-	// The untradable PV symbol must stay flagged so the prompt can force watch.
-	pv, err := loadTopicBranches(ctx, store, TopicPVJobCode)
-	if err != nil {
-		t.Fatalf("pv: %v", err)
-	}
-	if len(pv) != 1 || len(pv[0].Symbols) != 1 || pv[0].Symbols[0].Tradable {
-		t.Fatalf("pv symbol should be untradable: %+v", pv)
-	}
-	prompt := topicBranchPrompt(pv[0], topicRun{Day: "2026-12-10", Code: TopicPVJobCode})
-	for _, want := range []string{"不可交易", "submit_topic_verdict", "calc_topic_metrics"} {
-		if !strings.Contains(prompt, want) {
-			t.Fatalf("pv prompt missing %q:\n%s", want, prompt)
-		}
+	if seen["electronics"] {
+		t.Fatal("electronics should be retired from cyclical branches")
 	}
 }
 

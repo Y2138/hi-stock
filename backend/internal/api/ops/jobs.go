@@ -50,13 +50,9 @@ var scheduledTasks = []scheduledTaskSpec{
 	{Code: "market_postclose_review", Name: "盘后复盘", Group: "agent", Category: "market", JobType: "analysis", Cron: "35 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "对照上一开市日预期与当日盘前调整复盘全天走势。"},
 	{Code: "market_postclose_expectation", Name: "盘后大盘预期", Group: "agent", Category: "market", JobType: "analysis", Cron: "45 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "针对下一开市日给出概率预期与失效条件。"},
 	{Code: "workbench_sector_analysis", Name: "板块分析与筛选", Group: "agent", Category: "sector", JobType: "analysis", Cron: "55 17 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "按所选子 Agent 独立分析板块并提交候选结论。"},
-	// 主题研究：5 条主题任务 20:00 并行，1 条汇总任务 21:00 兜底；口径见 specs/主题研究/评审说明.md 第 1 节。
-	{Code: "topic_nonferrous", Name: "有色金属主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "铜 / 锂 / 金 / 铝四条并行分支的盘后主题研究，逐标的给 1–100 进场推荐度与四档结论。"},
-	{Code: "topic_steel", Name: "钢铁主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "钢铁行业供需、吨钢利润与三家半锚标的的盘后主题研究。"},
-	{Code: "topic_pv", Name: "光伏设备主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "光伏设备行业与迈为股份（不可交易，仅观察）的盘后主题研究。"},
-	{Code: "topic_livestock", Name: "养殖主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "生猪养殖行业与牧原股份、神农集团的盘后主题研究。"},
-	{Code: "topic_electronics", Name: "消费电子主题研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 20 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "消费电子行业与立讯精密的盘后主题研究。"},
-	{Code: "topic_daily_digest", Name: "主题研究每日汇总与邮件", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 21 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "汇总当日全部主题结论、较前日变化与缺项，落库并发送晚间决策邮件；Barrier 也会提前触发。"},
+	// 周期研究：交易日 18:10 零 Token 硬算面板与异动检测，每周五 19:30 周度周期深度研究；原 6 条日频主题与汇总邮件任务已退役。
+	{Code: "data_cyclical_metrics", Name: "周期硬算面板与异动检测", Group: "data", Category: "data", JobType: "datasource", Cron: "10 18 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "交易日盘后零 Token 硬算 11 个周期主题的期货主连分位、期限结构、盘面利润剪刀差、股商背离与异动信号。"},
+	{Code: "workbench_cyclical_weekly", Name: "周期行业周度深度研究", Group: "agent", Category: "sector", JobType: "analysis", Cron: "30 19 * * 5", TradingDayOnly: true, HistoricalRun: true, Requires: []string{"collect"}, Purpose: "每周五盘后基于周期硬算面板、多年财务与公告，更新各周期行业的周期象限档案、产业链标的映射与价值研究线索。"},
 	{Code: "ops_private_backup", Name: "私有备份", Group: "ops", Category: "ops", JobType: "worker", Cron: "30 2 * * *", Requires: []string{"export"}, Purpose: "导出完整私有备份并保留校验记录。"},
 	{Code: "workbench_memory_cleanup", Name: "记忆清理建议", Group: "ops", Category: "ops", JobType: "analysis", Cron: "40 18 * * 1-5", TradingDayOnly: true, Purpose: "只生成归档建议与复验提醒，不自动归档。"},
 	{Code: "workbench_experience_distill", Name: "经验提炼", Group: "agent", Category: "analysis", JobType: "analysis", Cron: "30 18 * * 5", TradingDayOnly: true, Purpose: "每周五盘后结合周线行情指标、近两周消息与已核验预测，提炼跨周普适经验提案进入待审核队列；也支持手动投喂观点提炼。"},
@@ -147,6 +143,7 @@ var retiredTaskScopes = map[string][]string{
 		"lithium_warehouse_signal_review", "position_intraday_watch", "ultra_short_exit_watch",
 		"ultra_short_watch_observe", "workbench_market_expectation",
 		"workbench_entry_check", "workbench_pool_review", "workbench_attention",
+		"topic_nonferrous", "topic_steel", "topic_pv", "topic_livestock", "topic_electronics", "topic_daily_digest",
 	},
 	"replaced": {
 		"market_catalog_sync", "board_membership_sync", "daily_data_update", "daily_market_structure",

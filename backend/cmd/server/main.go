@@ -23,7 +23,6 @@ import (
 	"hi-stock/backend/internal/api/workbench"
 	"hi-stock/backend/internal/executor"
 	"hi-stock/backend/internal/httpserver"
-	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/research"
 	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
@@ -157,18 +156,21 @@ func main() {
 		log.Fatalf("manual research: %v", err)
 	}
 
-	// 主题研究：2 个内置 Agent 与 6 条任务定义都在每次启动时幂等补齐，
-	// 汇总邮件复用系统已配置的 SMTP 与默认收件人。
+	// 周期研究：幂等退役原 6 条日频主题与汇总邮件任务，注册零 Token 周期硬算与周度周期研究。
 	if err := executor.EnsureTopicJobDefinitions(ctx, store); err != nil {
-		log.Printf("seed topic job definitions failed: %v", err)
+		log.Printf("seed cyclical job definitions failed: %v", err)
 	}
-	llm.TopicDigestMailer = scheduler.SendTopicDigestEmail
-	sched.Register(executor.TopicNonferrousJobCode, executor.NewTopicResearchHandler(store))
-	sched.Register(executor.TopicSteelJobCode, executor.NewTopicResearchHandler(store))
-	sched.Register(executor.TopicPVJobCode, executor.NewTopicResearchHandler(store))
-	sched.Register(executor.TopicLivestockJobCode, executor.NewTopicResearchHandler(store))
-	sched.Register(executor.TopicElectronicsJobCode, executor.NewTopicResearchHandler(store))
-	sched.Register(executor.TopicDailyDigestJobCode, executor.NewTopicDigestHandler(store))
+	sched.Register(executor.CyclicalMetricsJobCode, executor.NewCyclicalMetricsHandler(store, func(tctx context.Context, topicCode, day string) error {
+		_, err := sched.Trigger(tctx, executor.CyclicalWeeklyJobCode, map[string]any{
+			"target_date":  day,
+			"topic_code":   topicCode,
+			"trigger_kind": "event",
+			"scope_key":    "cyclical:" + topicCode,
+			"async":        true,
+		})
+		return err
+	}))
+	sched.Register(executor.CyclicalWeeklyJobCode, executor.NewCyclicalWeeklyHandler(store))
 	// The 经验提炼 form needs an enabled definition row before it can feed a
 	// viewpoint; seed it on every boot so both an empty库 and an existing
 	// oltp.db upgrade get it without a manual "register tasks" click.
@@ -201,9 +203,6 @@ func main() {
 		if err := executor.NotifyScheduledIssue(ctx, store, code, runID, day, status, input); err != nil {
 			log.Printf("notification enqueue failed for run %d", runID)
 		}
-		// Barrier 汇合：主题任务终态后检查当日 5 个主题是否全部到达，全部到达
-		// 且当日尚未汇总时提前触发 topic_daily_digest。
-		sched.OnTopicRunComplete(ctx, code, runID, day, status)
 	})
 	if *enableCron {
 		sched.Start(ctx)

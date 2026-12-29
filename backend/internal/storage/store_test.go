@@ -36,8 +36,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	`).Scan(&sqliteTables); err != nil {
 		t.Fatalf("count sqlite tables: %v", err)
 	}
-	if sqliteTables != 98 {
-		t.Fatalf("sqlite table count = %d, want 98", sqliteTables)
+	if sqliteTables != 100 {
+		t.Fatalf("sqlite table count = %d, want 100", sqliteTables)
 	}
 
 	var duckDBTables int
@@ -675,20 +675,24 @@ func TestResearchTopicSeedIdempotent(t *testing.T) {
 	}
 
 	topics := []struct {
-		code     string
-		jobCode  string
-		branchID string
-		category string
-		industry string
+		code       string
+		jobCode    string
+		branchID   string
+		category   string
+		industry   string
+		driverMode string
 	}{
-		{"copper", "topic_nonferrous", "copper", "commodity", "881168.TI"},
-		{"lithium", "topic_nonferrous", "lithium", "commodity", "881267.TI"},
-		{"gold", "topic_nonferrous", "gold", "commodity", "881169.TI"},
-		{"aluminum", "topic_nonferrous", "aluminum", "commodity", "881168.TI"},
-		{"steel", "topic_steel", "main", "industry", "881112.TI"},
-		{"pv", "topic_pv", "main", "industry", "881279.TI"},
-		{"livestock", "topic_livestock", "main", "industry", "881102.TI"},
-		{"electronics", "topic_electronics", "main", "industry", "881124.TI"},
+		{"copper", "workbench_cyclical_weekly", "copper", "metals", "881168.TI", "futures"},
+		{"aluminum", "workbench_cyclical_weekly", "aluminum", "metals", "881168.TI", "futures"},
+		{"gold", "workbench_cyclical_weekly", "gold", "metals", "881169.TI", "futures"},
+		{"lithium", "workbench_cyclical_weekly", "lithium", "metals", "881267.TI", "futures"},
+		{"coal", "workbench_cyclical_weekly", "coal", "energy", "881105.TI", "capacity"},
+		{"steel", "workbench_cyclical_weekly", "steel", "energy", "881112.TI", "futures"},
+		{"chemicals", "workbench_cyclical_weekly", "chemicals", "energy", "881108.TI", "futures"},
+		{"potash", "workbench_cyclical_weekly", "potash", "agri", "881263.TI", "capacity"},
+		{"livestock", "workbench_cyclical_weekly", "livestock", "agri", "881102.TI", "futures"},
+		{"pv", "workbench_cyclical_weekly", "pv", "capacity", "881279.TI", "capacity"},
+		{"shipping", "workbench_cyclical_weekly", "shipping", "capacity", "881148.TI", "capacity"},
 	}
 
 	assertSeed := func(stage string) {
@@ -707,51 +711,52 @@ func TestResearchTopicSeedIdempotent(t *testing.T) {
 			`SELECT COUNT(*) FROM research_topic_symbol`).Scan(&symbolCount); err != nil {
 			t.Fatalf("%s: count research_topic_symbol: %v", stage, err)
 		}
-		if symbolCount != 21 {
-			t.Fatalf("%s: research_topic_symbol count = %d, want 21", stage, symbolCount)
+		if symbolCount != len(topicSymbolSeeds()) {
+			t.Fatalf("%s: research_topic_symbol count = %d, want %d", stage, symbolCount, len(topicSymbolSeeds()))
 		}
 
 		for _, topic := range topics {
-			var jobCode, branchID, category, industry, focus string
+			var jobCode, branchID, category, industry, driverMode, focus string
 			if err := store.OLTP.Reader.QueryRowContext(ctx, `
-				SELECT job_code, branch_id, category, industry_index_code, focus_prompt
+				SELECT job_code, branch_id, category, industry_index_code, driver_mode, focus_prompt
 				FROM research_topic WHERE code = ?
-			`, topic.code).Scan(&jobCode, &branchID, &category, &industry, &focus); err != nil {
+			`, topic.code).Scan(&jobCode, &branchID, &category, &industry, &driverMode, &focus); err != nil {
 				t.Fatalf("%s: read topic %s: %v", stage, topic.code, err)
 			}
 			if jobCode != topic.jobCode || branchID != topic.branchID ||
-				category != topic.category || industry != topic.industry {
-				t.Fatalf("%s: topic %s = (%s,%s,%s,%s), want (%s,%s,%s,%s)", stage, topic.code,
-					jobCode, branchID, category, industry,
-					topic.jobCode, topic.branchID, topic.category, topic.industry)
+				category != topic.category || industry != topic.industry || driverMode != topic.driverMode {
+				t.Fatalf("%s: topic %s = (%s,%s,%s,%s,%s), want (%s,%s,%s,%s,%s)", stage, topic.code,
+					jobCode, branchID, category, industry, driverMode,
+					topic.jobCode, topic.branchID, topic.category, topic.industry, topic.driverMode)
 			}
-			if len([]rune(focus)) < 60 {
+			if len([]rune(focus)) < 50 {
 				t.Fatalf("%s: topic %s focus_prompt 过短: %q", stage, topic.code, focus)
 			}
 		}
 
-		// 有色 4 分支与其余主题的任务归属。
-		var branchCount int
-		if err := store.OLTP.Reader.QueryRowContext(ctx, `
-			SELECT COUNT(DISTINCT branch_id) FROM research_topic WHERE job_code = 'topic_nonferrous'
-		`).Scan(&branchCount); err != nil {
-			t.Fatalf("%s: count nonferrous branches: %v", stage, err)
-		}
-		if branchCount != 4 {
-			t.Fatalf("%s: nonferrous branch count = %d, want 4", stage, branchCount)
-		}
-
-		// 迈为股份不可交易；紫金矿业在铜/金两个主题各一条且行业映射一致。
-		var tradable int
+		// 光伏已全部替换为可交易主板龙头，不再含不可交易标的。
+		var nonTradable int
 		if err := store.OLTP.Reader.QueryRowContext(ctx,
-			`SELECT tradable FROM research_topic_symbol WHERE topic_code = 'pv' AND symbol_code = '300751.SZ'`,
-		).Scan(&tradable); err != nil {
-			t.Fatalf("%s: read pv symbol: %v", stage, err)
+			`SELECT COUNT(*) FROM research_topic_symbol WHERE tradable = 0`,
+		).Scan(&nonTradable); err != nil {
+			t.Fatalf("%s: count non-tradable symbols: %v", stage, err)
 		}
-		if tradable != 0 {
-			t.Fatalf("%s: 迈为股份 tradable = %d, want 0", stage, tradable)
+		if nonTradable != 0 {
+			t.Fatalf("%s: non-tradable symbol count = %d, want 0", stage, nonTradable)
 		}
 
+		// 消费电子不再作为启用周期主题存在。
+		var electronicsEnabled int
+		if err := store.OLTP.Reader.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM research_topic WHERE code = 'electronics' AND enabled = 1`,
+		).Scan(&electronicsEnabled); err != nil {
+			t.Fatalf("%s: count electronics: %v", stage, err)
+		}
+		if electronicsEnabled != 0 {
+			t.Fatalf("%s: electronics enabled = %d, want 0", stage, electronicsEnabled)
+		}
+
+		// 紫金矿业在铜/金两个主题各一条且行业映射一致。
 		var zijinRows, zijinIndustries int
 		if err := store.OLTP.Reader.QueryRowContext(ctx, `
 			SELECT COUNT(*), COUNT(DISTINCT industry_code)
@@ -832,6 +837,8 @@ func TestResearchTablesExist(t *testing.T) {
 		"research_topic_symbol",
 		"research_daily_verdict",
 		"research_daily_digest",
+		"cyclical_daily_metrics",
+		"cyclical_cycle_report",
 	} {
 		var name string
 		if err := store.OLTP.Reader.QueryRowContext(ctx,

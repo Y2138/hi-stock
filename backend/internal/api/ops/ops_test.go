@@ -938,12 +938,12 @@ func TestVolumeExportListAndRestoreSafety(t *testing.T) {
 	// so a restored database gets one copy each; none from the discarded state survives.
 	var topicAgents int
 	if err := api.store.OLTP.Reader.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM agent WHERE name IN ('主题研究员','主题日报汇总员')`,
+		`SELECT COUNT(*) FROM agent WHERE name = '主题研究员' AND status = 'enabled'`,
 	).Scan(&topicAgents); err != nil {
 		t.Fatalf("count topic agents: %v", err)
 	}
-	if topicAgents != 2 {
-		t.Fatalf("built-in topic agents after restore = %d, want 2", topicAgents)
+	if topicAgents != 1 {
+		t.Fatalf("built-in topic agents after restore = %d, want 1", topicAgents)
 	}
 	var promptRevisions int
 	if err := api.store.OLTP.Reader.QueryRowContext(ctx,

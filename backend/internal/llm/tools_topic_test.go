@@ -228,7 +228,10 @@ func TestSubmitTopicVerdictIsRevisionedAndValidated(t *testing.T) {
 func TestSubmitTopicVerdictForcesWatchForUntradableSymbol(t *testing.T) {
 	store, scope := topicToolFixture(t)
 	ctx := context.Background()
-	// The pv topic's only symbol has no trading permission.
+	// Insert an explicit untradable symbol fixture to verify the watch-only guard.
+	if _, err := store.OLTP.Exec(ctx, `INSERT OR REPLACE INTO research_topic_symbol(topic_code,symbol_code,symbol_name,industry_code,anchor_type,anchor_note,tradable,sort_order) VALUES ('pv','300751.SZ','迈为股份','881279.TI','none','测试不可交易',0,99)`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.OLTP.Exec(ctx, `INSERT INTO job_definition(id,code,name,job_type) VALUES (2,'topic_pv','光伏','analysis')`); err != nil {
 		t.Fatal(err)
 	}

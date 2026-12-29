@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 
 	"hi-stock/backend/internal/httpserver"
 	"hi-stock/backend/internal/scheduler"
@@ -95,15 +96,26 @@ func WorkbenchTrigger(s *scheduler.Scheduler, watch WorkbenchWatch) func(context
 				input["scope_key"], input["formal"], input["side_effect_policy"] = "entry:"+entry, false, "none"
 			}
 		case "topics.run":
-			// 手动触发单主题研究：目标任务由工作台按主题配置校验后给出。
-			requested, _ := params["job_code"].(string)
-			if !IsTopicResearchJob(requested) {
-				return nil, httpserver.BadRequest("主题研究任务代码无效")
+			// 手动触发单周期或全周期深度研究：统一走 workbench_cyclical_weekly，
+			// scope_key 按 topic_code 区分，不同周期可并发执行互不阻塞。
+			code = CyclicalWeeklyJobCode
+			topicCode, _ := params["topic_code"].(string)
+			topicCode = strings.TrimSpace(topicCode)
+			if topicCode != "" {
+				input["topic_code"] = topicCode
+				input["scope_key"] = "cyclical:" + topicCode
+				input["trigger_kind"] = "manual"
+			} else {
+				input["scope_key"] = CyclicalWeeklyJobCode
 			}
-			code = requested
-			// 手动触发保持与定时任务同一条正式路径：结论落 research_daily_verdict，
-			// scope_key 按任务代码区分，避免与定时运行互相串单。
-			input["scope_key"] = requested
+		case "topics.metrics.refresh":
+			code = CyclicalMetricsJobCode
+			if topicCode, _ := params["topic_code"].(string); strings.TrimSpace(topicCode) != "" {
+				input["topic_code"] = strings.TrimSpace(topicCode)
+				input["scope_key"] = "cyclical_metrics:" + strings.TrimSpace(topicCode)
+			} else {
+				input["scope_key"] = CyclicalMetricsJobCode
+			}
 		case "watch.run", "watch.retry":
 			code = "workbench_watch_research"
 		case "watch.due":

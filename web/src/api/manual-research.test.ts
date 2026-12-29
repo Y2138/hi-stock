@@ -45,11 +45,10 @@ describe('手动研究', () => {
     await manualResearch.prices('9');
     expect(get).toHaveBeenLastCalledWith(`${path}/9/prices`);
   });
-  it('主题研究与手动汇总不复用正式写入路径', () => {
+  it('周期研究页已移除退役汇总邮件面板并接入硬算刷新与单周期运行', () => {
     const page = readFileSync(new URL('../views/TopicsView.vue',import.meta.url),'utf8');
-    expect(page).toContain('kind="topic"');
-    expect(page).toContain('kind="digest"');
-    expect(page).not.toContain('/run`');
-    expect(page).not.toContain('apiClient.post');
+    expect(page).not.toContain('kind="digest"');
+    expect(page).toContain('/api/workbench/topics/metrics/refresh');
+    expect(page).toContain('/api/workbench/topics/${encodeURIComponent(activeCode.value)}/run');
   });
 });

@@ -26,7 +26,7 @@ const groups = [
       { to: "/sectors", label: "板块分析" },
       { to: "/value", label: "价值研究" },
       { to: "/watch", label: "自选研究" },
-      { to: "/topics", label: "主题研究" },
+      { to: "/topics", label: "周期研究" },
     ],
   },
   {

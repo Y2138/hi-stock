@@ -33,6 +33,19 @@ import {
   valueRange,
   verdictLabel,
   verdictTone,
+  chainRoleLabel,
+  cycleStageLabel,
+  cycleStageTone,
+  divergenceLabel,
+  divergenceTone,
+  driverModeLabel,
+  formatSignedPct,
+  spreadTrendLabel,
+  stanceLabel,
+  stanceTone,
+  termStructureLabel,
+  termStructureTone,
+  triggerKindLabel,
   maPositionText,
   rrText,
   type TopicListRow,
@@ -372,5 +385,43 @@ describe("日期与简报", () => {
   it("时间戳按北京时间截到分钟", () => {
     expect(formatBeijingMinute("2026-12-10T13:05:00Z")).toBe("2026-12-10 21:05");
     expect(formatBeijingMinute(null)).toBe("—");
+  });
+});
+
+describe("周期研究分组与格式化", () => {
+  it("新版周期主题按 category 归为 4 大分组", () => {
+    const groups = groupTopics([
+      row({ topic_code: "copper", name: "铜", job_code: "workbench_cyclical_weekly", category: "metals" }),
+      row({ topic_code: "aluminum", name: "铝", job_code: "workbench_cyclical_weekly", category: "metals" }),
+      row({ topic_code: "steel", name: "黑色钢铁", job_code: "workbench_cyclical_weekly", category: "energy" }),
+      row({ topic_code: "potash", name: "钾肥", job_code: "workbench_cyclical_weekly", category: "agri" }),
+      row({ topic_code: "pv", name: "光伏", job_code: "workbench_cyclical_weekly", category: "capacity" }),
+    ]);
+    expect(groups.map((g) => g.label)).toEqual(["有色与能源金属", "能源与黑色", "农化与农牧", "产能与运价周期"]);
+    expect(groups[0]!.topics.map((t) => t.name)).toEqual(["铜", "铝"]);
+  });
+
+  it("周期象限、期限结构、背离、角色、定性与触发标签准确", () => {
+    expect(driverModeLabel("capacity")).toBe("产能驱动");
+    expect(driverModeLabel("futures")).toBe("期货驱动");
+    expect(cycleStageLabel("bottoming")).toBe("左侧筑底");
+    expect(cycleStageTone("bottoming")).toBe("accent");
+    expect(cycleStageLabel("recovery")).toBe("右侧复苏");
+    expect(cycleStageTone("overheating")).toBe("danger");
+    expect(termStructureLabel("backwardation")).toBe("Back 升水");
+    expect(termStructureTone("backwardation")).toBe("danger");
+    expect(termStructureLabel("contango")).toBe("Contango 贴水");
+    expect(termStructureTone("contango")).toBe("ok");
+    expect(divergenceLabel("bottom_divergence")).toBe("底部抗跌");
+    expect(divergenceTone("bottom_divergence")).toBe("accent");
+    expect(divergenceLabel("top_divergence")).toBe("高位滞涨");
+    expect(spreadTrendLabel("expanding")).toBe("扩张");
+    expect(chainRoleLabel("cost_leader")).toBe("低成本龙头");
+    expect(stanceLabel("left_watch")).toBe("左侧跟踪");
+    expect(stanceTone("right_entry")).toBe("strong");
+    expect(triggerKindLabel("weekly")).toBe("周度研究");
+    expect(formatSignedPct(3.456)).toBe("▲ +3.46%");
+    expect(formatSignedPct(-2.1)).toBe("▼ -2.10%");
+    expect(formatSignedPct(null)).toBe("—");
   });
 });

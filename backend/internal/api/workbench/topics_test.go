@@ -59,7 +59,7 @@ func topicHarness(t *testing.T) (*workbenchHarness, []string) {
 		t.Fatalf("topic instruments not visible: count=%d err=%v", seeded, err)
 	}
 	for _, q := range []string{
-		`INSERT INTO job_definition(id,code,name,job_type,enabled) VALUES (1,'topic_nonferrous','有色金属主题研究','analysis',1)`,
+		`INSERT INTO job_definition(id,code,name,job_type,enabled) VALUES (1,'workbench_cyclical_weekly','周期行业周度深度研究','analysis',1)`,
 		`INSERT INTO job_run(id,job_id,target_date,trigger_kind,status,attempt_count,created_at,analysis_at)
 			VALUES (77,1,'2025-01-02','cron','success',1,'2025-01-02T13:00:00Z','2025-01-02T13:00:00Z')`,
 		`INSERT INTO research_daily_verdict (topic_code, symbol_code, trade_date, run_id, revision_no, close_price,
@@ -86,8 +86,8 @@ func TestTopicsListIncludesDigestAndScores(t *testing.T) {
 		t.Fatalf("date = %q, want the latest verdict date", date)
 	}
 	topics := arrayValue(t, mapValue(t, value, "topics"))
-	if len(topics) != 8 {
-		t.Fatalf("topics = %d, want all 8 seeded topics", len(topics))
+	if len(topics) != 11 {
+		t.Fatalf("topics = %d, want all 11 seeded cyclical topics", len(topics))
 	}
 	// sort_order keeps 有色金属 branches first: copper, lithium, gold, aluminum.
 	if stringValue(t, mapValue(t, topics[0], "topic_code")) != "copper" {
@@ -249,13 +249,13 @@ func TestTopicsRunDispatchesTrigger(t *testing.T) {
 	if receivedKind != "topics.run" {
 		t.Fatalf("trigger kind = %q", receivedKind)
 	}
-	if received["job_code"] != "topic_nonferrous" || received["topic_code"] != "gold" || received["date"] != "2025-01-02" {
+	if received["job_code"] != "workbench_cyclical_weekly" || received["topic_code"] != "gold" || received["date"] != "2025-01-02" {
 		t.Fatalf("trigger params = %v", received)
 	}
 	if stringValue(t, mapValue(t, value, "run_id")) != "4321" {
 		t.Fatalf("run id = %v", value)
 	}
-	if stringValue(t, mapValue(t, value, "job_code")) != "topic_nonferrous" {
+	if stringValue(t, mapValue(t, value, "job_code")) != "workbench_cyclical_weekly" {
 		t.Fatalf("job code = %v", value)
 	}
 	if stringValue(t, mapValue(t, value, "date")) != "2025-01-02" {
@@ -266,6 +266,75 @@ func TestTopicsRunDispatchesTrigger(t *testing.T) {
 	h.post(t, "/api/workbench/topics/gold/run", map[string]any{}, http.StatusCreated)
 	if received["date"] != beijingDate(time.Now()) {
 		t.Fatalf("default run date = %v", received["date"])
+	}
+}
+
+func TestTopicsConfigUpdateAndMetricsRefresh(t *testing.T) {
+	t.Setenv("WORKBENCH_MODE", "takeover")
+	t.Setenv("WORKBENCH_READONLY", "")
+	ctx := context.Background()
+	store, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var receivedKind string
+	var received map[string]any
+	mux := http.NewServeMux()
+	Register(mux, store, func(_ context.Context, kind string, params map[string]any) (any, error) {
+		receivedKind, received = kind, params
+		return map[string]any{"run_id": int64(9001), "status": "running", "reused": false}, nil
+	})
+	h := &workbenchHarness{store: store, mux: mux}
+
+	refresh := h.post(t, "/api/workbench/topics/metrics/refresh", map[string]any{"date": "2026-12-28", "topic_code": "steel"}, http.StatusCreated)
+	if receivedKind != "topics.metrics.refresh" {
+		t.Fatalf("refresh trigger kind = %q, want topics.metrics.refresh", receivedKind)
+	}
+	if received["date"] != "2026-12-28" || received["topic_code"] != "steel" {
+		t.Fatalf("refresh trigger params = %v", received)
+	}
+	if stringValue(t, mapValue(t, refresh, "run_id")) != "9001" {
+		t.Fatalf("refresh run id = %v", refresh)
+	}
+
+	// Reject unsupported driver_mode.
+	badStatus, _, _ := h.do(t, http.MethodPut, "/api/workbench/topics/potash/config", map[string]any{"driver_mode": "invalid"})
+	if badStatus != http.StatusBadRequest {
+		t.Fatalf("invalid driver_mode status = %d, want 400", badStatus)
+	}
+
+	// Update driver_mode, commodity_codes, and symbols.
+	status, updated, _ := h.do(t, http.MethodPut, "/api/workbench/topics/potash/config", map[string]any{
+		"driver_mode":     "futures",
+		"commodity_codes": []string{"URZL.CZC"},
+		"symbols": []map[string]any{
+			{
+				"symbol_code":   "000792.SZ",
+				"symbol_name":   "盐湖股份",
+				"industry_code": "881263.TI",
+				"anchor_type":   "semi",
+				"anchor_note":   "测试更新",
+				"chain_role":    "cost_leader",
+				"tradable":      true,
+			},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("config update status = %d: %v", status, updated)
+	}
+	det := h.get(t, "/api/workbench/topics/potash")
+	if stringValue(t, mapValue(t, det, "driver_mode")) != "futures" {
+		t.Fatalf("updated driver_mode = %v", mapValue(t, det, "driver_mode"))
+	}
+	commCodes := arrayValue(t, mapValue(t, det, "commodity_codes"))
+	if len(commCodes) != 1 || commCodes[0] != "URZL.CZC" {
+		t.Fatalf("updated commodity_codes = %v", commCodes)
+	}
+	syms := arrayValue(t, mapValue(t, det, "symbols"))
+	if len(syms) != 1 || stringValue(t, mapValue(t, syms[0], "symbol_code")) != "000792.SZ" || stringValue(t, mapValue(t, syms[0], "chain_role")) != "cost_leader" {
+		t.Fatalf("updated symbols = %v", syms)
 	}
 }
 

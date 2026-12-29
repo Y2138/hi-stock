@@ -118,6 +118,48 @@ func valueDiscovery(ctx context.Context, store *storage.Store, day string, prese
 	count := len(catalog)
 	companies := make([]map[string]any, 0, 20)
 	used := map[string]int{}
+
+	// C4 周期研究 → 价值研究高优先级线索注入（仅限 A 股价值派与便宜与预期派，最多预留 4 槽，不挤占 881 轮换主体）。
+	codeToID := make(map[string]int64, len(catalog))
+	for id, c := range catalog {
+		codeToID[strings.ToUpper(c.code)] = id
+	}
+	cyclicalAdded := 0
+	for _, cue := range cyclicalValueCues(ctx, store, day, preset, stamp) {
+		if cyclicalAdded >= maxCyclicalValueSlots || len(companies) >= 20 {
+			break
+		}
+		id, ok := codeToID[strings.ToUpper(cue.Code)]
+		if !ok {
+			continue
+		}
+		c, exists := catalog[id]
+		if !exists {
+			continue
+		}
+		delete(catalog, id)
+		used[c.industry]++
+		reasons := []string{cue.Reason}
+		if c.industry == "" {
+			c.industryName = "未分类"
+		}
+		if c.period != "" {
+			reasons = append(reasons, "有披露日期可核的财报，需逐字段核验")
+		} else {
+			reasons = append(reasons, "缺可核财报，不代表经营差")
+		}
+		if c.valuation != "" {
+			reasons = append(reasons, "有估值快照，非实时定价")
+		}
+		if c.disclosure != "" {
+			reasons = append(reasons, "有公告索引，正文待核")
+		}
+		companies = append(companies, map[string]any{
+			"code": c.code, "name": c.name, "industry_code": c.industry, "industry_name": c.industryName,
+			"financial_period": c.period, "valuation_date": c.valuation, "disclosure_day": c.disclosure, "reasons": reasons,
+		})
+		cyclicalAdded++
+	}
 	// Three evidence slots then one gap slot; either side can fill unused slots.
 	for len(companies) < 20 && len(catalog) > 0 {
 		wantReport := len(companies)%4 != 3

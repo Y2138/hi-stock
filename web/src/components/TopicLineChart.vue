@@ -163,10 +163,16 @@ svg { display: block; width: 100%; overflow: visible; }
 .chart-line.is-emphasis circle { r: 3.2; }
 
 /* 调色板：主信号色、涨跌双色与三种文字层级灰，六条线互不撞色且不抢主体 */
-.chart-line.series-a polyline, .chart-line.series-a circle { stroke: var(--hs-accent); fill: var(--hs-accent); }
-.chart-line.series-b polyline, .chart-line.series-b circle { stroke: var(--hs-market-up); fill: var(--hs-market-up); }
-.chart-line.series-c polyline, .chart-line.series-c circle { stroke: var(--hs-market-down); fill: var(--hs-market-down); }
-.chart-line.series-d polyline, .chart-line.series-d circle { stroke: var(--hs-accent-text); fill: var(--hs-accent-text); }
-.chart-line.series-e polyline, .chart-line.series-e circle { stroke: var(--hs-text-secondary); fill: var(--hs-text-secondary); }
-.chart-line.series-f polyline, .chart-line.series-f circle { stroke: var(--hs-text-muted); fill: var(--hs-text-muted); }
+.chart-line.series-a polyline { stroke: var(--hs-accent); }
+.chart-line.series-a circle { fill: var(--hs-accent); }
+.chart-line.series-b polyline { stroke: var(--hs-market-up); }
+.chart-line.series-b circle { fill: var(--hs-market-up); }
+.chart-line.series-c polyline { stroke: var(--hs-market-down); }
+.chart-line.series-c circle { fill: var(--hs-market-down); }
+.chart-line.series-d polyline { stroke: var(--hs-accent-text); }
+.chart-line.series-d circle { fill: var(--hs-accent-text); }
+.chart-line.series-e polyline { stroke: var(--hs-text-secondary); }
+.chart-line.series-e circle { fill: var(--hs-text-secondary); }
+.chart-line.series-f polyline { stroke: var(--hs-text-muted); }
+.chart-line.series-f circle { fill: var(--hs-text-muted); }
 </style>

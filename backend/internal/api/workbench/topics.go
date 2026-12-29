@@ -67,20 +67,25 @@ type topicDigestView struct {
 
 // topicListItem 是主题列表的一行。
 type topicListItem struct {
-	TopicCode     string            `json:"topic_code"`
-	Name          string            `json:"name"`
-	JobCode       string            `json:"job_code"`
-	BranchID      string            `json:"branch_id"`
-	Category      string            `json:"category"`
-	IndustryIndex string            `json:"industry_index_code"`
-	SymbolCount   int               `json:"symbol_count"`
-	LatestDate    string            `json:"latest_date"`
-	TopScore      *int              `json:"top_score"`
-	VerdictCounts map[string]int    `json:"verdict_counts"`
-	VerdictCount  int               `json:"verdict_count"`
-	LatestRunID   string            `json:"latest_run_id"`
-	RunStatus     string            `json:"run_status"`
-	ScoreSeries   []topicScorePoint `json:"score_series"`
+	TopicCode      string                  `json:"topic_code"`
+	Name           string                  `json:"name"`
+	JobCode        string                  `json:"job_code"`
+	BranchID       string                  `json:"branch_id"`
+	Category       string                  `json:"category"`
+	DriverMode     string                  `json:"driver_mode"`
+	SpreadFormula  string                  `json:"spread_formula"`
+	CommodityCodes []string                `json:"commodity_codes"`
+	IndustryIndex  string                  `json:"industry_index_code"`
+	SymbolCount    int                     `json:"symbol_count"`
+	LatestDate     string                  `json:"latest_date"`
+	TopScore       *int                    `json:"top_score"`
+	VerdictCounts  map[string]int          `json:"verdict_counts"`
+	VerdictCount   int                     `json:"verdict_count"`
+	LatestRunID    string                  `json:"latest_run_id"`
+	RunStatus      string                  `json:"run_status"`
+	ScoreSeries    []topicScorePoint       `json:"score_series"`
+	LatestMetrics  *cyclicalMetricsSummary `json:"latest_metrics"`
+	LatestReport   *cyclicalReportView     `json:"latest_report"`
 }
 
 // topicScorePoint 是推荐度折线图的一个点（每个交易日取该主题当日最高分）。
@@ -91,23 +96,31 @@ type topicScorePoint struct {
 
 // topicDetailView 是单主题详情。
 type topicDetailView struct {
-	TopicCode      string             `json:"topic_code"`
-	Name           string             `json:"name"`
-	JobCode        string             `json:"job_code"`
-	Category       string             `json:"category"`
-	IndustryIndex  string             `json:"industry_index_code"`
-	CommodityCodes []string           `json:"commodity_codes"`
-	FocusPrompt    string             `json:"focus_prompt"`
-	Date           string             `json:"date"`
-	AvailableDates []string           `json:"available_dates"`
-	Symbols        []topicSymbolView  `json:"symbols"`
-	Verdicts       []topicVerdictRow  `json:"verdicts"`
-	RunID          string             `json:"run_id"`
-	RunStatus      string             `json:"run_status"`
-	ScoreHistory   []topicScorePoint  `json:"score_history"`
-	ScoreSeries    []topicScoreSeries `json:"score_series"`
-	Trends         []topicTrendSeries `json:"trends"`
-	Gaps           []string           `json:"gaps"`
+	TopicCode      string                      `json:"topic_code"`
+	Name           string                      `json:"name"`
+	JobCode        string                      `json:"job_code"`
+	Category       string                      `json:"category"`
+	DriverMode     string                      `json:"driver_mode"`
+	SpreadFormula  string                      `json:"spread_formula"`
+	Enabled        bool                        `json:"enabled"`
+	IndustryIndex  string                      `json:"industry_index_code"`
+	CommodityCodes []string                    `json:"commodity_codes"`
+	FocusPrompt    string                      `json:"focus_prompt"`
+	Date           string                      `json:"date"`
+	AvailableDates []string                    `json:"available_dates"`
+	Symbols        []topicSymbolView           `json:"symbols"`
+	Verdicts       []topicVerdictRow           `json:"verdicts"`
+	RunID          string                      `json:"run_id"`
+	RunStatus      string                      `json:"run_status"`
+	ScoreHistory   []topicScorePoint           `json:"score_history"`
+	ScoreSeries    []topicScoreSeries          `json:"score_series"`
+	Trends         []topicTrendSeries          `json:"trends"`
+	Gaps           []string                    `json:"gaps"`
+	LatestMetrics  json.RawMessage             `json:"latest_metrics"`
+	MetricsDate    string                      `json:"metrics_date"`
+	Report         *cyclicalReportView         `json:"report"`
+	HistoryReports []cyclicalReportHistoryItem `json:"history_reports"`
+	WatchCodes     []string                    `json:"watch_codes"`
 }
 
 // topicSymbolView 是主题标的配置。
@@ -117,6 +130,7 @@ type topicSymbolView struct {
 	Industry   string `json:"industry_code"`
 	AnchorType string `json:"anchor_type"`
 	AnchorNote string `json:"anchor_note"`
+	ChainRole  string `json:"chain_role"`
 	Tradable   bool   `json:"tradable"`
 }
 
@@ -155,10 +169,16 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	items := make([]topicListItem, 0, len(topics))
 	latestDay := ""
+	metricsDate := ""
 	for _, topic := range topics {
+		commCodes := []string{}
+		if topic.RawCommodityJSON != "" {
+			_ = json.Unmarshal([]byte(topic.RawCommodityJSON), &commCodes)
+		}
 		item := topicListItem{
 			TopicCode: topic.Code, Name: topic.Name, JobCode: topic.JobCode, BranchID: topic.BranchID,
-			Category: topic.Category, IndustryIndex: topic.IndustryIndex,
+			Category: topic.Category, DriverMode: topic.DriverMode, SpreadFormula: topic.SpreadFormula,
+			CommodityCodes: commCodes, IndustryIndex: topic.IndustryIndex,
 			VerdictCounts: map[string]int{"worth_entry": 0, "small_try": 0, "watch": 0, "avoid": 0},
 			ScoreSeries:   []topicScorePoint{},
 		}
@@ -167,11 +187,26 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 			return nil, err
 		}
 		item.SymbolCount = len(symbols)
+		if m, err := w.loadCyclicalMetricsSummary(ctx, topic.Code, day); err == nil && m != nil {
+			item.LatestMetrics = m
+			if m.TradeDate > metricsDate {
+				metricsDate = m.TradeDate
+			}
+		}
+		if rep, err := w.loadCyclicalReport(ctx, topic.Code, day); err == nil && rep != nil {
+			item.LatestReport = rep
+		}
 		targetDay := day
 		if targetDay == "" {
-			targetDay, err = w.topicLatestVerdictDate(ctx, topic.Code)
-			if err != nil {
-				return nil, err
+			if item.LatestReport != nil && item.LatestReport.TradeDate != "" {
+				targetDay = item.LatestReport.TradeDate
+			} else if item.LatestMetrics != nil && item.LatestMetrics.TradeDate != "" {
+				targetDay = item.LatestMetrics.TradeDate
+			} else {
+				targetDay, err = w.topicLatestVerdictDate(ctx, topic.Code)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		item.LatestDate = targetDay
@@ -200,8 +235,18 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 		if err != nil {
 			return nil, err
 		}
-		if runID > 0 {
+		if item.LatestReport != nil && item.LatestReport.RunID != "" {
+			item.LatestRunID = item.LatestReport.RunID
+		} else if runID > 0 {
 			item.LatestRunID = strconvFormat(runID)
+		} else if targetDay != "" {
+			var legacyRunID int64
+			_ = w.store.OLTP.Reader.QueryRowContext(ctx, `
+				SELECT COALESCE(MAX(run_id), 0) FROM research_daily_verdict WHERE topic_code = ? AND trade_date = ?
+			`, topic.Code, targetDay).Scan(&legacyRunID)
+			if legacyRunID > 0 {
+				item.LatestRunID = strconvFormat(legacyRunID)
+			}
 		}
 		item.RunStatus = status
 		if targetDay > latestDay {
@@ -211,7 +256,9 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 	}
 	digestDay := day
 	if digestDay == "" {
-		if latestDay != "" {
+		if metricsDate != "" {
+			digestDay = metricsDate
+		} else if latestDay != "" {
 			digestDay = latestDay
 		} else {
 			digestDay, _ = w.topicLatestDigestDate(ctx)
@@ -222,9 +269,10 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 		return nil, err
 	}
 	return map[string]any{
-		"date":   digestDay,
-		"topics": items,
-		"digest": digest,
+		"date":         digestDay,
+		"metrics_date": metricsDate,
+		"topics":       items,
+		"digest":       digest,
 	}, nil
 }
 
@@ -248,15 +296,18 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 	}
 	view := topicDetailView{
 		TopicCode: topic.Code, Name: topic.Name, JobCode: topic.JobCode, Category: topic.Category,
+		DriverMode: topic.DriverMode, SpreadFormula: topic.SpreadFormula, Enabled: topic.Enabled,
 		IndustryIndex: topic.IndustryIndex, CommodityCodes: topic.CommodityCodes, FocusPrompt: topic.FocusPrompt,
 		AvailableDates: []string{}, Symbols: []topicSymbolView{}, Verdicts: []topicVerdictRow{},
 		ScoreHistory: []topicScorePoint{}, ScoreSeries: []topicScoreSeries{}, Trends: []topicTrendSeries{}, Gaps: []string{},
+		HistoryReports: []cyclicalReportHistoryItem{}, WatchCodes: []string{},
 	}
 	if topic.RawCommodityJSON != "" {
 		_ = json.Unmarshal([]byte(topic.RawCommodityJSON), &view.CommodityCodes)
 		if view.CommodityCodes == nil {
 			view.CommodityCodes = []string{}
 		}
+		topic.CommodityCodes = view.CommodityCodes
 	}
 	symbols, err := w.loadTopicSymbols(ctx, topic.Code)
 	if err != nil {
@@ -266,14 +317,17 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 		view.Symbols = append(view.Symbols, symbol)
 	}
 	day := dateParam
-	dates, err := w.topicVerdictDates(ctx, topic.Code, topicHistoryDays)
+	legacyDates, err := w.topicVerdictDates(ctx, topic.Code, topicHistoryDays)
+	if err != nil {
+		return nil, err
+	}
+	dates, err := w.mergeCyclicalDates(ctx, topic.Code, legacyDates, topicHistoryDays)
 	if err != nil {
 		return nil, err
 	}
 	view.AvailableDates = dates
 	if day == "" {
 		if len(dates) > 0 {
-			// dates 是倒序，首个即最新有结论的日期。
 			day = dates[0]
 		} else {
 			day, err = w.topicLatestRunDate(ctx, topic.JobCode)
@@ -283,6 +337,17 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 		}
 	}
 	view.Date = day
+	if metricsRaw, mDate, err := w.loadCyclicalMetricsFull(ctx, topic.Code, day); err == nil && metricsRaw != nil {
+		view.LatestMetrics = metricsRaw
+		view.MetricsDate = mDate
+	}
+	if rep, err := w.loadCyclicalReport(ctx, topic.Code, day); err == nil && rep != nil {
+		view.Report = rep
+	}
+	if hist, err := w.loadCyclicalHistoryReports(ctx, topic.Code, 8); err == nil {
+		view.HistoryReports = hist
+	}
+	view.WatchCodes = w.loadActiveWatchCodes(ctx)
 	if day != "" {
 		verdicts, err := w.loadTopicVerdicts(ctx, topic.Code, day)
 		if err != nil {
@@ -294,7 +359,9 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 	if err != nil {
 		return nil, err
 	}
-	if runID > 0 {
+	if view.Report != nil && view.Report.RunID != "" {
+		view.RunID = view.Report.RunID
+	} else if runID > 0 {
 		view.RunID = strconvFormat(runID)
 	}
 	view.RunStatus = status
@@ -408,6 +475,9 @@ type topicConfigRow struct {
 	JobCode          string
 	BranchID         string
 	Category         string
+	DriverMode       string
+	SpreadFormula    string
+	Enabled          bool
 	IndustryIndex    string
 	RawCommodityJSON string
 	CommodityCodes   []string
@@ -417,7 +487,8 @@ type topicConfigRow struct {
 
 func (w *Workbench) loadTopicConfigs(ctx context.Context) ([]topicConfigRow, error) {
 	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `
-		SELECT code, name, job_code, branch_id, category, COALESCE(industry_index_code, ''),
+		SELECT code, name, job_code, branch_id, category, COALESCE(driver_mode, 'futures'),
+		       COALESCE(spread_formula, ''), COALESCE(enabled, 1), COALESCE(industry_index_code, ''),
 		       COALESCE(commodity_codes_json, '[]'), COALESCE(focus_prompt, '')
 		  FROM research_topic WHERE enabled = 1 ORDER BY sort_order, code
 	`)
@@ -428,10 +499,12 @@ func (w *Workbench) loadTopicConfigs(ctx context.Context) ([]topicConfigRow, err
 	var out []topicConfigRow
 	for rows.Next() {
 		var row topicConfigRow
+		var enabled int
 		if err := rows.Scan(&row.Code, &row.Name, &row.JobCode, &row.BranchID, &row.Category,
-			&row.IndustryIndex, &row.RawCommodityJSON, &row.FocusPrompt); err != nil {
+			&row.DriverMode, &row.SpreadFormula, &enabled, &row.IndustryIndex, &row.RawCommodityJSON, &row.FocusPrompt); err != nil {
 			return nil, err
 		}
+		row.Enabled = enabled != 0
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -447,18 +520,21 @@ func (w *Workbench) loadTopicConfigs(ctx context.Context) ([]topicConfigRow, err
 
 func (w *Workbench) loadTopicConfig(ctx context.Context, code string) (*topicConfigRow, error) {
 	var row topicConfigRow
+	var enabled int
 	err := w.store.OLTP.Reader.QueryRowContext(ctx, `
-		SELECT code, name, job_code, branch_id, category, COALESCE(industry_index_code, ''),
+		SELECT code, name, job_code, branch_id, category, COALESCE(driver_mode, 'futures'),
+		       COALESCE(spread_formula, ''), COALESCE(enabled, 1), COALESCE(industry_index_code, ''),
 		       COALESCE(commodity_codes_json, '[]'), COALESCE(focus_prompt, '')
 		  FROM research_topic WHERE code = ?
 	`, code).Scan(&row.Code, &row.Name, &row.JobCode, &row.BranchID, &row.Category,
-		&row.IndustryIndex, &row.RawCommodityJSON, &row.FocusPrompt)
+		&row.DriverMode, &row.SpreadFormula, &enabled, &row.IndustryIndex, &row.RawCommodityJSON, &row.FocusPrompt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	row.Enabled = enabled != 0
 	if resolved, err := w.store.Blobs.Resolve(row.FocusPrompt); err == nil {
 		row.FocusPrompt = resolved
 	}
@@ -468,7 +544,7 @@ func (w *Workbench) loadTopicConfig(ctx context.Context, code string) (*topicCon
 func (w *Workbench) loadTopicSymbols(ctx context.Context, topicCode string) ([]topicSymbolView, error) {
 	rows, err := w.store.OLTP.Reader.QueryContext(ctx, `
 		SELECT symbol_code, symbol_name, COALESCE(industry_code, ''), COALESCE(anchor_type, 'none'),
-		       COALESCE(anchor_note, ''), COALESCE(tradable, 1)
+		       COALESCE(anchor_note, ''), COALESCE(chain_role, 'integrated_leader'), COALESCE(tradable, 1)
 		  FROM research_topic_symbol WHERE topic_code = ? ORDER BY sort_order, symbol_code
 	`, topicCode)
 	if err != nil {
@@ -479,7 +555,7 @@ func (w *Workbench) loadTopicSymbols(ctx context.Context, topicCode string) ([]t
 	for rows.Next() {
 		var symbol topicSymbolView
 		var tradable int
-		if err := rows.Scan(&symbol.SymbolCode, &symbol.SymbolName, &symbol.Industry, &symbol.AnchorType, &symbol.AnchorNote, &tradable); err != nil {
+		if err := rows.Scan(&symbol.SymbolCode, &symbol.SymbolName, &symbol.Industry, &symbol.AnchorType, &symbol.AnchorNote, &symbol.ChainRole, &tradable); err != nil {
 			return nil, err
 		}
 		symbol.Tradable = tradable != 0
@@ -692,7 +768,7 @@ func (w *Workbench) topicTrendSeries(ctx context.Context, topic *topicConfigRow,
 			return nil
 		}
 		seen[code] = true
-		dates, closes, err := w.topicCloseSeries(ctx, code, start, day)
+		dates, closes, err := w.topicCloseSeries(ctx, code, kind, start, day)
 		if err != nil {
 			return err
 		}
@@ -738,35 +814,56 @@ func (w *Workbench) topicTrendSeries(ctx context.Context, topic *topicConfigRow,
 }
 
 // topicCloseSeries 读取标的在 [start, end] 的日收盘（升序，最多 60 个交易日）。
-func (w *Workbench) topicCloseSeries(ctx context.Context, code, start, end string) ([]string, []float64, error) {
-	rows, err := w.store.OLAP.DB.QueryContext(ctx, `
-		SELECT CAST(bar_date AS VARCHAR), close FROM (
-			SELECT b.bar_date, b.close
-			  FROM market_bar b JOIN market_instrument i ON i.id = b.instrument_id
-			 WHERE i.code = ? AND b.freq = 'day' AND b.bar_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
-			   AND b.close > 0
-			 QUALIFY row_number() OVER (PARTITION BY b.bar_date, COALESCE(b.adjustment, '') ORDER BY b.fetched_at DESC, b.bar_time DESC) = 1
-			 ORDER BY b.bar_date DESC
-			 LIMIT 60
-		) t
-		ORDER BY bar_date
-	`, code, start, end)
-	if err != nil {
-		return nil, nil, err
+// 商品主连优先读取 freq='futures_day'，股票与行业指数读取 freq='day'。
+func (w *Workbench) topicCloseSeries(ctx context.Context, code, kind, start, end string) ([]string, []float64, error) {
+	freqs := []string{"day"}
+	if kind == "commodity" || strings.Contains(strings.ToUpper(code), "ZL.") {
+		freqs = []string{"futures_day", "day"}
 	}
-	defer rows.Close()
-	dates := []string{}
-	closes := []float64{}
-	for rows.Next() {
-		var day string
-		var closeValue float64
-		if err := rows.Scan(&day, &closeValue); err != nil {
+	for _, freq := range freqs {
+		rows, err := w.store.OLAP.DB.QueryContext(ctx, `
+			SELECT CAST(bar_date AS VARCHAR), close FROM (
+				SELECT b.bar_date, b.close
+				  FROM market_bar b JOIN market_instrument i ON i.id = b.instrument_id
+				 WHERE i.code = ? AND b.freq = ? AND b.bar_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+				   AND b.close > 0
+				 QUALIFY row_number() OVER (
+				   PARTITION BY b.bar_date
+				   ORDER BY CASE WHEN COALESCE(b.adjustment, '') = 'qfq' THEN 0 ELSE 1 END, b.fetched_at DESC, b.bar_time DESC
+				 ) = 1
+				 ORDER BY b.bar_date DESC
+				 LIMIT 60
+			) t
+			ORDER BY bar_date
+		`, code, freq, start, end)
+		if err != nil {
 			return nil, nil, err
 		}
-		dates = append(dates, day)
-		closes = append(closes, closeValue)
+		dates := []string{}
+		closes := []float64{}
+		for rows.Next() {
+			var day string
+			var closeValue float64
+			if err := rows.Scan(&day, &closeValue); err != nil {
+				_ = rows.Close()
+				return nil, nil, err
+			}
+			if len(day) >= 10 {
+				day = day[:10]
+			}
+			dates = append(dates, day)
+			closes = append(closes, closeValue)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		_ = rows.Close()
+		if len(closes) > 0 {
+			return dates, closes, nil
+		}
 	}
-	return dates, closes, rows.Err()
+	return []string{}, []float64{}, nil
 }
 
 // topicLatestRun 返回某任务在指定日的最近一次运行。

@@ -204,6 +204,9 @@ func executeValueBranch(ctx context.Context, store *storage.Store, run sectorRun
 			}
 			tools = s.tools(store, run, branch)
 			selected := slices.Sorted(maps.Keys(s.selected))
+			if cyclicalBg := cyclicalContextForValueCodes(ctx, store, selected, run.Day, run.Cutoff); cyclicalBg != "" {
+				stagePrompt += "\n\n" + cyclicalBg
+			}
 			feedback := NativeFeedbackState{Store: store, AsOf: run.Cutoff, Scope: "value", Targets: selected, Subjects: selected, RunID: run.ID, ModelID: branch.Model, AgentVersion: branch.Version}
 			if !run.Replay && !scope.ReplayOnly && slices.Contains(branch.Tools, "memory") && slices.Contains(branch.Tools, "financial") {
 				if feedback := NativeFeedbackPrompt(WithNativeFeedback(ctx, feedback)); feedback != "" {
