@@ -65,7 +65,7 @@ func TestMarketNativeFrozenProjection(t *testing.T) {
 		t.Fatal("frozen market facts mutated")
 	}
 	for _, tool := range marketNativeTables(f) {
-		if !tool.FrozenProjection || tool.Version != "research.v1" && tool.Version != "market.frozen-bars.v1" {
+		if !tool.FrozenProjection || tool.Version != "research.v1" && tool.Version != "market.frozen-bars.v2" {
 			t.Fatal(tool.Spec.Name, tool.Version, tool.FrozenProjection)
 		}
 	}
@@ -73,8 +73,17 @@ func TestMarketNativeFrozenProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if value, ok := out.(llm.EvidenceResult); !ok || value.DataVersion != "market.frozen-bars.v1" || !strings.Contains(marketJSONString(value.Payload), `"ref":"bar"`) || strings.Contains(marketJSONString(value.Payload), "older-bar") {
+	if value, ok := out.(llm.EvidenceResult); !ok || value.DataVersion != "market.frozen-bars.v2" || !strings.Contains(marketJSONString(value.Payload), `"ref":"bar"`) || strings.Contains(marketJSONString(value.Payload), "older-bar") {
 		t.Fatal(out)
+	}
+	filtered, err := byName["read_market_bars"](t.Context(), json.RawMessage(`{"codes":["000001.SH"],"days":2,"through":"2026-01-02"}`))
+	if err != nil || !strings.Contains(marketJSONString(filtered), `"refs":["older-bar"]`) {
+		t.Fatal(filtered, err)
+	}
+	for _, bad := range []string{`{"days":0}`, `{"through":"2026-01-05"}`, `{"through":"not-a-day"}`} {
+		if _, err := byName["read_market_bars"](t.Context(), json.RawMessage(bad)); err == nil {
+			t.Fatal(bad)
+		}
 	}
 	if _, err := byName["read_market_bars"](t.Context(), json.RawMessage(`{"codes":["000001.SH","000001.SH"],"days":1}`)); err == nil {
 		t.Fatal("duplicate codes accepted")

@@ -138,11 +138,14 @@ func (w *Workbench) instance(_ http.ResponseWriter, _ *http.Request) (any, error
 	}
 	declared := strings.ToLower(strings.TrimSpace(getenv("WORKBENCH_SCHEDULER")))
 	running := !readOnly && declared != "off"
+	if w.CronEnabled != nil {
+		running = !readOnly && *w.CronEnabled
+	}
 	schedulerReason := "本地调度在运行，按任务目录领取任务"
 	if readOnly {
 		schedulerReason = "只读实例不启动调度器"
-	} else if declared == "off" {
-		schedulerReason = "WORKBENCH_SCHEDULER=off：调度器已关闭"
+	} else if !running {
+		schedulerReason = "定时调度已关闭"
 	}
 	return map[string]any{
 		"service":            "asset-allocation",

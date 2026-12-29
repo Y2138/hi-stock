@@ -19,6 +19,7 @@ type TriggerFunc func(ctx context.Context, kind string, params map[string]any) (
 
 // Workbench implements the /api/workbench surface.
 type Workbench struct {
+	CronEnabled  *bool // Effective server flag, including explicit -cron overrides.
 	store        *storage.Store
 	trigger      TriggerFunc
 	OnStockAdded func(string)

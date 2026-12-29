@@ -40,6 +40,36 @@ func (r sectorDiscoveryRow) field(name string) (float64, bool) {
 	return 0, false
 }
 
+func (run sectorRun) discoveryAllowed() bool {
+	if run.Replay || run.Attempt != 1 || !run.requiresSectorPlan() || run.Live != nil {
+		return false
+	}
+	at := run.Anchor.In(marketTZ)
+	return at.Format(time.DateOnly) == run.Day && at.Format(time.TimeOnly) == "15:00:00" && at.Nanosecond() == 0 && run.Daily.AsOf.Equal(at) && !run.Daily.CapturedAt.Before(at) && !run.Daily.CapturedAt.After(run.Cutoff) && !run.Cutoff.After(time.Now())
+}
+
+// Focus is a lookup hint, not evidence. Check membership again on every read.
+func (run sectorRun) focusedMembers(board string, codes []string) ([]sectorStock, error) {
+	if !run.discoveryAllowed() || !run.Daily.Eligible[board] {
+		return nil, llm.OutsideScope
+	}
+	if len(codes) == 0 || len(codes) > 10 {
+		return nil, llm.InvalidQuery
+	}
+	rows := make([]sectorStock, 0, len(codes))
+	for i, code := range codes {
+		if code == "" || strings.TrimSpace(code) != code || slices.Contains(codes[:i], code) {
+			return nil, llm.InvalidQuery
+		}
+		s, ok := run.Daily.Stocks[code]
+		if !ok || run.Boards[board].Members[code] <= 0 || s.Code != code || s.Ref != "market_bar:"+code+":"+run.Day || !(s.Price > 0) || math.IsInf(s.Price, 0) {
+			return nil, llm.OutsideScope
+		}
+		rows = append(rows, s)
+	}
+	return rows, nil
+}
+
 // Read only the daily capture; alphabetical screening is not submission evidence.
 func (run sectorRun) stockFirstTool(branchCtx context.Context, opts *llm.LoopOptions) llm.RegisteredTool {
 	spec := llm.ToolSpec{Name: "discover_sector_stocks", Description: "按需探索已授权板块中冻结的盘后个股，不要求已选板块，不是正式候选提交或成交依据。codes可选，最多10个精确代码；传入codes时额外返回冻结日线的high、low、prior_high、resistance标量列；只透传已有值，缺失返回null，不补零。order_by默认code，可按change_pct/turnover/volume/streak/code排序，descending控制方向（code默认升序，其余默认降序）。数值缺值始终在最后（streak为0视为null），同值按code升序；offset从0起，每页最多30只。仅返回授权股票代码、收盘价、涨跌幅、成交量与volume_unit、成交额、连板数（0为null）及所属已授权板块代码。"}
@@ -141,8 +171,7 @@ func (run sectorRun) discoveryRows(ctx context.Context, raw json.RawMessage) (an
 		return nil, err
 	}
 	snap := run.Daily
-	at := run.Anchor.In(marketTZ)
-	if run.Replay || run.Attempt != 1 || !run.requiresSectorPlan() || run.Live != nil || at.Format(time.DateOnly) != run.Day || at.Format(time.TimeOnly) != "15:00:00" || at.Nanosecond() != 0 || !snap.AsOf.Equal(run.Anchor) || run.Cutoff.Before(run.Anchor) || run.Cutoff.After(time.Now()) || snap.CapturedAt.Before(snap.AsOf) || snap.CapturedAt.After(run.Cutoff) {
+	if !run.discoveryAllowed() {
 		return nil, llm.OutsideScope
 	}
 	boards := map[string][]string{}

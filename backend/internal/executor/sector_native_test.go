@@ -210,7 +210,7 @@ func TestSectorNativeActualBranchAndCompleteValidity(t *testing.T) {
 			var steps []string
 			boardSent := !tc.postclose
 			discovered := !tc.postclose
-			boardArgs := marketJSONString(map[string]any{"stage": "boards", "boards": []map[string]any{{"board_code": "000001.SZ", "reason": "仅作研究范围", "evidence_refs": []string{"sector:000001.SZ:" + run.Day}}}})
+			boardArgs := marketJSONString(map[string]any{"stage": "boards", "boards": []map[string]any{{"board_code": "000001.SZ", "focus_codes": []string{"000001.SZ"}, "reason": "核查量价承接", "evidence_refs": []string{"sector:000001.SZ:" + run.Day}}}})
 			replyTool := func(w http.ResponseWriter, id, name, args string) {
 				fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, id, name, args)
 			}
@@ -244,7 +244,7 @@ func TestSectorNativeActualBranchAndCompleteValidity(t *testing.T) {
 						names = append(names, candidate.Function.Name)
 					}
 					slices.Sort(names)
-					if !slices.Equal(names, []string{"analyze_native", "discard_research", "discover_sector_stocks", "read_native_result", sectorSubmit, "verify_research"}) || !strings.Contains(log, "当前仅提交 stage=boards") || strings.Contains(log, "【既往核验背景") || strings.Contains(log, ref) {
+					if !slices.Equal(names, []string{"analyze_native", "discard_research", "discover_sector_stocks", "read_native_result", "read_sector_peers", sectorSubmit, "verify_research"}) || !strings.Contains(log, "当前仅提交 stage=boards") || strings.Contains(log, "【既往核验背景") || strings.Contains(log, ref) {
 						t.Errorf("postclose discovery must precede board submission and member evidence")
 					}
 					discovered = true
@@ -288,6 +288,12 @@ func TestSectorNativeActualBranchAndCompleteValidity(t *testing.T) {
 						t.Errorf("missing board receipt before starting member research")
 					}
 					name, args = "read_board_members", `{"board_code":"000001.SZ","offset":0}`
+					if tc.postclose {
+						if !strings.Contains(log, "核查量价承接") || !strings.Contains(last.Content, "focus_codes") {
+							t.Error("missing discovery handoff")
+						}
+						args = `{"board_code":"000001.SZ","codes":["000001.SZ"]}`
+					}
 				case 1:
 					var rows struct {
 						Tables []struct {

@@ -23,7 +23,6 @@ export const router = createRouter({
   scrollBehavior(_to, _from, saved){return saved || {top:0}},
   routes: [
     { path: "/", name:"home", component:HomeView },
-    { path: "/research", name: "research", component: () => import('./views/ResearchView.vue') },
     { path: "/expectation", name: "expectation", component: ExpectationView },
     { path: "/sectors", name: "sectors", component: SectorsView },
     { path: "/value", name: "value", component: ValueView },

@@ -112,7 +112,6 @@ const commentaryFindings = computed(() => (current.value?.commentary?.findings ?
 }));
 const refreshKey = ref(0);
 const selectedName = computed(()=>primaryMap.get(selectedCode.value)?.name??selectedCode.value);
-const selectedConclusion = computed(() => current.value?.indices?.find(i => i.index_code === selectedCode.value));
 const headline = computed(()=>{
   const r=current.value;
   if(!r)return '';
@@ -288,7 +287,6 @@ watch(() => [route.name, route.query.date, route.query.run, route.hash], () => l
         <p v-if="commentarySummary && commentarySummary !== headline" class="commentary-summary">{{commentarySummary}}</p>
         <p v-if="recordedText(current.commentary?.invalidation, '')" class="commentary-invalidation">改判条件 · {{recordedText(current.commentary?.invalidation, '')}}</p>
         <RecomputedFacts :key="selectedRun" label="盘面解读" :items="current.commentary?.recomputed" />
-        <RecomputedFacts :key="selectedRun + ':' + selectedCode" :label="selectedName" :items="selectedConclusion?.recomputed" :impact="selectedConclusion?.case_impact" />
         <details v-if="commentaryFindings.length" class="commentary-research">
           <summary>研究依据 {{ commentaryFindings.length }} 条 · 反证 {{ commentaryFindings.filter(f => f.counter).length }} 条</summary>
           <ol class="findings"><li v-for="(f, i) in commentaryFindings" :key="i">

@@ -7,7 +7,8 @@ import {openMarketDrawer} from '../utils/market-drawer';
 import {recordedText} from '../utils/instrument-names';
 import {formatEvidenceList, shanghaiClock} from '../utils/analysis-format';
 import {signedPct} from '../utils/home-market';
-import {mainScenario,type MarketReport,type ScenarioView} from '../utils/market-report';
+import {mainScenario,studyFor,type MarketReport,type ScenarioView} from '../utils/market-report';
+import RecomputedFacts from './RecomputedFacts.vue';
 const props=defineProps<{report:MarketReport;code:string;asOf:string|null;unpublished:boolean}>();
 const emit=defineEmits<{'update:code':[value:string]}>();
 import {chartDay,marketPath,referenceLevels,type PathPoint} from '../utils/market-path';
@@ -146,6 +147,9 @@ function stepPoint(delta:number){
       </div>
       <p v-else-if="focus.index.trend_summary">{{explain(focus.index.trend_summary)}}</p>
       <p v-if="focus.index.adjust_reason"><b>盘前变化</b>　{{explain(focus.index.adjust_reason)}}</p>
+      <RecomputedFacts :key="`research:${report.run_id}:${focus.meta.code}`" :label="focus.meta.name"
+        :items="focus.index.recomputed" :impact="focus.index.case_impact"
+        :study="studyFor(focus.index.study, focus.meta.code, '指数未复权日线')" />
       </div>
       </div>
       <h3 class="scenario-label">{{target||'适用日待核'}} · 三种走势假设</h3>

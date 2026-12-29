@@ -249,6 +249,7 @@ func reviewSectorCandidates(ctx context.Context, s *storage.Store, run sectorRun
 		if run.requiresSectorPlan() {
 			system += "\n一字板须开高低收相等，不可把开板次数缺失当零或以封板时点推断全天封死。shortfall 只说明数量不足的共性原因，不复述个股数字。condition 不得要求站回今日收盘价上方或回封涨停后才在更低价参与；回踩型只在区间内观察缩量止跌、同业配合。"
 			system += "\n" + sectorPlanRules + "精选的 plan.setup 依据实际触发路径填 pullback（等待回踩）、breakout（等待突破）或 other（其他），不是派别标签。每股只能选一条路径。condition 只写区间内如何确认，称区间上沿/下沿，不写具体价格或第二套突破方案；风险价只填 plan.stop，risk 说明对应的结构依据，不任意抬高止损美化盈亏比。不把部分覆盖的窗口当作完整历史，缺分时不得声称全程封死。"
+			system += "\n精选组合须兼顾分散度与次日可执行性：同一板块或同一防御/题材因子原则上只保留最强 1 只，不把同质标的重复排进精选，除非明确说明两只各自不可替代的差异；普跌日逆势创新高的防御股或高位连板股，须结合大盘次日修复与继续走弱两种情景评估回踩买点是否现实，避免只看单日涨幅。"
 		}
 	}
 	prompt := fmt.Sprintf("本批共 %d 只去重候选。以下 JSON 是只读证据。\n%s", len(codes), data)
@@ -266,7 +267,7 @@ func reviewSectorCandidates(ctx context.Context, s *storage.Store, run sectorRun
 		tools, compute = plannedResearch(tools, []llm.RegisteredTool{read}, run.Cutoff, &opts)
 		if compute {
 			opts.MaxSteps = 6
-			system += "\n" + nativeResearchPrompt + "\n可用 read_review_quotes 将原候选行情转为计算表，独立比较提名、检验分歧。不是额外行情来源；不需要计算可直接提交。最多6轮，预留复核或弃用和最终提交。"
+			system += "\n" + nativeResearchPrompt + "\n仅在候选存在明显流派分歧、或需要横向计算比较量价/涨幅/空间排序时，再用 read_review_quotes 将原候选行情转为计算表独立比较；候选清晰无分歧时可直接提交，不为了计算而空跑。不是额外行情来源，最多6轮，预留复核或弃用和最终提交。"
 		}
 	}
 	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(system), "", tools, opts)

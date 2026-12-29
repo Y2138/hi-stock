@@ -281,7 +281,7 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 		if err = freezeSectorDeep(ctx, store, &run); err != nil {
 			return run, err
 		}
-		run.Daily.ResearchVersion = "entry.v1"
+		run.Daily.ResearchVersion = "entry.v2"
 		if err = run.freezePoolPullbacks(ctx, store); err != nil {
 			return run, err
 		}
@@ -375,7 +375,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		})...)
 		prompt += "\n按投资假设选择实际提供的工具。涉及商品传导时先用 query_commodity 核主连日线；经营变化可用 query_disclosures 查已展开公司的公告线索。不得将标题当作经营数字或把期货当实际售价。NO_QUALIFIED_DATA 表示本地无合格记录，UNVERIFIED_REPORT_DATE 表示报告日未核，OUT_OF_SCOPE 表示超范围。缺项可改查同业或其他证据，不重复空查；受阻在理由中明示，不当作暂无机会。"
 		if canNews(branch.Tools) {
-			prompt += "\n需要核对经营驱动时，按已展开代码调用 query_research_news。消息只作线索，优先查 query_disclosures 中 text_ready 的 PDF 页码，再用对应 ref 支持判断。"
+			prompt += "\n需要核对经营驱动时，按已展开代码调用 query_research_news。消息只作线索，优先查 query_disclosures 中 text_ready 的 PDF 页码，再用对应 ref 支持判断。若连续 1–2 次返回 NO_QUALIFIED_DATA，说明当前库缺少近期公司资讯，请勿再对其他股票重复调用 query_research_news。"
 		}
 		if t, ok := sectorFinanceTool(store, run, branch, visible); ok {
 			tools = append(tools, t)
@@ -400,7 +400,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	}
 	// Discovery may start with stocks or boards. Only the accepted boards
 	// authorize detailed member evidence for the next stage.
-	remaining := max(16, 2*branch.limits().Boards+8)
+	remaining := max(20, 2*branch.limits().Boards+10)
 	if run.requiresSectorPlan() && state.Boards == nil {
 		spec := branch.submissionSpec(run)
 		props := spec.Parameters["properties"].(map[string]any)
@@ -419,12 +419,13 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 			},
 		}
 		discovery := tools
-		if !run.Replay && run.Attempt == 1 {
+		if run.discoveryAllowed() {
 			lookup := run.stockFirstTool(ctx, &opts)
 			var compute bool
-			discovery, compute = plannedResearch([]llm.RegisteredTool{submit}, []llm.RegisteredTool{lookup}, run.Cutoff, &opts)
+			discovery, compute = plannedResearch([]llm.RegisteredTool{submit}, []llm.RegisteredTool{lookup, run.peerTool()}, run.Cutoff, &opts)
 			opts.MaxSteps = 6
-			prompt += "\n可直接从板块出发，也可先用 discover_sector_stocks 按量价或连板线索找个股，再通过 board_codes 反查归属。每页只是部分样本；发现结果不能替代后续成分核验。"
+			prompt += "\n可直接从板块出发，也可先用 discover_sector_stocks 找股并反查 board_codes，或用 read_sector_peers 在登记前比较同行、寻找反例。按 covered/member_count 说明覆盖，分页不代表全体；发现结果不能替代候选成分核验。"
+			prompt += "\n需要继续核实的股票，可在对应 boards 条目填 focus_codes（最多10只本板代码），在 reason 说明待核假设或反例。线索不是提名，不填也可研究。"
 			if compute {
 				lookup.Spec.Parameters["properties"].(map[string]any)["universe"] = map[string]any{"type": "boolean", "description": "单独传 true 只返回全部合格个股的计算表目录，不分页、不筛选。board_codes 用逗号分隔。"}
 				prompt += "\n" + nativeResearchPrompt + "\n横向计算可单独传 universe=true 获取全部授权且有合格行情的个股表句柄，每股一行，不代表全市场。按 volume_unit 区分单位。发现阶段最多6轮，留出复核或舍弃及板块提交轮次；句柄仅限当前阶段。"
@@ -498,6 +499,11 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 			return result, nil
 		}}
 		if !run.Replay && run.snapshot() != nil {
+			if run.discoveryAllowed() && len(run.Daily.studyBars) > 0 && slices.Contains(branch.Tools, "market") {
+				tools = append(tools, run.sectorHistoryTool(&state, visible))
+				prompt += "\n" + studyGuide
+				prompt += "\n可对已展开且收到行情引用的股票用 read_sector_history 取此前连续前复权日线。按日期对齐同行，比较支持与反例，核对可用长度；不把历史价当现价或目标价。"
+			}
 			prompt += "\n候选如有已观察到的不利证据，可附 counter_evidence（最多3条），每条 text 写明为何削弱本次提名，evidence_ref 引用该候选 evidence_refs 中本股的行情、财报、估值、公告或消息。未来失效条件写在 invalidation；没有反证记录不代表没有风险。"
 			prompt += "\n对确实核查过但不提名的公司，可随 candidates 或空选 complete 附 opinions（累计最多 8 条，不凑数）。oppose 表示明确反对当前介入，insufficient 表示证据不足；写清 reason 和已展开成分的原始 evidence_ref。不得重复提名或将未研究当反对。"
 			tools = withNativeResearch(tools, run.Cutoff, &opts)

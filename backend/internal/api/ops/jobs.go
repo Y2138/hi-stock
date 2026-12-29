@@ -1392,11 +1392,16 @@ func (a *API) jobRunTimeline(_ http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
+	sessionSteps, err := a.readRunSessionSteps(context.Background(), runID)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"run_id": idString(runID), "job_code": nullString(jobCode), "status": status.String,
 		"attempt_count": attemptCount.Int64, "target_date": targetDate.String,
 		"dispatch_scope": nullString(dispatchScope), "dispatch_no": nullIntValue(dispatchNo),
 		"events": events, "next_cursor": nextCursor, "options": options, "metrics": metrics,
+		"session_steps": sessionSteps,
 	}, nil
 }
 
@@ -2359,8 +2364,44 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 			unmeteredBranches = append(unmeteredBranches, fmt.Sprintf("%s#%d", branch, item["attempt"]))
 		}
 	}
+	toolBreakdown := make([]map[string]any, 0)
+	toolRows, err := a.store.OLTP.Reader.QueryContext(ctx,
+		`SELECT t.tool_name,
+		        count(*) AS calls,
+		        sum(CASE WHEN t.status = 'success' THEN 1 ELSE 0 END) AS ok_calls,
+		        sum(CASE WHEN t.status != 'success' THEN 1 ELSE 0 END) AS fail_calls,
+		        COALESCE(sum(t.duration_ms), 0) AS total_ms,
+		        COALESCE(sum(t.result_bytes), 0) AS result_bytes
+		   FROM agent_tool_metric t
+		   JOIN agent_run_metric m ON m.id = t.run_metric_id
+		  WHERE m.run_key LIKE ?
+		  GROUP BY t.tool_name
+		  ORDER BY calls DESC, t.tool_name ASC`,
+		fmt.Sprintf("job_run:%d:%%", runID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	for toolRows.Next() {
+		var name string
+		var calls, okCalls, failCalls, totalMS, resultBytes int64
+		if err := toolRows.Scan(&name, &calls, &okCalls, &failCalls, &totalMS, &resultBytes); err != nil {
+			toolRows.Close()
+			return nil, err
+		}
+		toolBreakdown = append(toolBreakdown, map[string]any{
+			"tool_name": name, "calls": calls, "success_calls": okCalls,
+			"failed_calls": failCalls, "total_ms": totalMS, "result_bytes": resultBytes,
+		})
+	}
+	if err := toolRows.Err(); err != nil {
+		toolRows.Close()
+		return nil, err
+	}
+	toolRows.Close()
 	return map[string]any{
 		"attempts": attempts,
+		"tools":    toolBreakdown,
 		"coverage": map[string]any{
 			"model_calls": modelCalls, "metered_calls": meteredCalls,
 			"unknown_calls":      modelCalls - meteredCalls,
@@ -2378,6 +2419,185 @@ func (a *API) readRunMetrics(ctx context.Context, runID int64) (map[string]any, 
 			"model_calls": modelCalls, "unknown_calls": modelCalls - meteredCalls,
 		},
 	}, nil
+}
+
+func runKeyBranch(runID int64, key string) string {
+	prefix := fmt.Sprintf("job_run:%d:", runID)
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return ""
+	}
+	if idx := strings.Index(rest, ":turn:"); idx >= 0 {
+		return rest[:idx]
+	}
+	return rest
+}
+
+func compactJSONPreview(raw string, maxChars int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxChars {
+		return trimmed
+	}
+	return string(runes[:maxChars]) + "…"
+}
+
+func (a *API) readRunSessionSteps(ctx context.Context, runID int64) ([]map[string]any, error) {
+	pattern := fmt.Sprintf("job_run:%d:%%", runID)
+	mRows, err := a.store.OLTP.Reader.QueryContext(ctx,
+		`SELECT id, run_key, status, input_tokens, output_tokens, total_ms
+		   FROM agent_run_metric WHERE run_key LIKE ? ORDER BY id ASC`, pattern)
+	if err != nil {
+		return nil, err
+	}
+	type turnData struct {
+		id       int64
+		branch   string
+		runKey   string
+		status   string
+		inTok    any
+		outTok   any
+		totalMS  any
+		tools    []map[string]any
+	}
+	turns := make([]*turnData, 0)
+	byMetricID := map[int64]*turnData{}
+	for mRows.Next() {
+		var id int64
+		var runKey, status sql.NullString
+		var inTok, outTok, totalMS sql.NullInt64
+		if err := mRows.Scan(&id, &runKey, &status, &inTok, &outTok, &totalMS); err != nil {
+			mRows.Close()
+			return nil, err
+		}
+		td := &turnData{
+			id:      id,
+			branch:  runKeyBranch(runID, runKey.String),
+			runKey:  runKey.String,
+			status:  status.String,
+			inTok:   nullIntValue(inTok),
+			outTok:  nullIntValue(outTok),
+			totalMS: nullIntValue(totalMS),
+			tools:   []map[string]any{},
+		}
+		turns = append(turns, td)
+		byMetricID[id] = td
+	}
+	if err := mRows.Err(); err != nil {
+		mRows.Close()
+		return nil, err
+	}
+	mRows.Close()
+	if len(turns) == 0 {
+		return []map[string]any{}, nil
+	}
+
+	// Load bounded public evidence summaries keyed by (branch_id, tool_name) in order.
+	type evSummary struct {
+		req  string
+		gaps []string
+	}
+	evQueue := map[[2]string][]evSummary{}
+	eRows, err := a.store.OLTP.Reader.QueryContext(ctx,
+		`SELECT COALESCE(branch_id, ''), tool_name, COALESCE(request_json, ''), COALESCE(gaps_json, '')
+		   FROM agent_tool_evidence WHERE run_id = ? ORDER BY id ASC`, runID)
+	if err == nil {
+		for eRows.Next() {
+			var b, toolName, reqJSON, gapsJSON string
+			if eRows.Scan(&b, &toolName, &reqJSON, &gapsJSON) == nil {
+				var gaps []string
+				_ = json.Unmarshal([]byte(gapsJSON), &gaps)
+				if len(gaps) > 3 {
+					gaps = gaps[:3]
+				}
+				key := [2]string{b, toolName}
+				evQueue[key] = append(evQueue[key], evSummary{
+					req:  compactJSONPreview(reqJSON, 140),
+					gaps: gaps,
+				})
+			}
+		}
+		eRows.Close()
+	}
+
+	tRows, err := a.store.OLTP.Reader.QueryContext(ctx,
+		`SELECT t.run_metric_id, t.sequence_no, t.tool_name, t.status, t.duration_ms, t.args_bytes, t.result_bytes, COALESCE(t.started_at, '')
+		   FROM agent_tool_metric t
+		   JOIN agent_run_metric m ON m.id = t.run_metric_id
+		  WHERE m.run_key LIKE ?
+		  ORDER BY t.run_metric_id ASC, t.sequence_no ASC, t.id ASC`, pattern)
+	if err != nil {
+		return nil, err
+	}
+	for tRows.Next() {
+		var metricID int64
+		var seq, durMS, argsBytes, resultBytes int64
+		var toolName, status, startedAt string
+		if err := tRows.Scan(&metricID, &seq, &toolName, &status, &durMS, &argsBytes, &resultBytes, &startedAt); err != nil {
+			tRows.Close()
+			return nil, err
+		}
+		td := byMetricID[metricID]
+		if td == nil {
+			continue
+		}
+		entry := map[string]any{
+			"seq":          seq,
+			"tool_name":    toolName,
+			"status":       status,
+			"duration_ms":  durMS,
+			"args_bytes":   argsBytes,
+			"result_bytes": resultBytes,
+			"started_at":   startedAt,
+		}
+		if status == "success" {
+			key := [2]string{td.branch, toolName}
+			if list := evQueue[key]; len(list) > 0 {
+				if list[0].req != "" {
+					entry["request_preview"] = list[0].req
+				}
+				if len(list[0].gaps) > 0 {
+					entry["gaps"] = list[0].gaps
+				}
+				evQueue[key] = list[1:]
+			}
+		}
+		td.tools = append(td.tools, entry)
+	}
+	if err := tRows.Err(); err != nil {
+		tRows.Close()
+		return nil, err
+	}
+	tRows.Close()
+
+	branchOrder := make([]string, 0)
+	byBranch := map[string][]map[string]any{}
+	for _, td := range turns {
+		if _, exists := byBranch[td.branch]; !exists {
+			branchOrder = append(branchOrder, td.branch)
+		}
+		stepNo := len(byBranch[td.branch]) + 1
+		byBranch[td.branch] = append(byBranch[td.branch], map[string]any{
+			"turn":          stepNo,
+			"run_key":       td.runKey,
+			"status":        td.status,
+			"input_tokens":  td.inTok,
+			"output_tokens": td.outTok,
+			"total_ms":      td.totalMS,
+			"tools":         td.tools,
+		})
+	}
+	out := make([]map[string]any, 0, len(branchOrder))
+	for _, b := range branchOrder {
+		out = append(out, map[string]any{
+			"branch_id": b,
+			"turns":     byBranch[b],
+		})
+	}
+	return out, nil
 }
 
 func summarizeFactPackForRead(value any) any {

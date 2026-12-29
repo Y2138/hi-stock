@@ -36,7 +36,7 @@ func (s sectorStock) radarRank() float64 {
 }
 
 func (run *sectorRun) freezeSectorRadar(ctx context.Context, store *storage.Store, anchors map[string]datasource.BarRecord) error {
-	bars, err := forwardPriceBars(ctx, store, run.Day, run.Cutoff, anchors, nil)
+	bars, reasons, err := forwardPriceBarsWithReasons(ctx, store, run.Day, run.Cutoff, anchors, nil)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -44,6 +44,8 @@ func (run *sectorRun) freezeSectorRadar(ctx context.Context, store *storage.Stor
 		run.Gaps = append(run.Gaps, "前复权历史读取失败，缩量回踩、历史强压力不可核")
 		return nil
 	}
+	run.Daily.studyBars = bars
+	run.Daily.studyBreaks = reasons
 	covered := 0
 	for code, stock := range run.Daily.Stocks {
 		history := bars[code]

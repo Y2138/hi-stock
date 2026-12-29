@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -92,33 +93,50 @@ func marketNativeTables(f marketFacts) []llm.RegisteredTool {
 
 func marketNativeHistory(f marketFacts, cutoff time.Time) llm.RegisteredTool {
 	rows := []map[string]any{}
+	days := slices.Clone(f.StudyDays)
 	for _, b := range f.History {
+		days = append(days, marketStudyDay{marketBar: b})
+	}
+	seen := map[[2]string]bool{}
+	for _, d := range days {
+		b := d.marketBar
 		if b.Freq != "day" || !slices.Contains(marketFive, b.Code) || b.Ref == "" || b.Close <= 0 || b.Date >= f.TradeDate || b.At.IsZero() ||
 			b.At.After(f.AsOf) || b.At.After(cutoff) || b.AvailableAt != nil && b.AvailableAt.After(cutoff) {
 			continue
 		}
-		point := func(p *float64) any {
-			if p == nil {
-				return nil
-			}
-			return *p
+		key := [2]string{b.Code, b.Date}
+		if seen[key] {
+			continue
 		}
-		rows = append(rows, map[string]any{"code": b.Code, "bar_date": b.Date, "bar_time": b.At.UTC().Format(time.RFC3339Nano), "open": point(b.Open), "high": point(b.High), "low": point(b.Low), "close": b.Close, "prev_close": point(b.PrevClose), "turnover": point(b.Turnover), "ref": b.Ref})
+		seen[key] = true
+		var age any
+		if d.Age > 0 {
+			age = d.Age
+		}
+		rows = append(rows, map[string]any{"code": b.Code, "bar_date": b.Date, "session_age": age, "bar_time": b.At.UTC().Format(time.RFC3339Nano), "open": b.Open, "high": b.High, "low": b.Low, "close": b.Close, "prev_close": b.PrevClose, "turnover": b.Turnover, "ref": b.Ref})
 	}
 	slices.SortStableFunc(rows, func(a, b map[string]any) int { return strings.Compare(b["bar_date"].(string), a["bar_date"].(string)) })
 	if len(rows) == 0 {
 		return llm.RegisteredTool{}
 	}
-	return llm.RegisteredTool{Version: "market.frozen-bars.v1", FrozenProjection: true, Spec: llm.ToolSpec{Name: "read_market_bars", Description: "只读本轮冻结指数历史日线；codes 可选授权指数，days 为1到250。", Parameters: marketObject(map[string]any{"codes": map[string]any{"type": "array", "items": marketJSONType("string")}, "days": map[string]any{"type": "integer", "minimum": 1, "maximum": 250}})}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+	const version = "market.frozen-bars.v2"
+	return llm.RegisteredTool{Version: version, FrozenProjection: true, Spec: llm.ToolSpec{Name: "read_market_bars", Description: "冻结指数未复权历史日线，不含事实日。可选 codes、截至日 through（含，YYYY-MM-DD）、每指数最近有效样本 days（默认30，最多250）。session_age 为距事实日的开市日数，缺失或不连续时不可当作相邻交易日。", Parameters: marketObject(map[string]any{"codes": map[string]any{"type": "array", "items": marketJSONType("string")}, "through": marketJSONType("string"), "days": map[string]any{"type": "integer", "minimum": 1, "maximum": 250}})}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var a struct {
-			Codes []string `json:"codes"`
-			Days  int      `json:"days"`
+			Codes   []string `json:"codes"`
+			Days    int      `json:"days"`
+			Through string   `json:"through"`
 		}
-		if decodeMarketSubmission(raw, &a) != nil || a.Days > 250 || a.Days < 0 {
+		a.Days = 30
+		if decodeMarketSubmission(raw, &a) != nil || a.Days > 250 || a.Days < 1 {
 			return nil, llm.InvalidQuery
 		}
-		if a.Days == 0 {
-			a.Days = 30
+		if a.Through != "" {
+			if _, err := time.Parse(time.DateOnly, a.Through); err != nil {
+				return nil, llm.InvalidQuery
+			}
+			if a.Through >= f.TradeDate {
+				return nil, llm.OutsideScope
+			}
 		}
 		codes := a.Codes
 		if len(codes) == 0 {
@@ -128,6 +146,8 @@ func marketNativeHistory(f marketFacts, cutoff time.Time) llm.RegisteredTool {
 			return nil, llm.InvalidQuery
 		}
 		got := []map[string]any{}
+		refs := []string{}
+		counts := map[string]int{}
 		gaps := []string{}
 		for i, code := range codes {
 			if !slices.Contains(marketFive, code) {
@@ -138,15 +158,24 @@ func marketNativeHistory(f marketFacts, cutoff time.Time) llm.RegisteredTool {
 			}
 			n := 0
 			for _, row := range rows {
-				if n < a.Days && row["code"] == code {
+				if n < a.Days && row["code"] == code && (a.Through == "" || row["bar_date"].(string) <= a.Through) {
 					got = append(got, row)
+					refs = append(refs, row["ref"].(string))
 					n++
 				}
 			}
-			if n == 0 {
-				gaps = append(gaps, code+" 无可核历史日线")
+			counts[code] = n
+			if n < a.Days {
+				gaps = append(gaps, fmt.Sprintf("%s 可核日线 %d/%d，未补齐缺失样本", code, n, a.Days))
 			}
 		}
-		return llm.EvidenceResult{Payload: map[string]any{"rows": got, "gaps": gaps}, AsOf: f.AsOf, AvailableAt: cutoff, DataKind: "historical_bar", Source: "frozen.market_facts", DataVersion: "market.frozen-bars.v1", Gaps: gaps}, nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		payload := map[string]any{"rows": got, "refs": refs, "counts": counts, "gaps": gaps, "requested_per_code": a.Days, "through": a.Through}
+		if encoded, err := json.Marshal(payload); err != nil || len(encoded) > 240<<10 {
+			return nil, llm.InvalidQuery
+		}
+		return llm.EvidenceResult{Payload: payload, AsOf: f.AsOf, AvailableAt: cutoff, DataKind: "historical_bar", Source: "frozen.market_facts", DataVersion: version, Gaps: gaps}, nil
 	}}
 }

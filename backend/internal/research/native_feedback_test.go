@@ -219,6 +219,27 @@ func TestNativeFeedbackEntryAndDisclosureBoundaries(t *testing.T) {
 	}
 }
 
+func TestMarketBiasSummaryUsesComparableDates(t *testing.T) {
+	at := time.Date(2026, 10, 9, 16, 0, 0, 0, barZone)
+	makeCase := func(day string) NativeFeedbackCase {
+		return NativeFeedbackCase{Domain: "market", Code: "000001.SH", SameModel: true, Status: "mixed", ForDate: day, Revision: 1, FactVersion: "v1", ObservedAt: &at, Original: `{"kind":"postclose","code":"000001.SH","for_date":"` + day + `"}`, Outcome: `{"fact_version":"v1","direction_hit":false,"interval_hit":true}`}
+	}
+	a, b := makeCase("2026-10-08"), makeCase("2026-10-09")
+	b.Outcome = `{"fact_version":"v1","direction_hit":true,"interval_hit":false}`
+	f := NativeFeedback{AsOf: at, Reference: []NativeFeedbackCase{a, a, b}, Pending: []NativeFeedbackCase{b}}
+	if got := marketBiasSummary(f); !strings.Contains(got, "方向失误=1/2，区间失误=1/2") || !strings.Contains(got, "不代表总体胜率") {
+		t.Fatal(got)
+	}
+	for _, mutate := range []func(*NativeFeedbackCase){func(c *NativeFeedbackCase) { c.SameModel = false }, func(c *NativeFeedbackCase) { c.FactVersion = "other" }, func(c *NativeFeedbackCase) { c.ObservedAt = nil }, func(c *NativeFeedbackCase) { c.Original = strings.Replace(c.Original, "postclose", "preopen", 1) }} {
+		other := b
+		mutate(&other)
+		f.Reference[2] = other
+		if got := marketBiasSummary(f); got != "" {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestNativeFeedbackMarketRecheckHints(t *testing.T) {
 	for _, tc := range []struct {
 		name, domain, status, outcome, want string

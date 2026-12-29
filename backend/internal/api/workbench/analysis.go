@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"hi-stock/backend/internal/httpserver"
-	"hi-stock/backend/internal/research"
-	"hi-stock/backend/internal/scheduler"
 )
 
 func parseAnalysisDomain(raw string) (string, error) {
@@ -47,69 +45,11 @@ func (w *Workbench) analysisTrigger(_ http.ResponseWriter, r *http.Request) (int
 		TargetDate   string `json:"target_date"`
 		ScopeKey     string `json:"scope_key"`
 		ForceRefresh bool   `json:"force_refresh"`
-		Question     string `json:"question"`
-		Source       int64  `json:"source_run"`
 	}
 	if err := httpserver.ReadJSON(r, &body); err != nil {
 		return 0, nil, err
 	}
 	mode := strings.TrimSpace(body.Mode)
-	if mode == "intraday_shadow" || scheduler.IsResearchShadow(mode) {
-		key := mode
-		if key == "intraday_shadow" {
-			key = "market_shadow"
-		}
-		if !research.ShadowModes()[key] {
-			return 0, nil, httpserver.BadRequest("当前方向已暂停新影子委托，可继续回看历史记录")
-		}
-	}
-	if mode == "intraday_shadow" {
-		if domain != "market" || body.Source <= 0 || body.Question != "" || body.TargetDate != "" || body.ScopeKey != "" || body.ForceRefresh {
-			return 0, nil, httpserver.BadRequest("盘中重判仅接受原运行号")
-		}
-		pair, _, err := research.ReassessmentInputs(r.Context(), w.store, body.Source, w.now())
-		if err != nil {
-			return 0, nil, httpserver.BadRequest(research.ErrNoPair.Error())
-		}
-		result, called, err := w.callTrigger(r.Context(), "analysis.trigger", map[string]any{"domain": "market", "mode": "market_shadow", "session_phase": "intraday", "target_date": pair.Day, "scope_key": "market_shadow", "simulation": true, "source_run": strconvFormat(body.Source), "question": "依据前后两个冻结时点，独立判断上证综指收盘预期是否需要调整。"})
-		if err != nil {
-			return 0, nil, err
-		}
-		if !called {
-			return 0, nil, httpserver.BadRequest("影子执行器未配置")
-		}
-		return http.StatusAccepted, result, nil
-	}
-	if scheduler.IsResearchShadow(mode) {
-		question := strings.TrimSpace(body.Question)
-		if body.Source < 0 {
-			return 0, nil, httpserver.BadRequest("冻结来源编号无效")
-		}
-		if (mode != "market_shadow" && domain != "sector") || (mode == "market_shadow" && domain != "market") || body.ScopeKey != "" || body.ForceRefresh || body.TargetDate != "" || question == "" || len(question) > 1800 {
-			return 0, nil, httpserver.BadRequest("影子委托须匹配研究域，仅接受当日问题，不指定范围、日期或刷新")
-		}
-		day := beijingDate(w.now())
-		params := map[string]any{"domain": domain, "mode": mode, "session_phase": "postclose", "scope_key": mode, "question": question, "simulation": true}
-		if body.Source > 0 {
-			s, err := research.FrozenSource(r.Context(), w.store, body.Source, mode)
-			if err != nil {
-				return 0, nil, httpserver.BadRequest(research.ErrFrozenSource.Error())
-			}
-			params["frozen_parent"] = strconvFormat(body.Source)
-			day = beijingDate(s.Scope.At)
-		} else if err := w.validateMarketTrigger(r.Context(), w.now(), day, false); err != nil {
-			return 0, nil, err
-		}
-		params["target_date"] = day
-		result, called, err := w.callTrigger(r.Context(), "analysis.trigger", params)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !called {
-			return 0, nil, httpserver.BadRequest("影子执行器未配置")
-		}
-		return http.StatusAccepted, result, nil
-	}
 	if mode != "intraday" && mode != "postclose_rerun" {
 		return 0, nil, httpserver.BadRequest("mode 必须是 intraday 或 postclose_rerun")
 	}
@@ -490,6 +430,15 @@ func (w *Workbench) analysisRun(_ http.ResponseWriter, r *http.Request) (any, er
 	return w.analysisRunDetail(r.Context(), domain, runID)
 }
 
+func (w *Workbench) sectorSimulation(ctx context.Context,run *jobRun)(bool,error){
+	if asBool(run.RunSnapshot["simulation"]) || asBool(run.RunSnapshot["shadow_product"]) {return true,nil}
+	var simulated bool
+	err:=w.store.OLTP.Reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_timeline_event
+		WHERE run_id=? AND stage='start' AND kind='lifecycle' AND CASE WHEN json_valid(payload)
+		THEN json_extract(payload,'$.simulation') OR json_extract(payload,'$.shadow_product') END)`, run.ID).Scan(&simulated)
+	return simulated,err
+}
+
 func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID int64) (map[string]any, error) {
 	run, err := w.loadRunByID(ctx, runID, reviewDomains[domain])
 	if err != nil {
@@ -508,6 +457,9 @@ func (w *Workbench) analysisRunDetail(ctx context.Context, domain string, runID 
 		"trigger_kind": run.TriggerKind, "scope_key": run.ScopeKey,
 		"data_mode": "snapshot", "gaps": ensureNonNilStrings(run.Gaps),
 		"log": run.Log, "pipeline_protocol": nilIfEmpty(run.PipelineProtocol),
+	}
+	if domain=="sector" {
+		simulated,err:=w.sectorSimulation(ctx,run);if err!=nil{return nil,err};runView["simulation"]=simulated
 	}
 	if domain == "market" {
 		if envelope := expectationEnvelope(run.Artifacts); envelope != nil && (run.Status == "success" || run.Status == "partial") {
@@ -1154,6 +1106,7 @@ func (w *Workbench) readAnalysisSectorBranches(
 					"reason":             nilIfEmpty(asString(candidate["reason"])),
 					"recomputed":         defaultEmptySlice(candidate["recomputed"]),
 					"case_impact":        candidate["case_impact"],
+					"study":              candidate["study"],
 					"counter_evidence":   sectorCounterLabels(candidate["counter_evidence"]),
 					"evidence_refs":      defaultEmptySlice(candidate["evidence_refs"]),
 					"indicators":         defaultEmptySlice(candidate["indicators"]),

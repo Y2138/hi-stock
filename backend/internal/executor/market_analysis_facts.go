@@ -64,6 +64,7 @@ type marketFacts struct {
 	AsOf               time.Time                            `json:"as_of"`
 	Indices            []marketBar                          `json:"indices"`
 	History            []marketBar                          `json:"history"`
+	StudyDays          []marketStudyDay                     `json:"study_days,omitempty"`
 	Intraday           []marketBar                          `json:"intraday"`
 	IntradayIndicators map[string]indicators.IndicatorPoint `json:"intraday_indicators,omitempty"`
 	Messages           []marketMessage                      `json:"messages"`
@@ -114,6 +115,9 @@ func marketFactRefs(f marketFacts) map[string]bool {
 		for _, b := range set {
 			x[b.Ref] = true
 		}
+	}
+	for _, d := range f.StudyDays {
+		x[d.Ref] = true
 	}
 	for _, m := range f.Messages {
 		x[m.Ref] = true

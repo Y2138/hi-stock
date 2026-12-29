@@ -153,6 +153,7 @@ func validateMarketDelta(c marketConclusion, f marketFacts) error {
 
 // Each submission is rebuilt from the frozen snapshot, never from a prior prompt.
 func marketStageFacts(f marketFacts, kind, index string) marketFacts {
+	f.StudyDays = nil  // Only the requested sample enters the conversation.
 	f.Hypothesis = nil // Only a successful validate_hypothesis call exposes these refs.
 	f.Intraday = slices.Clone(f.Intraday)
 	slices.SortStableFunc(f.Intraday, func(a, b marketBar) int {
@@ -188,6 +189,12 @@ func marketStageFacts(f marketFacts, kind, index string) marketFacts {
 	if index == "" {
 		f.History = slices.DeleteFunc(slices.Clone(f.History), func(b marketBar) bool { return !slices.Contains(marketCore, b.Code) })
 		f.Intraday = slices.DeleteFunc(f.Intraday, func(b marketBar) bool { return b.Freq != "30m" || !slices.Contains(marketCore, b.Code) })
+		if kind == "postclose" {
+			// Commentary summarizes today's cross-index structure; per-index 20d/similar_days
+			// stats and constituent tables belong to the individual index stages.
+			f.PostcloseStats = nil
+			f.IndexMembers = nil
+		}
 	} else {
 		if kind != "preopen" {
 			f.Rotation = nil

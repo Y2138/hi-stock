@@ -17,6 +17,7 @@ import (
 )
 
 type sectorBoardPick struct {
+	Focus     []string `json:"focus_codes,omitempty"`
 	BoardCode string   `json:"board_code"`
 	Reason    string   `json:"reason"`
 	Refs      []string `json:"evidence_refs"`
@@ -27,6 +28,7 @@ type sectorCounter struct {
 }
 
 type sectorCandidate struct {
+	Study      *studyNote      `json:"study,omitempty"`
 	Counter    []sectorCounter `json:"counter_evidence,omitempty"`
 	Impact     *caseImpact     `json:"case_impact,omitempty"`
 	Recomputed []string        `json:"recomputed,omitempty"`
@@ -129,13 +131,20 @@ func (branch sectorIdentity) submissionSpec(run sectorRun) llm.ToolSpec {
 	limits := branch.limits()
 	spec := llm.ToolSpec{Name: sectorSubmit, Description: "分阶段提交板块、候选和完成回执。" + limits.rule() + sectorCandidateRule, Parameters: sectorSchema(sectorSubmitSchema)}
 	props := spec.Parameters["properties"].(map[string]any)
-	props["boards"].(map[string]any)["maxItems"] = float64(limits.Boards)
+	boards := props["boards"].(map[string]any)
+	boards["maxItems"] = float64(limits.Boards)
+	if run.discoveryAllowed() {
+		boards["items"].(map[string]any)["properties"].(map[string]any)["focus_codes"] = sectorFocusSpec()
+	}
 	if run.snapshot() != nil {
 		props["opinions"] = sectorOpinionsSpec()
 	}
 	props["candidates"].(map[string]any)["maxItems"] = float64(limits.Stocks)
 	candidate := props["candidates"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
 	candidate["case_impact"] = impactSpec()
+	if run.discoveryAllowed() && len(run.Daily.studyBars) > 0 && slices.Contains(branch.Tools, "market") {
+		candidate["study"] = studySpec()
+	}
 	counters := marketArray(marketObject(map[string]any{"text": map[string]any{"type": "string", "maxLength": 180}, "evidence_ref": marketJSONType("string")}, "text", "evidence_ref"))
 	counters["maxItems"] = 3
 	candidate["counter_evidence"] = counters
@@ -187,6 +196,9 @@ func sectorSubmissionTool(store *storage.Store, run sectorRun, branch sectorIden
 		}
 		for i := range req.Candidates {
 			c := &req.Candidates[i]
+			if err := bindStudy(ctx, c.Code, c.Study); err != nil {
+				return nil, err
+			}
 			if err := bindImpact(ctx, c.Code, c.Impact); err != nil {
 				return nil, err
 			}
@@ -296,6 +308,11 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 			if !refsValid(b.Refs, "sector:"+b.BoardCode+":"+day) {
 				return reject("EVIDENCE_NOT_DELIVERED")
 			}
+			if len(b.Focus) > 0 {
+				if _, err := run.focusedMembers(b.BoardCode, b.Focus); err != nil {
+					return reject("focus_codes 仅可列出本板有冻结行情的股票，最多10只且不可重复；不确定时省略")
+				}
+			}
 			seen[b.BoardCode] = true
 		}
 		next.Boards = req.Boards
@@ -329,6 +346,9 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 			}
 			if run.requiresSectorPlan() {
 				stock := run.Daily.Stocks[c.Code]
+				if c.Study != nil && sectorStreakConflict(strings.ReplaceAll(c.Study.Hypothesis+"；"+c.Study.Counter+"；"+c.Study.Reason, stock.Name, ""), stock.Streak) {
+					return reject("研究记录的板数与本股冻结记录冲突")
+				}
 				if sectorStreakConflict(strings.ReplaceAll(c.Reason+"；"+c.Entry.Condition+"；"+c.Entry.Invalidation, stock.Name, ""), stock.Streak) {
 					return reject("板数冲突：请仅按本股当日 streak 填板数，未核则省略。")
 				}

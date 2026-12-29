@@ -39,6 +39,7 @@ type closeForecast struct {
 }
 
 type marketConclusion struct {
+	Study        *studyNote       `json:"study,omitempty"`
 	Impact       *caseImpact      `json:"case_impact,omitempty"`
 	Recomputed   []string         `json:"recomputed,omitempty"`
 	Forecast     *closeForecast   `json:"close_forecast,omitempty"`
@@ -92,8 +93,28 @@ func (c *marketConclusion) validatePostclosePath() error {
 	var bear, base, bull *scenarioPath
 	for _, s := range c.Scenarios {
 		p := s.Path
-		if p == nil || p.Low <= 0 || p.Low >= p.High || p.Open < p.Low || p.Open > p.High || p.CloseLow < p.Low || p.CloseHigh > p.High || p.CloseLow > p.CloseHigh {
-			return fmt.Errorf("%s 的 path_points 须用正指数点位，盘中低高必须覆盖开盘及有序收盘区间", s.Key)
+		if p == nil {
+			return fmt.Errorf("%s 缺 path_points，须填 open、low、high、close_low、close_high 五个点位", s.Key)
+		}
+		// Normalize tiny (<=0.15%) envelope rounding slips when all points are positive
+		// and close_low<=close_high, avoiding costly retries over 1-3 point arithmetic drift.
+		if p.Open > 0 && p.Low > 0 && p.High > 0 && p.CloseLow > 0 && p.CloseHigh >= p.CloseLow {
+			tol := p.Open * 0.0015
+			if p.Low > p.Open && p.Low-p.Open <= tol {
+				p.Low = p.Open
+			}
+			if p.Low > p.CloseLow && p.Low-p.CloseLow <= tol {
+				p.Low = p.CloseLow
+			}
+			if p.High < p.Open && p.Open-p.High <= tol {
+				p.High = p.Open
+			}
+			if p.High < p.CloseHigh && p.CloseHigh-p.High <= tol {
+				p.High = p.CloseHigh
+			}
+		}
+		if p.Low <= 0 || p.Low >= p.High || p.Open < p.Low || p.Open > p.High || p.CloseLow < p.Low || p.CloseHigh > p.High || p.CloseLow > p.CloseHigh {
+			return fmt.Errorf("%s 的 path_points：盘中 [%g,%g] 必须覆盖开盘 %g 与有序收盘区间 [%g,%g]，请修正越界点位", s.Key, p.Low, p.High, p.Open, p.CloseLow, p.CloseHigh)
 		}
 		switch s.Key {
 		case "bear":
@@ -249,6 +270,9 @@ func (c *marketConclusion) validate(kind string, f marketFacts, check func([]str
 		}
 		if c.Forecast != nil && closePrice > 0 {
 			point := closePrice * (1 + *c.Forecast.Point/100)
+			if err := c.checkMainPoint(point); err != nil {
+				return err
+			}
 			if point < minClose-closePrice*.0001 || point > maxClose+closePrice*.0001 {
 				return fmt.Errorf("收盘点估计折合 %.2f 超出非零概率情景收盘总范围 %.2f–%.2f，请统一口径", point, minClose, maxClose)
 			}
@@ -316,6 +340,13 @@ func (c *marketConclusion) cleanJudgement(f marketFacts) {
 	}
 	prices := map[float64]bool{}
 	sources := [][]marketBar{f.Indices, f.History, f.Intraday}
+	var citedDays []marketBar
+	for _, day := range f.StudyDays {
+		if day.Code == c.IndexCode && slices.Contains(c.FactsRefs, day.Ref) {
+			citedDays = append(citedDays, day.marketBar)
+		}
+	}
+	sources = append(sources, citedDays)
 	for _, stat := range f.Remaining {
 		if stat.Code == c.IndexCode {
 			sources = append(sources, stat.Structure)
@@ -392,6 +423,7 @@ func conclusionSpec(kind string) map[string]any {
 	fields := map[string]any{"index_code": marketEnum(marketCore...), "trend_summary": s, "judgement": judgement, "facts_refs": ss, "evidence_refs": ss, "scenarios": marketArray(scenario)}
 	required := []string{"index_code", "trend_summary", "facts_refs", "scenarios"}
 	fields["case_impact"] = impactSpec()
+	fields["study"] = studySpec()
 	num := marketJSONType("number")
 	fields["close_forecast"] = marketObject(map[string]any{"point_pct": num, "low_pct": num, "high_pct": num, "up_probability_pct": num}, "point_pct", "low_pct", "high_pct", "up_probability_pct")
 	if kind == "preopen" {

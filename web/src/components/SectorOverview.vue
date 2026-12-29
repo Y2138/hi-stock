@@ -9,6 +9,7 @@ import {dayQuotes,originalRatio,type StockQuote} from '../utils/home-stocks';
 import {referencePrice,summarizeSector,type SectorSource} from '../utils/sector-overview';
 import {shanghaiClock} from '../utils/analysis-format';
 import RecomputedFacts from './RecomputedFacts.vue';
+import { studyFor } from '../utils/market-report';
 const props=defineProps<{branches:SectorSource[];run:string;applies:string;produced:string;readonlyPlan?:boolean;live?:boolean}>();
 const emit=defineEmits<{source:[id:string]}>();
 const summary=computed(()=>summarizeSector(props.branches));
@@ -110,7 +111,8 @@ function entry(v?:string|null){return v?namedText(v):'未记录'}
           <div class="line"><button class="source" @click="emit('source',v.id)">{{v.name}} ↗</button><span class="meta">{{v.board}}</span><span class="meta" v-if="referencePrice(v.pick)">原价 {{referencePrice(v.pick)}}</span><b v-if="originalRatio(v.pick.entry)" class="rr">原盈亏比 {{originalRatio(v.pick.entry)}}（未扣费）</b></div>
           <p class="rule"><b>介入</b><span>{{entry(v.pick.entry?.condition)}}</span></p>
           <p class="rule risk"><b>失效</b><span>{{entry(v.pick.entry?.invalidation||v.pick.invalidation)}}</span></p>
-          <RecomputedFacts :label="v.name" :items="v.pick.recomputed" :impact="v.pick.case_impact" />
+          <RecomputedFacts :label="v.name" :items="v.pick.recomputed" :impact="v.pick.case_impact"
+            :study="studyFor(v.pick.study, s.code, '个股前复权日线')" />
           <details><summary>入选依据 · {{v.pick.counter_evidence?.length ? `本派反证 ${v.pick.counter_evidence.length} 条` : '本派未记录反证'}}</summary>
             <p v-if="v.pick.entry?.target_price && v.pick.entry.target_evidence">压力 {{v.pick.entry.target_price.toFixed(2)}} 元 · {{v.pick.entry.target_evidence}}</p>
             <p v-if="v.pick.entry?.stop_price">原止损 {{v.pick.entry.stop_price.toFixed(2)}} 元</p>

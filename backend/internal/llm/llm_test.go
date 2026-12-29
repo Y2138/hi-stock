@@ -211,3 +211,34 @@ func TestLoopOnToolCallAndProviderErrorFinishReason(t *testing.T) {
 		t.Fatalf("expected immediate failure on finish_reason=error, got %v", err)
 	}
 }
+
+func TestCompactStaleToolMessages(t *testing.T) {
+	bigArgs := `{"payload":"` + strings.Repeat("a", 4000) + `"}`
+	bigTool := `{"rows":"` + strings.Repeat("b", 30000) + `"}`
+	recentArgs := `{"payload":"` + strings.Repeat("c", 3000) + `"}`
+	recentTool := `{"error":"retry me"}`
+
+	msgs := []Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "prompt"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: "submit_market_conclusion", Arguments: bigArgs}}},
+		{Role: "tool", ToolCallID: "1", Content: bigTool},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "2", Name: "submit_market_conclusion", Arguments: recentArgs}}},
+		{Role: "tool", ToolCallID: "2", Content: recentTool},
+	}
+
+	compactStaleToolMessages(msgs, 1)
+
+	if !strings.Contains(msgs[2].ToolCalls[0].Arguments, `"compacted":true`) {
+		t.Fatalf("expected older oversized tool call arguments to be compacted, got len=%d", len(msgs[2].ToolCalls[0].Arguments))
+	}
+	if !strings.Contains(msgs[3].Content, `"compacted":true`) {
+		t.Fatalf("expected older large tool response to be compacted, got len=%d", len(msgs[3].Content))
+	}
+	if msgs[4].ToolCalls[0].Arguments != recentArgs {
+		t.Fatalf("expected most recent assistant turn arguments to stay verbatim")
+	}
+	if msgs[5].Content != recentTool {
+		t.Fatalf("expected most recent tool response to stay verbatim")
+	}
+}

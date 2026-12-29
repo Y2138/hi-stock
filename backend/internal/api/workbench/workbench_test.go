@@ -452,10 +452,9 @@ func TestSectorFormalRerunRequiresConfirmedEligibleSource(t *testing.T) {
 
 func TestShadowDoesNotReplaceMarketTimeline(t *testing.T) {
 	h := newHarness(t)
-	t.Setenv("HISTOCK_DISABLE_MARKET_SHADOW", "1")
 	for _, mode := range []string{"market_shadow", "intraday_shadow"} {
 		got := h.post(t, "/api/workbench/analysis/market/trigger", map[string]any{"mode": mode, "source_run": 701}, 400)
-		if !strings.Contains(fmt.Sprint(got), "暂停新影子委托") {
+		if !strings.Contains(fmt.Sprint(got), "intraday 或 postclose_rerun") {
 			t.Fatal(got)
 		}
 	}
@@ -1241,6 +1240,16 @@ func TestSQLiteHelpers(t *testing.T) {
 	var one int
 	if err := h.store.OLAP.DB.QueryRow("SELECT 1").Scan(&one); err != nil || one != 1 {
 		t.Fatalf("duckdb query: %v", err)
+	}
+}
+
+func TestInstanceUsesEffectiveCronFlag(t *testing.T) {
+	t.Setenv("WORKBENCH_SCHEDULER", "on")
+	enabled := false
+	w := &Workbench{CronEnabled: &enabled}
+	inst, err := w.instance(nil, nil)
+	if err != nil || inst.(map[string]any)["scheduler"].(map[string]any)["running"] != false {
+		t.Fatal(inst, err)
 	}
 }
 

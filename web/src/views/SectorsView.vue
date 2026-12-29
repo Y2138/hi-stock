@@ -16,7 +16,9 @@ import AnalysisTimePoints from "../components/AnalysisTimePoints.vue";
 import SectorOverview from '../components/SectorOverview.vue';
 import SectorLimits from '../components/SectorLimits.vue';
 import SectorShortlist, {type SectorReview} from '../components/SectorShortlist.vue';
-import {referencePrice} from '../utils/sector-overview';
+import {referencePrice, type Pick as SectorPick} from '../utils/sector-overview';
+import { studyFor } from '../utils/market-report';
+import RecomputedFacts from '../components/RecomputedFacts.vue';
 import { apiClient } from "../api/client";
 import { linkedDay } from "../utils/briefing";
 import { instrumentName, namedText, resolveNames } from "../utils/instrument-names";
@@ -43,14 +45,8 @@ interface SnapshotSummary {
   snapshot_id: number; as_of: string; captured_at: string; session_phase: string;
   complete: boolean; digest: string; gaps: string[]; parts: SnapshotPart[];
 }
-interface Candidate {
-  case_impact?: import('../utils/market-report').CaseImpact | null;
-  recomputed?: string[];
-  instrument_code: string; board_code: string | null; name: string | null;
-  reason: string | null; counter_evidence: string[]; evidence_refs: string[];
-  indicators: Array<{ name?: string; value?: unknown; unit?: string | null }>;
-  entry: { condition?: string; invalidation?: string; status?: string; target_price?: number; target_evidence?: string; stop_price?: number; risk_reward?: number } | null;
-  invalidation: string | null; submission_id: string; receipt_version_no: number;
+interface Candidate extends SectorPick {
+  evidence_refs: string[]; submission_id: string; receipt_version_no: number;
 }
 interface SectorBoard { board_code: string; name: string | null; reason: string; evidence_refs: string[] }
 interface BranchView {
@@ -64,6 +60,7 @@ interface RunDetail {
   run: {
     run_id: string; status: string; target_date: string; session_phase: string | null;
     analysis_at: string; side_effect_policy: string; formal: boolean; trigger_kind: string;
+    simulation?: boolean;
     started_at?: string | null; finished_at?: string | null;
     scope_key: string; gaps: string[]; log: string;
     /** 服务端协议标识：tool_evidence=2.0 按需证据；snapshot=旧冻结。 */
@@ -156,6 +153,7 @@ const verifyMarketAsOf = computed(() => {
 });
 /** 2.0 工具证据运行按候选查询入池资格，旧快照运行保留原核对流程。 */
 const isEvidence2 = computed(() => detail.value?.run.data_mode === "tool_evidence");
+const simulation = computed(() => detail.value?.run.simulation === true);
 /** 旧协议结果：按服务端协议识别旧正文，不用“有没有快照”猜。 */
 const isLegacy = computed(() => Boolean(legacy.value) && !isEvidence2.value);
 /** 2.0 的缺项来自运行本身；旧协议仍看冻结快照。 */
@@ -242,7 +240,7 @@ function unavailable(item?: SectorAdoptionItem) {
   return selectable(item) ? "" : item.reason || (item.remaining === 0 ? "额度已满" : "不可入池");
 }
 async function loadPool() {
-  if (!published.value || checking.value) return;
+  if (simulation.value || !published.value || checking.value) return;
   const seq = selectionSeq;
   checking.value = true;
   poolError.value = "";
@@ -254,7 +252,7 @@ async function loadPool() {
   else poolError.value = result.message;
 }
 async function openPool(candidate?: Candidate) {
-  if (!published.value || checking.value || poolBusy.value || !canWrite.value) return;
+  if (simulation.value || !published.value || checking.value || poolBusy.value || !canWrite.value) return;
   const seq = selectionSeq;
   const selectedBranch = branchId.value;
   poolBusy.value = true;
@@ -270,7 +268,7 @@ function toggleChoice(item: SectorAdoptionItem, check: boolean) {
   else if (canSelect(checked.value, item)) checked.value.push(item);
 }
 async function submitPool() {
-  if (!published.value || !poolOpen.value || !canWrite.value || poolBusy.value || !checked.value.length) return;
+  if (simulation.value || !published.value || !poolOpen.value || !canWrite.value || poolBusy.value || !checked.value.length) return;
   const id = runId.value;
   const seq = selectionSeq;
   const selectedBranch = branchId.value;
@@ -667,7 +665,7 @@ onUnmounted(() => {
                   :aria-label="`查看运行 #${runId} 的执行详情`"
                   @click="openTaskRunDrawer({ runId, kind: 'agent' })">运行 #{{ runId }}</button>
           <span v-if="detail">· {{ phaseLabels[detail.run.session_phase ?? ""] ?? "分析" }} · {{ statusLabels[detail.run.status] ?? detail.run.status }}
-            <template v-if="detail.run.formal && published"> · 正式</template><template v-else-if="published"> · 非正式</template></span>
+            <template v-if="simulation"> · 试跑 · 仅供查阅</template><template v-else-if="detail.run.formal && published"> · 正式</template><template v-else-if="published"> · 非正式</template></span>
           <template v-if="intraday && detail">
             <span>发起 {{ detail.run.started_at ? clockFull(detail.run.started_at) : '未记录' }}</span>
             <span>行情截至 {{ isEvidence2 ? evidenceMarketAsOf : verifyMarketAsOf }}</span>
@@ -768,7 +766,7 @@ onUnmounted(() => {
               </p>
             </details>
             <div v-if="branch.candidates?.length" class="table-wrap">
-              <div v-if="isEvidence2 && published && branch.completed" class="pool-actions form-actions">
+              <div v-if="isEvidence2 && published && branch.completed && !simulation" class="pool-actions form-actions">
                 <button v-if="liveCheck" class="btn small" type="button" data-testid="reprice" :disabled="checking || poolBusy" @click="loadPool">重新核价</button>
                 <button class="btn small" type="button" data-testid="pool-batch" :disabled="!canWrite || poolBusy || !available.length" @click="openPool()">一键加入关注池</button>
                 <span v-if="checking" role="status">{{ liveCheck ? '正在核价并检查入池资格…' : '正在核验入池资格…' }}</span>
@@ -808,6 +806,8 @@ onUnmounted(() => {
                       <td class="col-reason" data-label="介入条件"><strong>{{namedText(candidate.entry?.condition||'未记录介入条件')}}</strong>
                         <details :key="runId+branch.branch_id+candidate.instrument_code" class="logic"><summary>入选理由、反证和指标</summary>
                           <p>{{namedText(candidate.reason||'未记录理由')}}</p>
+                          <RecomputedFacts :label="branch.agent_name || candidate.instrument_code" :items="candidate.recomputed" :impact="candidate.case_impact"
+                            :study="studyFor(candidate.study, candidate.instrument_code, '个股前复权日线')" />
                           <p v-for="r in candidate.counter_evidence" :key="r">本派反证 · {{namedText(r)}}</p>
                           <p v-if="!candidate.counter_evidence?.length" class="muted">本派未记录反证，不代表没有风险。</p>
                           <div v-for="(m,i) in candidate.indicators" :key="i" class="num">{{m.name}} · {{m.value??'—'}} {{m.unit}}</div>
@@ -821,7 +821,7 @@ onUnmounted(() => {
                       </td>
                       <td class="col-inv" data-label="失效条件">{{ namedText(candidate.entry?.invalidation || candidate.invalidation || '未记录') }}<p v-if="candidate.entry?.invalidation && candidate.invalidation && candidate.entry.invalidation!==candidate.invalidation">{{namedText(candidate.invalidation)}}</p></td>
                       <td class="col-op">
-                        <span v-if="!published" class="muted">仅供查阅</span>
+                        <span v-if="!published || simulation" class="muted">仅供查阅</span>
                         <template v-else-if="isEvidence2">
                           <span v-if="!branch.completed" class="muted">分支未完成</span>
                           <span v-else-if="unavailable(poolItem(candidate))" class="muted">{{ unavailable(poolItem(candidate)) }}</span>

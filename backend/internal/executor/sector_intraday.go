@@ -32,6 +32,9 @@ type sectorSnapshot struct {
 	Eligible        map[string]bool        `json:"eligible"`
 	Stocks          map[string]sectorStock `json:"stocks"`
 	lunchMoves      map[string]float64
+	// Shared read-only by first-attempt branches. Only requested slices are audited.
+	studyBars   map[string][]indicators.TopicBar
+	studyBreaks map[string]string
 }
 
 type sectorStock struct {
@@ -156,6 +159,10 @@ func (run *sectorRun) freezeSectorQuotes(ctx context.Context, store *storage.Sto
 	return run.buildSectorSummary(quotes)
 }
 
+func sectorFocusSpec() map[string]any {
+	return map[string]any{"type": "array", "items": marketJSONType("string"), "minItems": 1, "maxItems": 10, "uniqueItems": true}
+}
+
 func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 	snap := run.snapshot()
 	version, kind, source := "sector-intraday.v1", "quote", "hithink.sector_snapshot"
@@ -169,6 +176,10 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 		desc = "盘后成分，price为当日收盘价。"
 		if snap.ResearchVersion != "" {
 			version = "sector-daily.v3"
+			// Keep the evidence cache key stable when a new snapshot is replayed.
+			if snap.ResearchVersion == "entry.v2" {
+				version = "sector-daily.v4"
+			}
 			desc += "deep为截止前核验证据，streak为连板数，缺失不推断。"
 			if run.trendBranch {
 				desc += "按回踩召回及当日强势交错展示，radar为观察信号非买点。"
@@ -178,21 +189,44 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 	if !run.trendBranch {
 		desc += "按涨幅降序。"
 	}
-	return llm.RegisteredTool{FrozenProjection: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "每页30只。", Parameters: sectorSchema(`{"type":"object","properties":{"board_code":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["board_code"],"additionalProperties":false}`)}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+	fields := map[string]any{"board_code": marketJSONType("string"), "offset": map[string]any{"type": "integer", "minimum": 0}}
+	if run.discoveryAllowed() {
+		fields["codes"] = sectorFocusSpec()
+		desc += "也可单独传 codes 精确核实本板1至10只股票，按请求顺序返回，不与 offset 同用。"
+	}
+	return llm.RegisteredTool{FrozenProjection: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "每页30只。", Parameters: marketObject(fields, "board_code")}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
-			Board  string `json:"board_code"`
-			Offset int    `json:"offset"`
+			Board  string   `json:"board_code"`
+			Offset int      `json:"offset"`
+			Codes  []string `json:"codes"`
 		}
-		if json.Unmarshal(raw, &args) != nil || args.Offset < 0 || state == nil || snap == nil || !snap.Eligible[args.Board] || !slices.ContainsFunc(state.Boards, func(b sectorBoardPick) bool { return b.BoardCode == args.Board }) {
+		if decodeMarketSubmission(raw, &args) != nil || args.Offset < 0 || state == nil || snap == nil || !snap.Eligible[args.Board] || !slices.ContainsFunc(state.Boards, func(b sectorBoardPick) bool { return b.BoardCode == args.Board }) {
 			return nil, errors.New("BOARD_NOT_SELECTED")
 		}
 		members := run.Boards[args.Board].Members
-		stocks := run.membersByChange(args.Board)
-		if run.trendBranch {
-			stocks = sectorDiscoveryOrder(stocks)
+		var page []sectorStock
+		available := 0
+		if args.Codes == nil && !onlyReceiptFields(raw, "board_code") && !onlyReceiptFields(raw, "board_code", "offset") {
+			return nil, llm.InvalidQuery
 		}
-		page := stocks[min(args.Offset, len(stocks)):]
-		page = page[:min(30, len(page))]
+		if args.Codes != nil {
+			if !onlyReceiptFields(raw, "board_code", "codes") {
+				return nil, llm.InvalidQuery
+			}
+			var err error
+			page, err = run.focusedMembers(args.Board, args.Codes)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			stocks := run.membersByChange(args.Board)
+			if run.trendBranch {
+				stocks = sectorDiscoveryOrder(stocks)
+			}
+			available = len(stocks)
+			page = stocks[min(args.Offset, available):]
+			page = page[:min(30, len(page))]
+		}
 		refs := make([]string, len(page))
 		for i, s := range page {
 			refs[i] = s.Ref
@@ -200,10 +234,15 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 				page[i].Radar = nil
 			}
 		}
-		payload := map[string]any{"as_of": run.Anchor.Format(time.RFC3339Nano), "board_code": args.Board, "total": len(members), "available": len(stocks), "rows": page, "refs": refs}
+		payload := map[string]any{"as_of": run.Anchor.Format(time.RFC3339Nano), "board_code": args.Board, "total": len(members), "rows": page, "refs": refs}
+		if args.Codes != nil {
+			payload["matched_codes"] = args.Codes
+		} else {
+			payload["available"] = available
+		}
 		if snap.Context != nil {
 			payload["summary_sha256"] = snap.Hash
-			if next := args.Offset + len(page); next < len(stocks) {
+			if next := args.Offset + len(page); args.Codes == nil && next < available {
 				payload["next_offset"] = next
 			}
 		}

@@ -142,13 +142,18 @@ func projectResearch(f marketFacts, kind, code string) researchAnswer {
 					continue
 				}
 				p := f.Previous[i]
-				probs := forecastProbabilities(p.Indices, idx)
+				probs, conclusion := forecastRecord(p.Indices, idx)
 				if probs == nil {
 					a.Gaps = append(a.Gaps, idx+" 情景概率缺失或无效："+phase)
 					continue
 				}
 				versions[phase] = probs
 				row[phase] = map[string]any{"ref": p.Ref, "version_id": p.Version, "probability_pct": probs}
+				if phase == "preopen" {
+					if change := forecastRevision(conclusion); change != nil {
+						row["preopen_change"] = change
+					}
+				}
 				if !slices.Contains(a.Refs, p.Ref) {
 					a.Refs = append(a.Refs, p.Ref)
 				}
@@ -189,9 +194,14 @@ func projectResearch(f marketFacts, kind, code string) researchAnswer {
 
 // Use only the three scenario keys, never nested evidence from another run.
 func forecastProbabilities(raw json.RawMessage, code string) map[string]float64 {
+	probs, _ := forecastRecord(raw, code)
+	return probs
+}
+
+func forecastRecord(raw json.RawMessage, code string) (map[string]float64, marketConclusion) {
 	var conclusions []marketConclusion
 	if json.Unmarshal(raw, &conclusions) != nil {
-		return nil
+		return nil, marketConclusion{}
 	}
 	for _, c := range conclusions {
 		if c.IndexCode != code {
@@ -201,14 +211,34 @@ func forecastProbabilities(raw json.RawMessage, code string) map[string]float64 
 		sum := 0.0
 		for _, s := range c.Scenarios {
 			if !slices.Contains([]string{"bull", "base", "bear"}, s.Key) || s.Probability == nil || *s.Probability < 0 || *s.Probability > 100 {
-				return nil
+				return nil, marketConclusion{}
 			}
 			probs[s.Key] = *s.Probability
 			sum += *s.Probability
 		}
 		if len(c.Scenarios) == 3 && len(probs) == 3 && math.Abs(sum-100) <= 1e-6 {
-			return probs
+			return probs, c
 		}
+	}
+	return nil, marketConclusion{}
+}
+
+// Only explicitly recorded preopen revisions, no inference from changes in probability.
+func forecastRevision(c marketConclusion) map[string]string {
+	change := map[string]string{}
+	switch strings.TrimSpace(c.Decision) {
+	case "maintain":
+		change["decision"] = "maintain"
+	case "adjust":
+		change["decision"] = "adjust"
+	}
+	if s := []rune(strings.Join(strings.Fields(c.AdjustReason), " ")); len(s) > 240 {
+		change["adjust_reason"] = string(s[:239]) + "…"
+	} else if len(s) > 0 {
+		change["adjust_reason"] = string(s)
+	}
+	if len(change) > 0 {
+		return change
 	}
 	return nil
 }

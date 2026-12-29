@@ -1119,3 +1119,74 @@ func findJobUpdatedAt(t *testing.T, api *testAPI, code string) string {
 	}
 	return text
 }
+
+func TestJobRunTimelineSessionSteps(t *testing.T) {
+	api := newTestAPI(t, Hooks{})
+	now := nowISO()
+	execSQL(t, api.store,
+		`INSERT INTO job_definition (id, code, name, cron, job_type, config, enabled, created_at, updated_at, trading_day_only, execution_scope)
+		 VALUES (99, 'workbench_sector_analysis', '板块分析', '0 18 * * 1-5', 'analysis', '{}', 1, ?, ?, 1, 'global')`,
+		now, now,
+	)
+	execSQL(t, api.store,
+		`INSERT INTO job_run (id, job_id, status, target_date, attempt_count, created_at)
+		 VALUES (501, 99, 'success', '2026-12-25', 1, ?),
+		        (502, 99, 'success', '2026-12-25', 1, ?)`,
+		now, now,
+	)
+	execSQL(t, api.store,
+		`INSERT INTO agent_run_metric (id, run_key, status, input_tokens, output_tokens, total_ms, created_at)
+		 VALUES (1, 'job_run:501:agent:4:turn:T1:1', 'complete', 12000, 600, 3200, ?),
+		        (2, 'job_run:501:sector:review:turn:T2:1', 'complete', 8000, 900, 2100, ?)`,
+		now, now,
+	)
+	execSQL(t, api.store,
+		`INSERT INTO agent_tool_metric (run_metric_id, tool_call_id, tool_name, sequence_no, duration_ms, status, args_bytes, result_bytes, started_at, finished_at)
+		 VALUES (1, 'c1', 'read_board_members', 1, 15, 'success', 40, 8192, ?, ?),
+		        (1, 'c2', 'read_sector_history', 2, 1, 'failed', 64, 210, ?, ?),
+		        (2, 'c1', 'submit_sector_review', 1, 5, 'success', 1200, 128, ?, ?)`,
+		now, now, now, now, now, now,
+	)
+	execSQL(t, api.store,
+		`INSERT INTO agent_tool_evidence (run_id, branch_id, tool_name, tool_version, request_hash, request_json, gaps_json, attempt, created_at)
+		 VALUES (501, 'agent:4', 'read_board_members', 'v1', 'h1', '{"board_code":"884153.TI"}', '["样本仅覆盖部分成分"]', 1, ?)`,
+		now,
+	)
+
+	status, raw := requestJSON(t, api.mux, http.MethodGet, "/api/job-runs/501/timeline", nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	body := asMap(t, raw)
+
+	steps := asSlice(t, body["session_steps"])
+	if len(steps) != 2 {
+		t.Fatalf("session_steps count = %d, want 2: %v", len(steps), steps)
+	}
+	firstBranch := asMap(t, steps[0])
+	if firstBranch["branch_id"] != "agent:4" {
+		t.Fatalf("first branch = %v", firstBranch["branch_id"])
+	}
+	firstTurn := asMap(t, asSlice(t, firstBranch["turns"])[0])
+	tools := asSlice(t, firstTurn["tools"])
+	if len(tools) != 2 {
+		t.Fatalf("agent:4 turn 1 tools = %v", tools)
+	}
+	okTool := asMap(t, tools[0])
+	if okTool["tool_name"] != "read_board_members" || okTool["request_preview"] != `{"board_code":"884153.TI"}` || len(asSlice(t, okTool["gaps"])) != 1 {
+		t.Fatalf("unexpected success tool summary: %v", okTool)
+	}
+	failTool := asMap(t, tools[1])
+	if failTool["status"] != "failed" || failTool["request_preview"] != nil {
+		t.Fatalf("unexpected failed tool summary: %v", failTool)
+	}
+	metricTools := asSlice(t, section(t, body, "metrics")["tools"])
+	if len(metricTools) != 3 {
+		t.Fatalf("metrics.tools = %v", metricTools)
+	}
+
+	// Older runs without agent_run_metric return empty session_steps cleanly.
+	status, raw = requestJSON(t, api.mux, http.MethodGet, "/api/job-runs/502/timeline", nil)
+	requireStatus(t, status, http.StatusOK, raw)
+	if len(asSlice(t, asMap(t, raw)["session_steps"])) != 0 {
+		t.Fatalf("expected empty session_steps for run 502: %v", raw)
+	}
+}

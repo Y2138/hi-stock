@@ -130,15 +130,13 @@ func (w *Workbench) adoptSector(r *http.Request, clock func() time.Time, fetch f
 	}
 	now := clock().In(beijingLocation())
 	today := beijingDate(now)
-	var simulated bool
-	if err := w.store.OLTP.Reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_timeline_event
-		WHERE run_id=? AND stage='start' AND kind='lifecycle' AND CASE WHEN json_valid(payload)
-		THEN json_extract(payload,'$.simulation') OR json_extract(payload,'$.shadow_product') END)`, id).Scan(&simulated); err != nil {
+	simulated,err:=w.sectorSimulation(ctx,run)
+	if err != nil {
 		return 0, nil, err
 	}
 	if run.PipelineProtocol != evidenceSchema || run.ScopeKey != "global" || !validDate(run.TargetDate) || run.TargetDate > today ||
 		(run.SessionPhase != "intraday" && run.SessionPhase != "postclose") || (run.Status != "success" && run.Status != "partial") ||
-		simulated || asBool(run.RunSnapshot["simulation"]) || asBool(run.RunSnapshot["shadow_product"]) {
+		simulated {
 		return 0, nil, adoptionConflict("仅支持已发布的非模拟、非影子板块分析")
 	}
 	historical := run.TargetDate < today

@@ -2,7 +2,7 @@
 import { computed,ref,watch } from 'vue';
 import { movement, review, segmentProgress, type IntradayReview } from '../api/intraday-review';
 import { quoteTime } from '../api/manual-research';
-import { desk,pct } from '../api/research';
+import { pct } from '../api/research';
 const props=defineProps<{run:string; prior:string; code:string; name:string}>();
 const open=ref(false),loading=ref(false),error=ref(''),priorError=ref('');
 const report=ref<IntradayReview>(),previous=ref<IntradayReview>();
@@ -10,15 +10,6 @@ const row=computed(()=>report.value?.indices?.find(x=>x.code===props.code));
 const before=computed(()=>previous.value?.indices?.find(x=>x.code===props.code));
 const price=(n?:number|null)=>n==null?'—':n.toFixed(2);
 let seq=0;
-const sending=ref(false),message=ref(''),child=ref('');
-watch(()=>props.run,()=>{child.value='';message.value=''});
-async function reassess(){
- if(sending.value||child.value||!report.value?.shadow_enabled||report.value.shadow_run)return;
- const id=props.run;sending.value=true;message.value='';
- const res=await desk.reassess(id);sending.value=false;if(id!==props.run)return;
- if(!res.ok){message.value=res.code==='NETWORK'?'受理状态未知，请先查自主研究记录。':res.message;return}
- child.value=res.data.run_id;message.value=res.data.reused?'已复用该时点的重判，未重复调用模型。':'已受理，不覆盖原报告。';
-}
 async function read(){
  const key=++seq; error.value='';priorError.value='';loading.value=true;
  const [a,b]=await Promise.all([review(props.run),props.prior?review(props.prior):null]);
@@ -47,15 +38,6 @@ watch(()=>[props.run,props.prior,open.value],()=>{seq++;report.value=undefined;p
     <p v-for="gap in [...(report.gaps||[]),...(row.gaps||[])]" :key="gap" class="gap">{{gap}}</p>
     <div v-if="row.observed_segments"><p v-for="(x,i) in row.levels" :key="i">{{x.kind}} · {{price(x.low)}}{{x.low===x.high?'':' – '+price(x.high)}}　{{movement(x)}}</p></div>
     <small class="muted">时刻为北京时间段末。价位穿越不代表全部条件达成或实际成交；缺段不补零。</small>
-    <div v-if="report.shadow_run&&code==='000001.SH'" class="card-head">
-     <small>{{report.shadow_status==='success'?'该时点已有独立重判':'该时点正在独立重判'}}，查看记录不重复调用模型。</small>
-     <router-link :to="{path:'/research',query:{run:report.shadow_run}}">查看重判 #{{report.shadow_run}}</router-link>
-    </div>
-    <div v-else-if="before&&code==='000001.SH'&&report.shadow_enabled" class="card-head">
-     <small>使用两次冻结行情和前次预期，调用 1 位 Agent，不读取后续行情，不计正式评分。</small>
-     <button v-if="!child" class="btn" :disabled="sending" @click="reassess">{{sending?'提交中…':'独立重判上证'}}</button>
-     <span v-if="message" role="status">{{message}}</span><router-link v-if="child" :to="{path:'/research',query:{run:child}}">查看 #{{child}}</router-link>
-    </div>
    </template>
    <p v-else>此指数没有可核判断。</p>
   </template>

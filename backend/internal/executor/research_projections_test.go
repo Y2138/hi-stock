@@ -58,16 +58,16 @@ func TestMarketProjectionIntervalsAndHistory(t *testing.T) {
 func TestMarketProjectionForecasts(t *testing.T) {
 	f := marketFacts{AsOf: time.Date(2026, 12, 15, 15, 0, 0, 0, marketTZ), Indices: []marketBar{{Code: "000001.SH"}}, Previous: []marketPrior{
 		{Kind: "postclose", Ref: "post", Version: "v1", Indices: json.RawMessage(`[{"index_code":"000001.SH","facts_refs":["foreign"],"scenarios":[{"key":"bull","probability":30},{"key":"base","probability":50},{"key":"bear","probability":20}]}]`)},
-		{Kind: "preopen", Ref: "pre", Version: "v2", Indices: json.RawMessage(`[{"index_code":"000001.SH","scenarios":[{"key":"base","probability":40},{"key":"bull","probability":40},{"key":"bear","probability":20}]}]`)},
+		{Kind: "preopen", Ref: "pre", Version: "v2", Indices: json.RawMessage(`[{"index_code":"000300.SH","adjust_reason":"foreign"},{"index_code":"000001.SH","decision":"adjust","adjust_reason":"开盘前\n风险升高","scenarios":[{"key":"base","probability":40},{"key":"bull","probability":40},{"key":"bear","probability":20}]}]`)},
 	}}
 	a := runProjection(t, f, "query_research", "forecasts")
 	raw := marketJSONString(a.Rows)
-	if !slices.Equal(a.Refs, []string{"post", "pre"}) || strings.Contains(raw, "foreign") || !strings.Contains(raw, `"preopen_minus_postclose_pp":{"base":-10,"bear":0,"bull":10}`) {
+	if !slices.Equal(a.Refs, []string{"post", "pre"}) || strings.Contains(raw, "foreign") || !strings.Contains(raw, `"preopen_change":{"adjust_reason":"开盘前 风险升高","decision":"adjust"}`) || !strings.Contains(raw, `"preopen_minus_postclose_pp":{"base":-10,"bear":0,"bull":10}`) {
 		t.Fatal(a)
 	}
 	f.Previous[1].Indices = json.RawMessage(`[{"index_code":"000001.SH","scenarios":[{"key":"bull"}]}]`)
 	a = runProjection(t, f, "query_research", "forecasts")
-	if !slices.Equal(a.Refs, []string{"post"}) || len(a.Gaps) != 1 || strings.Contains(marketJSONString(a.Rows), "preopen_minus") {
+	if !slices.Equal(a.Refs, []string{"post"}) || len(a.Gaps) != 1 || strings.Contains(marketJSONString(a.Rows), "preopen_") {
 		t.Fatal(a)
 	}
 	f.Previous = nil

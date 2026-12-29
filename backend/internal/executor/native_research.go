@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -76,6 +77,8 @@ func citedNativeStatements(ctx context.Context, texts ...string) []string {
 var nativeSources = map[string]struct{}{
 	"read_review_quotes@sector-review.v1":        {},
 	"discover_sector_stocks@sector-discovery.v3": {},
+	"read_sector_peers@sector-peers.v1":          {},
+	"read_sector_history@sector-history.v1":      {},
 	"read_instrument_bars@v1":                    {}, "read_market_bars@v1": {},
 	"read_index_daily_bars@v1": {}, "read_index_history@v1": {}, "read_index_intraday@v1": {},
 	"read_market_breadth@v1": {}, "read_market_funds@v1": {}, "read_sector_digest@v1": {},
@@ -93,9 +96,10 @@ var nativeSources = map[string]struct{}{
 	"read_watch_financials@read_watch_financials@v1": {},
 	"read_watch_industry@read_watch_industry@v1":     {},
 	"read_board_members@sector-daily.v2":             {}, "read_board_members@sector-daily.v3": {},
+	"read_board_members@sector-daily.v4":    {},
 	"read_board_members@sector-intraday.v1": {}, "read_board_members@sector-intraday.v2": {},
 	"read_entry_research@entry-research.v1":  {},
-	"read_market_bars@market.frozen-bars.v1": {},
+	"read_market_bars@market.frozen-bars.v2": {},
 	"query_market@research.v1":               {},
 }
 
@@ -128,6 +132,7 @@ type nativeState struct {
 	proofs  map[string][]research.VerifiedReference
 	discard map[string]bool
 	tables  []map[string]any
+	studies studySources
 }
 
 type nativeSourceRef struct{ tool string }
@@ -254,6 +259,14 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 			if err != nil {
 				return nil, err
 			}
+			// A successful search with no matches has no numeric cell to bind.
+			// Do not leave an invisible, unverifiable output blocking submission.
+			if out.Rows == 0 {
+				if err := s.session.Discard(out.Handle); err != nil {
+					return nil, err
+				}
+				return map[string]any{"rows": 0, "columns": out.Columns, "preview": [][]any{}, "status": "empty", "note": "当前条件未匹配样本，不能据此证明假设成立。可改变条件或说明局限。"}, nil
+			}
 			s.mu.Lock()
 			s.outputs[out.Handle] = nativeOutputRef{purpose: req.Purpose}
 			s.mu.Unlock()
@@ -265,6 +278,7 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 				Offset int    `json:"offset"`
 				Limit  int    `json:"limit"`
 			}
+			a.Limit = 12
 			if decodeNativeJSON(raw, &a) != nil || a.Offset < 0 || a.Limit < 1 || a.Limit > 24 {
 				return nil, errors.New("NATIVE_READ_INVALID")
 			}
@@ -281,7 +295,7 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 				return map[string]any{"tables": tables, "offset": start, "next_offset": end, "truncated": truncated}, nil
 			}
 			_, output := s.outputs[a.Handle]
-			_, source := s.sources[a.Handle]
+			origin, source := s.sources[a.Handle]
 			discarded := s.discard[a.Handle]
 			s.mu.Unlock()
 			if (!output && !source) || discarded {
@@ -291,7 +305,19 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 			if err != nil {
 				return nil, err
 			}
-			return nativePublicEvidence(out, a.Offset, a.Limit)
+			page, err := nativePublicEvidence(out, a.Offset, a.Limit)
+			if err == nil && source && origin.tool == "read_market_bars" {
+				if col := slices.Index(out.Columns, "ref"); col >= 0 {
+					var refs []string
+					for _, row := range out.Table.Rows {
+						if ref, ok := row[col].(string); ok && ref != "" {
+							refs = append(refs, ref)
+						}
+					}
+					page["refs"] = refs
+				}
+			}
+			return page, err
 		}},
 		{Kind: llm.ToolKindAction, Version: "native-verify.v1", Spec: llm.ToolSpec{Name: "verify_research", Description: "复核数值结论：statement 用 {{1}} 等引用每个非空数值，evidence 逐条给实际计算输出的 handle、0起始row、col、精确原数值。后端回溯重放，失败先修正，成功才允许原提交。", Parameters: nativeResearchSchema(map[string]any{"statement": nativeStr(), "evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "items": nativeResearchSchema(map[string]any{"handle": nativeStr(), "row": nativeInt(0, 299999), "col": nativeStr(), "value": nativeStr()}, "handle", "row", "col", "value")}}, "statement", "evidence")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if err := ctx.Err(); err != nil {
@@ -395,6 +421,12 @@ func withNativeResearch(tools []llm.RegisteredTool, asOf time.Time, opts *llm.Lo
 				return nil, err
 			}
 			ctx = context.WithValue(ctx, citedStatementsKey{}, pinned.nativeBoundStatements())
+			pinned.mu.Lock()
+			windows := maps.Clone(pinned.studies)
+			pinned.mu.Unlock()
+			if len(windows) > 0 {
+				ctx = context.WithValue(ctx, studySourceKey{}, windows)
+			}
 		}
 		var out any
 		var err error
@@ -424,6 +456,13 @@ func withNativeResearch(tools []llm.RegisteredTool, asOf time.Time, opts *llm.Lo
 				out = modelOut
 			} else if _, full := out.(discoveryTable); full {
 				return nil, errors.New("授权个股表未能完整载入，请改为分页探索，不得将分页视作全部样本")
+			} else if t.Version == "market.frozen-bars.v2" || t.Version == "sector-history.v1" {
+				var sample struct {
+					Rows []json.RawMessage `json:"rows"`
+				}
+				if json.Unmarshal(mustNativeJSON(out), &sample) != nil || len(sample.Rows) > 6 {
+					return nil, errors.New("历史样本未能完整载入，请缩小时间范围或减少标的")
+				}
 			}
 			break
 		}
@@ -492,15 +531,35 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 		return nil, false
 	}
 	tables := make([]map[string]any, 0, len(handles))
+	windows := studyWindows(tool, raw)
 	for _, h := range handles {
 		e, readErr := s.session.Read(h, 0, 1)
 		if readErr != nil {
-			if ctx.Err() != nil {
-				return nil, false
-			}
 			return nil, false
 		}
 		entry := map[string]any{"handle": h, "source": tool, "columns": e.Columns, "rows": e.Rows, "calculation_cutoff": e.AsOf}
+		if (tool == "read_market_bars" || tool == "read_sector_history") && object["requested_per_code"] != nil {
+			entry["counts"], entry["through"] = object["counts"], object["through"]
+			entry["coverage"] = "未复权指数日线；session_age 差一才是相邻开市日。最多预览前6行，可分页查看完整表。"
+			if tool == "read_sector_history" {
+				entry["coverage"] = "前复权个股日线，不含事实日。成交量单位股，缺失不可补零；按 bar_date 对齐。最多预览前6行，可分页查看完整表。"
+			}
+			if e.Rows > 6 {
+				var preview []json.RawMessage
+				if json.Unmarshal(object["rows"], &preview) == nil && len(preview) == e.Rows {
+					object["rows"] = mustNativeJSON(preview[:6])
+					object["preview_only"] = json.RawMessage("true")
+					if tool == "read_market_bars" {
+						var refs []string
+						if json.Unmarshal(object["refs"], &refs) == nil && len(refs) == e.Rows {
+							object["refs"] = mustNativeJSON(refs[:6])
+						} else {
+							delete(object, "refs")
+						}
+					}
+				}
+			}
+		}
 		if e.Table != nil && len(e.Table.Types) == len(e.Columns) {
 			types := make([]map[string]string, len(e.Columns))
 			for i, name := range e.Columns {
@@ -518,6 +577,12 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 				entry["offset"] = manifest.Offset
 			}
 		}
+		if tool == "read_sector_peers" {
+			for _, key := range []string{"board_code", "member_count", "covered"} {
+				entry[key] = object[key]
+			}
+			entry["coverage"] = "仅含指定板块合格日线，covered 为可用数，member_count 为授权成员数；board_codes 仅列当前板块。"
+		}
 		if catalog := nativeDiscoveryCatalog(tool); catalog != nil {
 			entry["universe"] = universe
 			if slices.Contains(e.Columns, "high") {
@@ -531,6 +596,15 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 	}
 	s.mu.Lock()
 	for i, h := range handles {
+		if len(windows) > 0 && len(handles) == 1 {
+			if s.studies == nil {
+				s.studies = studySources{}
+			}
+			id := "sample-" + strings.TrimPrefix(h, "n_")
+			s.studies[id] = windows
+			tables[i]["sample_id"] = id
+			tables[i]["sample_windows"] = windows
+		}
 		s.sources[h] = nativeSourceRef{tool: tool}
 		s.tables = append(s.tables, tables[i])
 	}

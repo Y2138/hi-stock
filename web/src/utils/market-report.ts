@@ -27,7 +27,26 @@ export interface CaseImpact {
   for_date: string;
 }
 
+export interface StudyNote {
+  hypothesis: string;
+  counter: string;
+  decision: '保留' | '修正' | '推翻' | '待核';
+  reason: string;
+  window: { code: string; basis: '指数未复权日线' | '个股前复权日线'; first: string; last: string; rows: number; requested: number; continuity?: 'continuous' | 'gap' | 'unknown' };
+}
+
+export function studyFor(note: StudyNote | null | undefined, code: string, basis: StudyNote['window']['basis']) {
+  const w = note?.window;
+  if (!note || !w || !code || w.code !== code || w.basis !== basis) return null;
+  if (!['保留', '修正', '推翻', '待核'].includes(note.decision)
+    || ![note.hypothesis, note.counter, note.reason].every(x => typeof x === 'string' && x.trim())) return null;
+  if (![w.first, w.last].every(x => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x)) || w.first > w.last
+    || !Number.isInteger(w.rows) || !Number.isInteger(w.requested) || w.rows < 1 || w.rows > w.requested || w.requested > 250) return null;
+  return note;
+}
+
 export interface IndexConclusionView {
+  study?: StudyNote | null;
   case_impact?: CaseImpact | null;
   recomputed?: string[];
   close_forecast?: {point_pct?:number|null; up_probability_pct?:number|null};

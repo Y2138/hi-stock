@@ -21,15 +21,13 @@ func TestAPIRoutesCoexist(t *testing.T) {
 	market.Register(mux, store)
 	workbench.Register(mux, store, nil)
 	ops.Register(mux, store, ops.Hooks{})
-	for _, path := range []string{"/api/workbench/research", "/api/ops/research/desk"} {
-		req := httptest.NewRequest("GET", path, nil)
-		if _, pattern := mux.Handler(req); pattern != "GET "+path {
-			t.Fatal(pattern)
-		}
+	req := httptest.NewRequest("GET", "/api/workbench/research", nil)
+	if _, pattern := mux.Handler(req); pattern != "GET /api/workbench/research" {
+		t.Fatal(pattern)
 	}
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/ops/research/desk", nil))
-	if w.Code != 200 {
-		t.Fatal(w.Code)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected retired /api/ops/research/desk to return 404, got %d", w.Code)
 	}
 }

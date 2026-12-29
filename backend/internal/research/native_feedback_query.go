@@ -4,10 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -162,9 +159,6 @@ func nativeOriginal(req NativeFeedbackRequest, domain, id string, run int64, day
 	return c, true
 }
 
-var _ = fmt.Sprintf
-var _ = strings.TrimSpace
-
 func nativeOutcomeWindow(ctx context.Context, tx *sql.Tx, c *NativeFeedbackCase, asOf time.Time) error {
 	c.Evaluator = ""
 	rows, err := tx.QueryContext(ctx, `SELECT revision,status,fact_version,evaluator,observed_at,body FROM research_outcome WHERE claim_id=? ORDER BY revision DESC LIMIT 32`, c.ClaimID)
@@ -264,83 +258,4 @@ func nativeOutcomeWindow(ctx context.Context, tx *sql.Tx, c *NativeFeedbackCase,
 		c.Reason = "仅核日线是否进入原报价区间，不证明触发条件、成交或当日可卖"
 	}
 	return nil
-}
-
-// Use the original role's validated numerical reminder, never model prose.
-// A withdrawal or a later revision is not undone by looking at an old price.
-func nativeMarketValidated(ctx context.Context, tx *sql.Tx, req NativeFeedbackRequest) ([]LessonHint, error) {
-	var hint *LessonHint
-	var rows *sql.Rows
-	for _, code := range req.Subjects {
-		var raw string
-		err := tx.QueryRowContext(ctx, `SELECT c.body FROM research_claim c JOIN research_outcome o ON o.claim_id=c.claim_id AND o.revision=1 JOIN task_submission s ON s.run_id=c.run_id AND s.agent_version_id=? AND s.model_id=? AND s.task_code='market_postclose_expectation' AND s.stage='market_conclusion' WHERE c.run_id=? AND c.domain='market' AND c.published_at<=? AND json_extract(c.body,'$.code')=? AND json_extract(c.body,'$.kind')='postclose' ORDER BY c.claim_id LIMIT 1`, req.AgentVersion, req.ModelID, req.RunID, req.AsOf.UTC().Format(time.RFC3339Nano), code).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		var claim MarketClaim
-		if json.Unmarshal([]byte(raw), &claim) != nil || claim.Code != code || claim.Kind != "postclose" || claim.RunID != req.RunID || claim.FinishedAt.After(req.AsOf) || claim.ModelID != req.ModelID || claim.AgentVersionID != req.AgentVersion {
-			continue
-		}
-		// Compare all paired revisions at our cutoff rather than treating the
-		// final history row (or a later correction) as known at this time.
-		// Existing TrialsInSnapshot recomputation and lessonHint remain the
-		// single gate; this layer only scopes clocks and grants.
-		trials, err := TrialsInSnapshot(ctx, tx, req.AsOf)
-		if err != nil {
-			return nil, err
-		}
-		for _, t := range trials {
-			if t.Scope != trialScope(claim) || t.Method != conditionalMethod || t.Rule == nil || t.Rule.Protocol != TrialProtocol || t.Rule.Code != code || len(t.History) == 0 || t.Validation.State != "validated" || t.Plan.End.After(req.AsOf) || t.Origin <= 0 || t.History[0].ChangedAt.After(req.AsOf) {
-				continue
-			}
-			// TrialsInSnapshot only checks current sources. Revise its view
-			// against the historical fixed pipeline: a source/outcome registered
-			// later must not substitute for the original training data.
-			rows, err = tx.QueryContext(ctx, `SELECT p.fact_version,o.fact_version,o.observed_at FROM research_pair p LEFT JOIN research_outcome o ON o.claim_id=p.claim_id AND o.revision=(SELECT max(revision) FROM research_outcome WHERE claim_id=p.claim_id AND observed_at<=?) WHERE p.lesson_id=?`, req.AsOf.UTC().Format(time.RFC3339Nano), t.Plan.LessonID)
-			if err != nil {
-				return nil, err
-			}
-			n := 0
-			for rows.Next() {
-				var left, right, stamp sql.NullString
-				if err := rows.Scan(&left, &right, &stamp); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				at, ok := nativeTime(stamp.String)
-				if !left.Valid || !right.Valid || left.String != right.String || !ok || at.After(req.AsOf) || at.After(t.History[0].ChangedAt) {
-					n = -1
-				} else {
-					n++
-				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			rows.Close()
-			if n <= 0 || n != t.Validation.Independent {
-				continue
-			}
-			var journal string
-			if err := tx.QueryRowContext(ctx, `SELECT min(observed_at) FROM research_pair p JOIN research_outcome o ON o.claim_id=p.claim_id AND o.revision=(SELECT max(revision) FROM research_outcome WHERE claim_id=p.claim_id AND observed_at<=?) WHERE p.lesson_id=?`, req.AsOf.UTC().Format(time.RFC3339Nano), t.Plan.LessonID).Scan(&journal); err != nil {
-				return nil, err
-			}
-			available, ok := nativeTime(journal)
-			if !ok || available.After(t.History[0].ChangedAt) {
-				continue
-			}
-			h := lessonHint(t, claim, req.AsOf)
-			if h != nil && (hint == nil || h.LessonID < hint.LessonID) {
-				hint = h
-			}
-		}
-	}
-	if hint == nil {
-		return nil, nil
-	}
-	return []LessonHint{*hint}, nil
 }

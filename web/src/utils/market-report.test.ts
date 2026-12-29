@@ -4,8 +4,20 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   factOfDetail, marketAsOf, mainScenario, materialGapsOf, reportNotes, reportOfDetail, snapshotPartRequest, viewingFailed,
-  type MarketRunDetail,
+  studyFor, type StudyNote, type MarketRunDetail,
 } from "./market-report.js";
+
+it('研究取舍仅跟随同标的、同口径的有记录样本，保留覆盖不足', () => {
+  const note: StudyNote = { hypothesis: '回踩后修复', counter: '样本较少', decision: '待核', reason: '继续观察',
+    window: { code: '000001.SH', basis: '指数未复权日线', first: '2026-12-01', last: '2026-12-03', rows: 2, requested: 30 } };
+  const {code, basis} = note.window;
+  expect(studyFor(note, code, basis)).toEqual(note);
+  expect(studyFor(undefined, code, basis)).toBeNull();
+  expect(studyFor(note, '000300.SH', basis)).toBeNull();
+  expect(studyFor(note, code, '个股前复权日线')).toBeNull();
+  expect(studyFor({...note, counter: ' '}, code, basis)).toBeNull();
+  expect(studyFor({...note, window: {...note.window, rows: 31}}, code, basis)).toBeNull();
+});
 
 const v1: MarketRunDetail = {
   run: {

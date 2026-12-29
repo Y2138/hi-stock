@@ -107,6 +107,7 @@ func main() {
 	mux.HandleFunc("POST /api/settings/messages/feishu/digest", executor.FeishuDigestHandler(store))
 	watch := executor.NewWatchExecutors(store, sched)
 	wb := workbench.Register(mux, store, executor.WorkbenchTrigger(sched, watch))
+	wb.CronEnabled = enableCron
 	var refresh sync.WaitGroup
 	defer refresh.Wait()
 	wb.OnStockAdded = func(code string) {

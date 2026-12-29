@@ -159,13 +159,33 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				turnSpecs = turnSpecs[:1]
 			}
 			if step > 2 {
-				compactStaleToolMessages(messages, 2)
+				keep := 2
+				if lastFeedback != "" {
+					keep = 1
+				}
+				compactStaleToolMessages(messages, keep)
 			}
 		} else if required != "" && step == maxSteps {
 			turnSpecs = []ToolSpec{handlers[required].Spec}
 			messages = append(messages, Message{Role: "user", Content: "现在仅能调用指定的提交工具。请用已有证据完成结构化提交，明确写出缺项。"})
-		} else if step > 2 {
-			compactStaleToolMessages(messages, 2)
+		} else {
+			if required != "" && maxSteps >= 5 && step == maxSteps-2 {
+				messages = append(messages, Message{Role: "user", Content: "剩余步数仅剩 3 步，请停止新增取证或计算，尽快调用 " + required + " 完成提交；若有未复核计算请先复核或弃用。"})
+			} else if required != "" && maxSteps >= 5 && opts.SubmissionComplete != nil && step == maxSteps-1 {
+				closing := []ToolSpec{handlers[required].Spec}
+				if discard, ok := handlers["discard_research"]; ok && discard.Handler != nil {
+					closing = append(closing, discard.Spec)
+				}
+				turnSpecs = closing
+				messages = append(messages, Message{Role: "user", Content: "倒数第 2 步：当前仅允许提交或弃用未复核计算，请立即调用 " + required + "，为最终收尾预留最后 1 步。"})
+			}
+			if step > 2 {
+				keep := 2
+				if lastFeedback != "" {
+					keep = 1
+				}
+				compactStaleToolMessages(messages, keep)
+			}
 		}
 		limit := resolveMaxTokens(cfg, ChatOptions{})
 		if cfg.ContextWindow > 0 {
@@ -252,7 +272,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			return result, fmt.Errorf("too many tool calls in one turn")
 		}
 		lastFeedback = ""
-		for _, tc := range resp.ToolCalls {
+		for ordinal, tc := range resp.ToolCalls {
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
@@ -260,6 +280,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			tool, ok := handlers[tc.Name]
 			var out any
 			var callErr error
+			executed := false
 			args := json.RawMessage(tc.Arguments)
 			_, isResearch := planResearchTools[tc.Name]
 			switch {
@@ -270,8 +291,10 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			case len(args) > 65536 || !json.Valid(args) || !strings.HasPrefix(strings.TrimSpace(string(args)), "{"):
 				callErr = fmt.Errorf("tool arguments must be a JSON object within 64 KiB")
 			case opts.Invoke != nil:
+				executed = true
 				out, callErr = opts.Invoke(ctx, tool, args)
 			default:
+				executed = true
 				out, callErr = tool.Handler(ctx, args)
 			}
 			if callErr != nil {
@@ -290,6 +313,9 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				consecutiveFail[tc.Name] = 0
 			}
 			payload, err := json.Marshal(out)
+			if executed && resp.RecordTool != nil {
+				resp.RecordTool(ordinal+1, tool.Spec.Name, toolStart, len(args), len(payload), callErr == nil && err == nil && len(payload) <= 256<<10)
+			}
 			if err != nil || len(payload) > 256<<10 {
 				payload = []byte(`{"error":"tool response invalid or too large; narrow the request"}`)
 			}
@@ -379,15 +405,19 @@ func classifyToolError(toolName string, err error) toolErrorEnvelope {
 	}
 }
 
-// compactStaleToolMessages shrinks large tool responses from older turns once
-// the conversation grows past 80 KiB, preventing O(N^2) prompt token growth
+// compactStaleToolMessages shrinks large tool responses and older oversized
+// tool-call arguments (such as rejected submission payloads) once the
+// conversation grows past 32 KiB, preventing O(N^2) prompt token growth
 // while keeping the most recent turns verbatim.
 func compactStaleToolMessages(messages []Message, keepRecentTurns int) {
 	totalChars := 0
 	for _, m := range messages {
 		totalChars += len(m.Content)
+		for _, tc := range m.ToolCalls {
+			totalChars += len(tc.Arguments)
+		}
 	}
-	if totalChars <= 80000 {
+	if totalChars <= 32000 {
 		return
 	}
 	// Find the boundary index of the last `keepRecentTurns` assistant turns.
@@ -403,6 +433,23 @@ func compactStaleToolMessages(messages []Message, keepRecentTurns int) {
 		}
 	}
 	for i := 0; i < cutoff; i++ {
+		if messages[i].Role == "assistant" && len(messages[i].ToolCalls) > 0 {
+			for j := range messages[i].ToolCalls {
+				orig := len(messages[i].ToolCalls[j].Arguments)
+				if orig <= 1500 {
+					continue
+				}
+				stub, err := json.Marshal(map[string]any{
+					"compacted":      true,
+					"original_bytes": orig,
+					"note":           "older tool call arguments compacted to reduce prompt tokens",
+				})
+				if err == nil {
+					messages[i].ToolCalls[j].Arguments = string(stub)
+				}
+			}
+			continue
+		}
 		if messages[i].Role != "tool" || len(messages[i].Content) <= 2000 {
 			continue
 		}

@@ -59,10 +59,11 @@ type Usage struct {
 }
 
 type ChatResponse struct {
-	Content      string     `json:"content"`
-	ToolCalls    []ToolCall `json:"tool_calls,omitempty"`
-	FinishReason string     `json:"finish_reason"`
-	Usage        Usage      `json:"usage"`
+	RecordTool   func(int, string, time.Time, int, int, bool) `json:"-"`
+	Content      string                                       `json:"content"`
+	ToolCalls    []ToolCall                                   `json:"tool_calls,omitempty"`
+	FinishReason string                                       `json:"finish_reason"`
+	Usage        Usage                                        `json:"usage"`
 }
 
 func (u Usage) Reported() bool       { return u.inputReported || u.outputReported || u.totalReported }

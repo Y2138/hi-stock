@@ -1,4 +1,5 @@
 export interface Pick {
+  study?: import('./market-report').StudyNote | null;
   case_impact?: import('./market-report').CaseImpact | null;
   recomputed?:string[];
   instrument_code:string; name:string|null; board_code:string|null; reason:string|null;

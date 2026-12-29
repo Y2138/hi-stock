@@ -136,13 +136,13 @@ func runExperienceDistill(ctx context.Context, store *storage.Store, runID int64
 // loadDistillRun reads the run's frozen anchor/cutoff and the fed viewpoint.
 func loadDistillRun(ctx context.Context, store *storage.Store, runID int64, input map[string]any) (distillRun, distillInput, error) {
 	run := distillRun{id: runID}
-	var at, cutoff, snapshotRaw string
+	var at, cutoff, snapshotRaw, triggerKind string
 	var attempt int
 	err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(r.target_date,''),COALESCE(r.attempt_count,1),
-		COALESCE(r.analysis_at,r.created_at,''),COALESCE(r.evidence_cutoff_at,''),COALESCE(r.scope_key,''),COALESCE(r.run_snapshot,'{}')
+		COALESCE(r.analysis_at,r.created_at,''),COALESCE(r.evidence_cutoff_at,''),COALESCE(r.scope_key,''),COALESCE(r.run_snapshot,'{}'),COALESCE(r.trigger_kind,'')
 		FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=?`,
 		runID, experienceDistillTask,
-	).Scan(&run.day, &attempt, &at, &cutoff, &run.scope, &snapshotRaw)
+	).Scan(&run.day, &attempt, &at, &cutoff, &run.scope, &snapshotRaw, &triggerKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return run, distillInput{}, errors.New("经验提炼运行不存在")
 	}
@@ -190,7 +190,13 @@ func loadDistillRun(ctx context.Context, store *storage.Store, runID int64, inpu
 	}
 	feed.Viewpoint = strings.TrimSpace(feed.Viewpoint)
 	if feed.Viewpoint == "" {
-		return run, feed, errors.New("经验提炼缺少观点原文")
+		mode, _ := input["mode"].(string)
+		if triggerKind == "cron" || mode == "weekly" {
+			feed.SourceLabel = "周度自动提炼"
+			feed.Viewpoint = fmt.Sprintf("周度自动复盘与经验提炼（截至 %s）：请先调用 read_weekly_technicals（默认四大指数周线与周线指标）、read_weekly_news（近两周市场与政策消息）和 read_weekly_outcomes（近两周已核验预测对错），再对照 search_experiences 现有经验库，提炼 1–3 条具有跨周普适性的经验提案（新增/合并/冲突/验证）进入人工审批队列。", run.day)
+		} else {
+			return run, feed, errors.New("经验提炼缺少观点原文")
+		}
 	}
 	if utf8.RuneCountInString(feed.Viewpoint) > distillViewpointMax {
 		feed.Viewpoint = string([]rune(feed.Viewpoint)[:distillViewpointMax])
@@ -676,6 +682,9 @@ func distillMarketTools(store *storage.Store, run distillRun, feed distillInput)
 		distillSectorDigestTool(store, run),
 		distillSymbolBarsTool(store, run),
 		distillLimitStructureTool(store, run),
+		distillWeeklyBarsTool(store, run),
+		distillNewsTool(store, run),
+		distillOutcomesTool(store, run),
 	)
 	return tools
 }
@@ -1048,7 +1057,7 @@ func experienceDistillSystemPrompt(feed distillInput) string {
 		"5. 行情缺失时可仅依据投喂原文提炼非行情经验，注明未核实；不得用昨日收盘或已完成的早段分时冒充现价。",
 		"",
 		"## 工作流（精简工具调用轮次）",
-		"① 还原盘面：调用 read_index_intraday / read_index_daily_bars / read_sector_digest / read_limit_structure（必要时 read_symbol_technicals），找到支撑观点结论的真实盘面特征。",
+		"① 还原盘面：调用 read_weekly_technicals（周线 OHLCV 与周线 MA/MACD/RSI）、read_weekly_news（近两周市场政策消息）、read_weekly_outcomes（近期已核预测对错），以及 read_index_intraday / read_index_daily_bars / read_sector_digest / read_limit_structure（必要时 read_symbol_technicals），找到支撑结论的真实多日/周线特征。",
 		"② 检索经验库：调用 search_experiences 查重；完全没有 → create；可补充细化 → merge；结论相反 → conflict；被证实/证伪 → verify。",
 		"③ 落库并结束：每条独立规律只调一次 propose_experience_*，全部写完后立即调用 complete_experience_distill 提交简洁总结。",
 		"",

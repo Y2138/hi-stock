@@ -92,6 +92,12 @@ type postcloseDay struct {
 	noRebound *bool
 }
 
+// Age is the exchange calendar rank, not the position in a filtered slice.
+type marketStudyDay struct {
+	marketBar
+	Age int `json:"session_age"`
+}
+
 func loadPostcloseStats(ctx context.Context, db *sql.DB, f *marketFacts) error {
 	// Rank the calendar before joining prices: a missing bar must not turn T+2 into T+1.
 	rows, err := db.QueryContext(ctx, `WITH days AS (
@@ -137,6 +143,21 @@ func loadPostcloseStats(ctx context.Context, db *sql.DB, f *marketFacts) error {
 			continue
 		}
 		stat := postcloseSummary(days)
+		for i, d := range days[1:] {
+			if d.age > 250 {
+				break
+			}
+			if d.age < 1 || d.Date >= f.TradeDate {
+				continue
+			}
+			bar := d.marketBar
+			// Only use the immediately preceding exchange session for prev_close.
+			if i+2 < len(days) && days[i+2].age == d.age+1 {
+				prev := days[i+2].Close
+				bar.PrevClose = &prev
+			}
+			f.StudyDays = append(f.StudyDays, marketStudyDay{marketBar: bar, Age: d.age})
+		}
 		stat.addStructure(f, days)
 		f.PostcloseStats = append(f.PostcloseStats, stat)
 	}

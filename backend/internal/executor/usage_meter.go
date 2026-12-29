@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"hi-stock/backend/internal/llm"
@@ -157,6 +158,22 @@ func (m *runMeter) Call(ctx context.Context, cfg *llm.ModelConfig, messages []ll
 	}
 	if !active && ctx.Err() == nil {
 		return nil, errors.New("model call no longer belongs to the active attempt")
+	}
+	if providerErr == nil && resp != nil {
+		// Bind the physical response, not the latest turn of a concurrent branch.
+		resp.RecordTool = func(seq int, name string, start time.Time, args, size int, ok bool) {
+			end := time.Now().UTC()
+			state := "success"
+			if !ok {
+				state = "failed"
+			}
+			write, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer done()
+			_, e := m.store.OLTP.Writer.ExecContext(write, `INSERT INTO agent_tool_metric(run_metric_id,tool_call_id,tool_name,sequence_no,duration_ms,status,args_bytes,result_bytes,started_at,finished_at) SELECT id,?,?,?,?,?,?,?,?,? FROM agent_run_metric WHERE run_key=? ON CONFLICT(run_metric_id,tool_call_id) DO NOTHING`, fmt.Sprintf("call-%d", seq), name, seq, end.Sub(start).Milliseconds(), state, args, size, start.UTC().Format(time.RFC3339Nano), end.Format(time.RFC3339Nano), key)
+			if e != nil {
+				log.Printf("tool metric unavailable run=%d sequence=%d", owner.RunID, seq)
+			}
+		}
 	}
 	return resp, providerErr
 }

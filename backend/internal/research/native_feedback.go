@@ -46,12 +46,11 @@ type NativeFeedbackCase struct {
 // NativeFeedback is read-only prior evidence. It may prompt independent
 // research or a reconsideration of a plan, but it never scores or executes
 // a new decision, changes weights, grants permissions or makes pending data
-// into a failure. Validated is the existing bounded market trial reminder.
+// into a failure.
 type NativeFeedback struct {
 	AsOf      time.Time            `json:"as_of"`
 	Reference []NativeFeedbackCase `json:"reference"`
 	Pending   []NativeFeedbackCase `json:"pending"`
-	Validated []LessonHint         `json:"validated,omitempty"`
 	Blocked   []string             `json:"blocked,omitempty"`
 	NoMatch   string               `json:"no_match,omitempty"`
 }
@@ -108,15 +107,6 @@ func nativeFeedbackFor(ctx context.Context, db *sql.DB, req NativeFeedbackReques
 	if err := nativeCases(ctx, tx, req, &out); err != nil {
 		return out, err
 	}
-	if req.Scope == "market" && req.RunID > 0 && req.ModelID > 0 {
-		// The existing lesson gate accepts only a market shadow's own
-		// validation, not a native formal run or a newly minted model version.
-		// Keep this channel empty unless an actual authorized shadow trial
-		// can be recovered using the original Recall cached-hint path.
-		if len(out.Validated) > 0 {
-			return out, nil
-		}
-	}
 	if len(out.Reference)+len(out.Pending) == 0 {
 		out.NoMatch = "当前无该域、该时点、该标的范围的既往核验；不从其他领域或普通记忆补齐"
 	}
@@ -130,6 +120,56 @@ func nativeFeedbackFor(ctx context.Context, db *sql.DB, req NativeFeedbackReques
 }
 
 const maxNativeFeedbackCases = 6
+
+// SameModel binds both IDs to this invocation. Count one observation per
+// applicability date; conflicting results on a day are not independent trials.
+func marketBiasSummary(f NativeFeedback) string {
+	type hit struct{ direction, interval bool }
+	groups := map[string]map[string]hit{}
+	var codes []string
+	for _, c := range f.Reference {
+		if !c.SameModel || c.Domain != "market" || c.Revision <= 0 || c.FactVersion == "" || c.ObservedAt == nil || c.ObservedAt.After(f.AsOf) || !slices.Contains([]string{"supported", "mixed", "refuted"}, c.Status) {
+			continue
+		}
+		var claim MarketClaim
+		var outcome MarketOutcome
+		if json.Unmarshal([]byte(c.Original), &claim) != nil || claim.Kind != "postclose" || claim.Code != c.Code || c.Code == "" || claim.ForDate != c.ForDate || marketDay(c.ForDate).IsZero() || c.ForDate > c.ObservedAt.In(barZone).Format(time.DateOnly) {
+			continue
+		}
+		if json.Unmarshal([]byte(c.Outcome), &outcome) != nil || outcome.FactVersion != c.FactVersion || outcome.DirectionHit == nil || outcome.IntervalHit == nil {
+			continue
+		}
+		if groups[c.Code] == nil {
+			codes = append(codes, c.Code)
+			groups[c.Code] = map[string]hit{}
+		}
+		// The recall query returns the most recently published record first.
+		if _, exists := groups[c.Code][c.ForDate]; !exists {
+			groups[c.Code][c.ForDate] = hit{*outcome.DirectionHit, *outcome.IntervalHit}
+		}
+	}
+	var b strings.Builder
+	for _, code := range codes {
+		days := groups[code]
+		if len(days) < 2 {
+			continue
+		}
+		direction, interval := 0, 0
+		for _, h := range days {
+			if !h.direction {
+				direction++
+			}
+			if !h.interval {
+				interval++
+			}
+		}
+		fmt.Fprintf(&b, "同版本盘后 %s：方向失误=%d/%d，区间失误=%d/%d（按适用日去重）。\n", code, direction, len(days), interval, len(days))
+	}
+	if b.Len() > 0 {
+		b.WriteString("仅为本轮召回样本，不代表总体胜率，不自动归因。针对原假设寻找支持与反例。\n")
+	}
+	return b.String()
+}
 
 func NativeFeedbackContext(f NativeFeedback) string {
 	var b strings.Builder
@@ -161,6 +201,7 @@ func NativeFeedbackContext(f NativeFeedback) string {
 		}
 		return ""
 	}
+	b.WriteString(marketBiasSummary(f))
 	for _, c := range f.Reference {
 		fmt.Fprintf(&b, "既往核验 %s 标的=%s 日期=%s 原运行=%d 修订=%d 状态=%s", c.ClaimID, c.Code, c.ForDate, c.RunID, c.Revision, c.Status)
 		if c.FactVersion != "" {
@@ -181,9 +222,6 @@ func NativeFeedbackContext(f NativeFeedback) string {
 	}
 	for _, c := range f.Pending {
 		fmt.Fprintf(&b, "待核或缺数 %s 标的=%s 日期=%s 原运行=%d 状态=%s 原因=%s，不能当作已触发、0 收益或已证实。\n", c.ClaimID, c.Code, c.ForDate, c.RunID, c.Status, c.Reason)
-	}
-	for _, h := range f.Validated {
-		fmt.Fprintf(&b, "经既有两窗复核的同域口径提醒（非指令，不改正式预测）：标识=%q 版本=%d 字段=%s 适用区间=[%g,%g] 加减=%g 独立=%d 反例=%d 95%%区间下界=%g。\n", h.LessonID, h.Revision, h.Field, h.Min, h.Max, h.Delta, h.Independent, h.Counterexamples, h.Lower95)
 	}
 	return b.String()
 }

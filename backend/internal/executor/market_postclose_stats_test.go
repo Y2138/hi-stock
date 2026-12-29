@@ -37,6 +37,9 @@ func TestPostcloseStatsFrozen(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage := marketStageFacts(replay, "postclose", marketCore[0])
+	if len(stage.StudyDays) != 0 || len(replay.StudyDays) != 7 || replay.StudyDays[0].Age != 1 || replay.StudyDays[1].Age != 3 || replay.StudyDays[0].PrevClose != nil {
+		t.Fatal("calendar gap or private sample projection lost", replay.StudyDays)
+	}
 	if len(stage.PostcloseStats) != 1 {
 		t.Fatal(stage.Gaps)
 	}
