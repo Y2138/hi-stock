@@ -120,3 +120,46 @@ func TestSectorRadarStockFirstAndPagination(t *testing.T) {
 		t.Fatal(prompt)
 	}
 }
+
+func TestSectorRadarBigTrendFilterAndIntraday(t *testing.T) {
+	// 25 bars: steady uptrend from 10 to 13 (+30%), then 3-day shrinking pullback to 12.2 above MA20.
+	up := make([]indicators.TopicBar, 0, 25)
+	for i := 0; i < 20; i++ {
+		px := 10.0 + float64(i)*0.15
+		up = append(up, indicators.TopicBar{High: px + 0.3, Low: px - 0.2, Close: px, Volume: 200})
+	}
+	for i := 0; i < 5; i++ {
+		px := 13.0 - float64(i)*0.15
+		vol := 180.0
+		if i >= 2 {
+			vol = 90.0
+		}
+		up = append(up, indicators.TopicBar{High: px + 0.2, Low: px - 0.2, Close: px, Volume: vol})
+	}
+	vol := 80.0
+	turn := 4e8
+	stock := sectorStock{Code: "300001.SZ", Price: 12.3, Low: 12.15, High: 12.45, Change: -0.5, Volume: &vol, VolumeUnit: "股", Turnover: &turn}
+	got := sectorPullback(stock, up)
+	if got == nil || !got.BigTrend || got.Rank <= 0 || got.MA20 <= 0 {
+		t.Fatalf("expected big-trend pullback to qualify, got %+v", got)
+	}
+	intra := sectorIntradayPullback(stock, up)
+	if intra == nil || !intra.BigTrend || intra.Rank <= 0 || intra.Signal != "盘中趋势回踩守位" {
+		t.Fatalf("expected intraday big-trend pullback, got %+v", intra)
+	}
+
+	// Downtrend 25 bars: falling from 15 to 11 (below MA20), tiny bounce must be rejected.
+	down := make([]indicators.TopicBar, 0, 25)
+	for i := 0; i < 25; i++ {
+		px := 15.0 - float64(i)*0.16
+		volBar := 200.0
+		if i >= 22 {
+			volBar = 80.0
+		}
+		down = append(down, indicators.TopicBar{High: px + 0.3, Low: px - 0.2, Close: px, Volume: volBar})
+	}
+	weak := sectorStock{Code: "000001.SZ", Price: 11.1, Low: 10.95, High: 11.2, Change: -0.3, Volume: &vol, VolumeUnit: "股", Turnover: &turn}
+	if r := sectorPullback(weak, down); r != nil && r.Rank > 0 {
+		t.Fatalf("downtrend stock must not rank as trend pullback: %+v", r)
+	}
+}

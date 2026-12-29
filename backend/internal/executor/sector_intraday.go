@@ -136,7 +136,9 @@ func (run *sectorRun) freezeSectorQuotes(ctx context.Context, store *storage.Sto
 		if target > 0 {
 			withHigh++
 		}
-		run.Live.Stocks[code] = sectorStock{Code: code, Name: h.name, At: b.BarTime, Price: b.Close, Change: math.Round(pct*100) / 100, High: b.High, Low: b.Low, Turnover: b.Turnover, Volume: b.Volume, Resistance: target, Basis: basis, Evidence: why, Ref: "quote:" + code + ":" + run.Anchor.Format(time.RFC3339Nano)}
+		st := sectorStock{Code: code, Name: h.name, At: b.BarTime, Price: b.Close, Change: math.Round(pct*100) / 100, High: b.High, Low: b.Low, Turnover: b.Turnover, Volume: b.Volume, Resistance: target, Basis: basis, Evidence: why, Ref: "quote:" + code + ":" + run.Anchor.Format(time.RFC3339Nano)}
+		st.Radar = sectorIntradayPullback(st, bars[code])
+		run.Live.Stocks[code] = st
 	}
 	if withHigh < len(run.Live.Stocks) {
 		run.Gaps = append(run.Gaps, fmt.Sprintf("盘中股票 %d/%d 可核同基准前复权强压力；其余无明确上方目标或基准不可比，不据此否决候选", withHigh, len(run.Live.Stocks)))
@@ -156,7 +158,11 @@ func (run *sectorRun) freezeSectorQuotes(ctx context.Context, store *storage.Sto
 		quotes["000300.SH"] = sectorObservation{change: pct, turnover: b.Turnover, at: b.BarTime}
 	}
 	run.Gaps = append(run.Gaps, "盘中行情不含资金流、消息及同期量能；财务与估值以另行核取的本地记录为准")
-	return run.buildSectorSummary(quotes)
+	if err := run.buildSectorSummary(quotes); err != nil {
+		return err
+	}
+	run.Live.TrendDiscovery = run.radarPrompt()
+	return nil
 }
 
 func sectorFocusSpec() map[string]any {

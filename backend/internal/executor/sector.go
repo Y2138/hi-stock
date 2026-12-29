@@ -363,8 +363,8 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		state.Boards != nil, len(state.Candidates), strings.Join(run.Gaps, "；"))
 	if run.snapshot() != nil {
 		prompt = run.summaryPrompt(visible)
-		if run.trendBranch {
-			prompt += "\n" + run.Daily.TrendDiscovery
+		if run.trendBranch && run.snapshot().TrendDiscovery != "" {
+			prompt = "【趋势交易派选板指引】不要按当日涨幅最高选板块！请优先从下方「大趋势缩量回踩先股后板」及「趋势回踩命中集中板块」中挑出大趋势多头、近期缩量回踩不破趋势的板块与标的。\n" + run.snapshot().TrendDiscovery + "\n\n" + prompt
 		}
 		if run.Daily != nil && run.Daily.ResearchVersion != "" {
 			prompt += "\n" + branch.nextSessionResearch()

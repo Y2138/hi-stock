@@ -37,9 +37,9 @@ func (run sectorRun) memberStagePrompt(b sectorIdentity, state sectorState) stri
 	if run.discoveryAllowed() {
 		selected.WriteString("focus_codes 仅为上一阶段待核线索，可舍弃或比较其他成分。read_board_members 可传 board_code 和 codes 精确核查本板股票（最多10只，不传 offset），也可分页。只有实际返回的 ref 才能用于提交。\n")
 	}
-	directory := run.Daily.Summary
-	if run.trendBranch {
-		directory += "\n" + run.Daily.TrendDiscovery
+	directory := run.snapshot().Summary
+	if run.trendBranch && run.snapshot().TrendDiscovery != "" {
+		directory = run.snapshot().TrendDiscovery + "\n" + directory
 	}
 	if run.Market != nil {
 		selected.WriteString("大盘背景（非本股证据）：" + run.Market.Summary + "\n")

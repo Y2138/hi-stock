@@ -25,6 +25,10 @@ type sectorRadar struct {
 	Range       float64 `json:"prior5_mean_range"`
 	Distance    float64 `json:"reclaim_in_ranges"`
 	Push        float64 `json:"advance_in_ranges"`
+	MA20        float64 `json:"ma20,omitempty"`
+	MA60        float64 `json:"ma60,omitempty"`
+	Trend20Pct  float64 `json:"trend20_pct,omitempty"`
+	BigTrend    bool    `json:"big_trend,omitempty"`
 	Fading      bool    `json:"lower_closes,omitempty"`
 }
 
@@ -63,12 +67,57 @@ func (run *sectorRun) freezeSectorRadar(ctx context.Context, store *storage.Stor
 	return nil
 }
 
-func sectorPullback(s sectorStock, bars []indicators.TopicBar) *sectorRadar {
-	if len(bars) < 8 || s.Low <= 0 || s.VolumeUnit != "股" || s.Volume == nil || *s.Volume <= 0 {
+func computeBigTrend(price float64, allBars []indicators.TopicBar) (ma20, ma60, trend20Pct float64, bigTrend bool, hasLong bool) {
+	n := len(allBars)
+	if n < 20 {
+		return 0, 0, 0, true, false
+	}
+	meanClose := func(slice []indicators.TopicBar) float64 {
+		sum := 0.0
+		for _, b := range slice {
+			sum += b.Close
+		}
+		return sum / float64(len(slice))
+	}
+	ma20 = meanClose(allBars[n-20:])
+	ma20Prev := ma20
+	if n >= 25 {
+		ma20Prev = meanClose(allBars[n-25 : n-5])
+	}
+	if n >= 60 {
+		ma60 = meanClose(allBars[n-60:])
+	}
+	low20, high20 := allBars[n-20].Low, allBars[n-20].High
+	for _, b := range allBars[n-20:] {
+		if b.Low > 0 && b.Low < low20 {
+			low20 = b.Low
+		}
+		if b.High > high20 {
+			high20 = b.High
+		}
+	}
+	if low20 > 0 {
+		trend20Pct = (high20 - low20) / low20 * 100
+	}
+	// Big trend: MA20 flat-to-rising, price holding near/above MA20 and MA60,
+	// with a prior upward wave >= 8% over the last 20 trading days.
+	aboveMA20 := price >= ma20*0.97
+	aboveMA60 := ma60 == 0 || price >= ma60*0.985
+	risingMA20 := ma20 >= ma20Prev*0.995
+	bigTrend = aboveMA20 && aboveMA60 && risingMA20 && trend20Pct >= 8.0
+	return math.Round(ma20*100) / 100, math.Round(ma60*100) / 100, math.Round(trend20Pct*10) / 10, bigTrend, true
+}
+
+func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
+	if len(allBars) < 8 || s.Low <= 0 || s.VolumeUnit != "股" || s.Volume == nil || *s.Volume <= 0 {
 		return nil
 	}
-	bars = bars[len(bars)-8:]
+	ma20, ma60, trend20Pct, bigTrend, hasLong := computeBigTrend(s.Price, allBars)
+	bars := allBars[len(allBars)-8:]
 	r := &sectorRadar{Signal: "未见缩量回踩", Low: bars[7].Low, Reclaim: bars[7].Close}
+	if hasLong {
+		r.MA20, r.MA60, r.Trend20Pct, r.BigTrend = ma20, ma60, trend20Pct, bigTrend
+	}
 	var base, recent, prior5, advance float64
 	low := bars[0].Low
 	for i, b := range bars {
@@ -113,6 +162,10 @@ func sectorPullback(s sectorStock, bars []indicators.TopicBar) *sectorRadar {
 	case s.High == s.Low || s.Change >= 5 || r.Distance <= -1:
 		r.Signal, r.Rank = "一字或已大涨，防追高", -1
 	case r.Push >= 1 && pullback >= 0.5 && shrink <= 0.85 && r.VolumeRatio < 1.2 && r.Distance >= -0.25:
+		if hasLong && !bigTrend {
+			r.Signal, r.Rank = "非多头大趋势，暂不作回踩", 0
+			return r
+		}
 		r.Signal = "缩量回踩"
 		if s.Price < r.Low {
 			r.Signal = "缩量新低，待收复"
@@ -121,9 +174,63 @@ func sectorPullback(s sectorStock, bars []indicators.TopicBar) *sectorRadar {
 		}
 		// Prefer retained structure and an accessible reclaim, not today's return.
 		r.Rank = 1 + (1 - shrink) + min(r.Push, 3)/3 + 1/(1+math.Abs(r.Distance)) + 1/(1+pullback)
+		if hasLong && bigTrend {
+			r.Rank += min(trend20Pct/25.0, 1.0)
+		}
 		if s.Price < r.Low || r.Distance > 1 || s.Price <= low {
 			r.Rank /= 2
 		}
+	}
+	return r
+}
+
+// sectorIntradayPullback evaluates big-trend shrinking pullback using completed
+// prior daily bars plus today's live price without faking full-day volume.
+func sectorIntradayPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
+	if len(allBars) < 20 || s.Price <= 0 || s.Low <= 0 {
+		return nil
+	}
+	ma20, ma60, trend20Pct, bigTrend, hasLong := computeBigTrend(s.Price, allBars)
+	bars := allBars[len(allBars)-8:]
+	r := &sectorRadar{
+		Signal: "未见缩量回踩", Low: bars[7].Low, Reclaim: bars[7].Close,
+		MA20: ma20, MA60: ma60, Trend20Pct: trend20Pct, BigTrend: bigTrend,
+	}
+	var base, recent float64
+	for i, b := range bars {
+		if b.Volume <= 0 {
+			return nil
+		}
+		if i < 5 {
+			base += b.Volume
+		} else {
+			recent += b.Volume
+		}
+		if i >= 3 {
+			r.Range += (b.High - b.Low) / 5
+			r.Low = min(r.Low, b.Low)
+		}
+		if b.High > r.Peak {
+			r.Peak = b.High
+		}
+	}
+	if r.Range <= 0 {
+		return nil
+	}
+	r.RecentRatio = (recent / 3) / (base / 5)
+	r.VolumeRatio = r.RecentRatio
+	r.Distance = (r.Reclaim - s.Price) / r.Range
+	r.Push = (r.Peak - bars[0].Low) / r.Range
+	if math.IsInf(r.RecentRatio+math.Abs(r.Distance), 0) {
+		return nil
+	}
+	pullback := (r.Peak - s.Price) / r.Range
+	switch {
+	case s.Change >= 5 || s.High == s.Low && s.Change >= 9:
+		r.Signal, r.Rank = "盘中已大涨，防追高", -1
+	case hasLong && bigTrend && pullback >= 0.4 && r.RecentRatio <= 0.88 && s.Price >= r.Low*0.99 && r.Distance >= -0.35 && r.Distance <= 1.0:
+		r.Signal = "盘中趋势回踩守位"
+		r.Rank = 1 + (1 - r.RecentRatio) + min(trend20Pct/25.0, 1.0) + 1/(1+math.Abs(r.Distance))
 	}
 	return r
 }
@@ -135,7 +242,9 @@ func (s sectorStock) trendLane() (string, float64) {
 	if r == nil || s.Turnover == nil || *s.Turnover <= 0 {
 		return "", 0
 	}
-	liquidity := math.Log1p(*s.Turnover / 1e8)
+	// Cap liquidity weight above 500M CNY so mega-cap weights don't crowd out
+	// cleaner mid-cap trend pullbacks, while keeping deterministic tie-breaking.
+	liquidity := 0.5 + 0.5*min(1.0, *s.Turnover/5e8) + 0.01*math.Log1p(*s.Turnover/1e8)
 	if r.Signal == "放量突破" {
 		return "突破", liquidity * min(r.VolumeRatio, 3) / (1 + (s.Price-r.Peak)/r.Range)
 	}
@@ -155,7 +264,8 @@ func (s sectorStock) trendLane() (string, float64) {
 }
 
 func (run sectorRun) radarPrompt() string {
-	if run.Daily == nil {
+	snap := run.snapshot()
+	if snap == nil {
 		return ""
 	}
 	type hit struct {
@@ -163,7 +273,7 @@ func (run sectorRun) radarPrompt() string {
 		score float64
 	}
 	lanes := map[string][]hit{}
-	stocks := run.Daily.Stocks
+	stocks := snap.Stocks
 	covered, breaks := 0, 0
 	for _, s := range stocks {
 		if s.Radar == nil {
@@ -191,7 +301,7 @@ func (run sectorRun) radarPrompt() string {
 	}
 	var groups []group
 	boards := map[string]string{}
-	for code, ok := range run.Daily.Eligible {
+	for code, ok := range snap.Eligible {
 		if !ok {
 			continue
 		}
@@ -229,7 +339,7 @@ func (run sectorRun) radarPrompt() string {
 		}
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "\n全市场先股后板（非推荐）：前复权量价可比%d/%d，放量破位%d。各路按结构和成交额排序，#为该路全市场名次；缺成交额不排，无可选板块不展示。试低连跌须反证，不能当企稳。先提交对应板块，再按offset展开成分核验。收/前5低/前8高仅观察，量=今/前5均、近3均/此前6均。\n", covered, len(stocks), breaks)
+	fmt.Fprintf(&out, "\n【趋势交易派优先：大趋势缩量回踩先股后板（非推荐，不要按当日涨幅高度挑板块）】前复权量价可比%d/%d，放量破位%d。已优先过滤跌破MA20/MA60的非多头走势，不按超大成交额偏置权重。先看下方回踩命中集中的趋势板块与个股线索，再提交对应板块按offset展开成分核验。收/前5低/前8高仅观察，量=今/前5均、近3均/此前6均。\n", covered, len(stocks), breaks)
 	seen := map[string]bool{}
 	emit := func(label, board string, s sectorStock) bool {
 		if board == "" || seen[s.Code] {
@@ -241,7 +351,11 @@ func (run sectorRun) radarPrompt() string {
 		}
 		seen[s.Code] = true
 		r := s.Radar
-		fmt.Fprintf(&out, "%s %s%s %s offset=%d %.2f/%.2f/%.2f 量%.2f/%.2f %.2f亿\n", label, s.Code, s.Name, board, i/30*30, s.Price, r.Low, r.Peak, r.VolumeRatio, r.RecentRatio, *s.Turnover/1e8)
+		trendNote := ""
+		if r.MA20 > 0 {
+			trendNote = fmt.Sprintf(" MA20=%.2f 20日波幅%.0f%%", r.MA20, r.Trend20Pct)
+		}
+		fmt.Fprintf(&out, "%s %s%s %s offset=%d %.2f/%.2f/%.2f 量%.2f/%.2f %.2f亿%s\n", label, s.Code, s.Name, board, i/30*30, s.Price, r.Low, r.Peak, r.VolumeRatio, r.RecentRatio, *s.Turnover/1e8, trendNote)
 		return true
 	}
 	for _, lane := range []string{"近3缩量今日达均守低", "回踩", "突破", "试低待确认"} {
@@ -257,7 +371,33 @@ func (run sectorRun) radarPrompt() string {
 			}
 		}
 	}
-	slices.SortFunc(groups, func(a, b group) int { return cmp.Or(cmp.Compare(b.breadth, a.breadth), cmp.Compare(a.code, b.code)) })
+	slices.SortFunc(groups, func(a, b group) int {
+		aInd, bInd := 0, 0
+		if run.Boards[a.code].Kind == "industry" {
+			aInd = 1
+		}
+		if run.Boards[b.code].Kind == "industry" {
+			bInd = 1
+		}
+		return cmp.Or(cmp.Compare(b.breadth, a.breadth), cmp.Compare(bInd, aInd), cmp.Compare(a.code, b.code))
+	})
+	if len(groups) > 0 {
+		out.WriteString("趋势回踩命中集中板块（即使今日微跌或横盘也优先核查）：\n")
+		shownBest := map[string]bool{}
+		shown := 0
+		for _, g := range groups {
+			if run.Boards[g.code].Kind != "industry" && shownBest[g.best.stock.Code] {
+				continue
+			}
+			shownBest[g.best.stock.Code] = true
+			bName := run.Boards[g.code].Name
+			fmt.Fprintf(&out, "- 板块 %s %s：回踩命中%d/可比%d/破位%d，代表股 %s%s(%s)\n", g.code, bName, g.hits, g.covered, g.breaks, g.best.stock.Code, g.best.stock.Name, g.best.stock.Radar.Signal)
+			shown++
+			if shown >= 8 {
+				break
+			}
+		}
+	}
 	n := 0
 	for _, g := range groups {
 		if emit(fmt.Sprintf("板块命中/可比/破位%d/%d/%d%s", g.hits, g.covered, g.breaks, g.best.stock.Radar.Signal), g.code, g.best.stock) {
