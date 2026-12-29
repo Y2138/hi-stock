@@ -1,7 +1,7 @@
 import { apiClient } from './client';
 import { shanghaiClock } from '../utils/analysis-format';
 
-export type ManualKind = 'watch' | 'pool' | 'topic' | 'digest' | 'events';
+export type ManualKind = 'watch' | 'topic' | 'digest' | 'events';
 export interface ManualScope { kind: ManualKind; subject: string }
 export interface ManualPrice { code: string; price?: number | null; as_of?: string }
 export interface ManualResult extends Partial<ManualPrice> {

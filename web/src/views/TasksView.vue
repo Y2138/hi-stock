@@ -451,7 +451,7 @@ watch(() => route.query.code, openRouteTask);
             </label>
             <p v-if="!candidates.length" class="muted small">暂无可选的已启用 Agent。</p>
             <p v-if="valueJob" class="muted small">至少选择一派。保存绑定后，新的定时研究和手动试跑使用所选流派，不改变历史记录。</p>
-            <p v-else class="muted small">可多选：每个 Agent 独立出结论与入池结果，保存只影响之后的运行。</p>
+            <p v-else class="muted small">可多选：每个 Agent 独立产出研究结论，保存只影响之后的运行。</p>
           </div>
           <p v-for="warning in agentBinding?.warnings ?? []" :key="warning" class="capability-note"><span class="pill warn">待补授</span>{{ warning }}</p>
           <p v-if="agentError" class="capability-note" role="alert"><span class="pill bad">失败</span>{{ agentError }}</p>

@@ -149,11 +149,7 @@ func main() {
 	})
 	sched.Register("workbench_sector_analysis", executor.WithTrendShadow(store, executor.NewSectorAnalysisHandler(store), opsAPI.ShadowAdmission))
 	sched.Register(scheduler.ValueResearchJobCode, executor.NewValueResearchHandler(store))
-	if err := scheduler.EnsureEntryCheck(ctx, store); err != nil {
-		log.Fatalf("买点检查任务初始化失败: %v", err)
-	}
-	sched.Register(scheduler.EntryCheckJobCode, executor.NewEntryCheckHandler(store))
-	sched.Register("workbench_pool_review", executor.NewPoolReviewHandler(store))
+	_, _ = store.OLTP.Exec(ctx, `UPDATE job_definition SET enabled=0, cron='' WHERE code IN ('workbench_entry_check','workbench_pool_review','workbench_attention') AND (enabled<>0 OR cron<>'')`)
 	sched.Register("workbench_watch_daily", watch.Daily)
 	sched.Register("workbench_watch_research", watch.Research)
 	sched.Register("workbench_experience_distill", executor.ExperienceDistill(store))

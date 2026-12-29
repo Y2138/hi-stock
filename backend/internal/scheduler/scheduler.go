@@ -299,8 +299,8 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			}
 		}
 		occurrenceKey := occurrence.Format("2006-01-02 15:04")
-		// Entry checks and value research require the explicit calendar row at admission.
-		if j.code != EntryCheckJobCode && j.code != ValueResearchJobCode && j.tradingDayOnly && !s.isTradingDay(ctx, today) {
+		// Value research requires the explicit calendar row at admission.
+		if j.code != ValueResearchJobCode && j.tradingDayOnly && !s.isTradingDay(ctx, today) {
 			continue
 		}
 		lockKey := j.code + "\x00" + defaultScopeKey(j.code)
@@ -385,7 +385,7 @@ func (s *Scheduler) isTradingDay(ctx context.Context, ymd string) bool {
 
 // Retry resumes an existing failed run with its persisted inputs and evidence only.
 func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[string]any, error) {
-	if code == ValueResearchJobCode || code == EntryCheckJobCode {
+	if code == ValueResearchJobCode {
 		return nil, ErrRunNotRetryable
 	}
 	var raw, day, kind, scope, phase, protocol string
@@ -443,7 +443,7 @@ func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[st
 }
 
 func defaultScopeKey(code string) string {
-	if code == "workbench_sector_analysis" || code == "workbench_pool_review" {
+	if code == "workbench_sector_analysis" {
 		return "global"
 	}
 	return code
@@ -478,13 +478,6 @@ func (s *Scheduler) trigger(ctx context.Context, code string, input map[string]a
 	}
 	now := s.now().UTC()
 	targetDate := now.In(s.loc).Format("2006-01-02")
-	if code == EntryCheckJobCode {
-		var err error
-		input, err = s.entryCheckInput(ctx, input, now.In(s.loc))
-		if err != nil {
-			return nil, err
-		}
-	}
 	if code == ValueResearchJobCode {
 		// Only a current scheduler occurrence can claim a formal plan.
 		valueInput := map[string]any{
@@ -895,7 +888,7 @@ func (s *Scheduler) runCommitted(result sql.Result) {
 
 // completeHook returns the configured completion callback under the lock.
 func (s *Scheduler) completeHook(code string) func(ctx context.Context, code string, runID int64, targetDate, status, resultMD string, input map[string]any) {
-	if code == EntryCheckJobCode || code == ValueResearchJobCode {
+	if code == ValueResearchJobCode {
 		return nil
 	} // No conclusion or failure notifications.
 	s.mu.Lock()
@@ -954,9 +947,6 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	lockKey := code + "\x00" + scopeKey
 	if code == ValueResearchJobCode {
 		lockKey += "\x00" + targetDate + "\x00" + triggerKind
-	}
-	if code == EntryCheckJobCode {
-		lockKey += "\x00" + targetDate + "\x00" + stringField(input, "entry_window")
 	}
 
 	// Admission happens while holding the scheduler lock so the active-run table
@@ -1054,7 +1044,7 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	// phase it declares so intraday analysis is not silently reclassified.
 	if triggerKind == "cron" {
 		defaultPhase, _ := marketEvidencePhase(code)
-		if sectorScheduled || code == "workbench_pool_review" {
+		if sectorScheduled {
 			defaultPhase = "postclose"
 		}
 		if defaultPhase != "" {
@@ -1131,16 +1121,6 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 			}
 			if claimed {
 				return cronClaimed
-			}
-		}
-		if code == EntryCheckJobCode {
-			now := s.now().In(s.loc)
-			window, err := entryWindow(now)
-			if err != nil {
-				return err
-			}
-			if targetDate != now.Format(time.DateOnly) || input["entry_window"] != window || (triggerKind == "cron" && scheduledFor != now.UTC().Truncate(time.Minute).Format(time.RFC3339)) {
-				return fmt.Errorf("%w：检查时段已变更，请重新发起", ErrEntryCheckUnavailable)
 			}
 		}
 		if sectorRerun {

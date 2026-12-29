@@ -28,7 +28,7 @@ describe('手动研究', () => {
     const path = '/api/workbench/manual-research';
     await manualResearch.start({kind:'watch',subject:'5'},true,' 观察 ',['3']);
     expect(post).toHaveBeenLastCalledWith(path,{kind:'watch',subject:'5',question:'观察',agent_ids:['3'],force_refresh:true});
-    for (const kind of ['watch','pool','events','digest'] as const) {
+    for (const kind of ['watch','events','digest'] as const) {
       await manualResearch.start({kind,subject:'all'},false,'不可传递',['4']);
       expect(post).toHaveBeenLastCalledWith(path,{kind,subject:'all'});
     }

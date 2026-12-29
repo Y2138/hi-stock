@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { canAdopt, trackingRows, valueResearch, valueRows, valueRunMode, type ValueBranch, type ValueSource } from './value-research';
+import { trackingRows, valueResearch, valueRows, valueRunMode, type ValueBranch, type ValueSource } from './value-research';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -7,19 +7,16 @@ describe('持续关注', () => {
   const source: ValueSource = {
     code:'A', name:'公司', preset:'甲', source_ref:'甲:A:1', run_id:'3', day:'2026-12-22', status:'opportunity',
     reason:'兑现', hypothesis:'回款', counterexample:'坏账', next_check:'季报', watch_reason:'回款改善',
-    finished_at:'', quote_at:'', profit_comparison:'', formal:true, active:true, eligible:true, pooled:false,
-    remaining:1, unavailable_reason:'', history:[],
+    finished_at:'', quote_at:'', profit_comparison:'', formal:true, active:true, history:[],
     review_required:false, review_reasons:[], review_on:'',
   };
-  it('需复核的公司和同股来源优先，仅阻止采纳对应来源，筛选后重新排序', () => {
+  it('需复核的公司和同股来源优先，筛选后重新排序', () => {
     const other = { ...source, code:'B', source_ref:'甲:B:2' };
     const review = { ...other, preset:'乙', source_ref:'乙:B:3', status:'pending' as const,
       review_required:true, review_on:'2026-12-23', review_reasons:['新财报'] };
     const items = [source, other, review];
     expect(trackingRows(items, true, '').map(r => r.sources)).toEqual([[review, other], [source]]);
     expect(trackingRows(items, true, '甲').map(r => r.code)).toEqual(['A','B']);
-    expect(canAdopt({...review, status:'opportunity'})).toBe(false);
-    expect(canAdopt(other)).toBe(true);
   });
   it('正式与试跑分开，同股按来源筛选，已暂停的旧机会不回退到历史', () => {
     const trial = { ...source, formal:false, run_id:'4' };
@@ -30,17 +27,12 @@ describe('持续关注', () => {
     expect(trackingRows(items, true, '乙')[0]?.sources).toEqual([second]);
     expect(trackingRows(items, false, '')[0]?.sources).toEqual([trial]);
     expect(trackingRows([paused, trial], true, '')).toEqual([]);
-    expect([trial, paused, {...source, eligible:false, remaining:0}, {...source, pooled:true}].some(canAdopt)).toBe(false);
-    expect(canAdopt({...source, remaining:0})).toBe(true);
   });
-  it('读取来源不写入，采纳只提交稳定来源与确认过的版本', async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({sources:[source]})).mockResolvedValueOnce(Response.json({}));
+  it('读取来源只读不写入', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({sources:[source]}));
     vi.stubGlobal('fetch', fetch);
     expect(await valueResearch.sources()).toEqual({ok:true,data:{sources:[source]}});
     expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/workbench/value/sources', expect.objectContaining({method:'GET'}));
-    expect(canAdopt(source)).toBe(true);
-    await valueResearch.adopt(source);
-    expect(fetch).toHaveBeenLastCalledWith('/api/workbench/value/adopt', expect.objectContaining({method:'POST', body:JSON.stringify({source_ref:'甲:A:1', run_id:'3', confirm:true})}));
   });
 });
 

@@ -5,7 +5,7 @@ import HomeBoards from '../components/HomeBoards.vue';
 import HomeStocks from '../components/HomeStocks.vue';
 import HomeEvents from '../components/HomeEvents.vue';
 import {shanghaiClock} from '../utils/analysis-format';
-import {homePhase,signedPct,boardLeaders,type Pulse} from '../utils/home-market';
+import {homePhase,signedPct,type Pulse} from '../utils/home-market';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { today } from "@internationalized/date";
@@ -34,7 +34,6 @@ interface NewsBias {
 }
 interface BlockStatus { state: "ok" | "empty" | "error"; message: string | null }
 interface IndexBoardView { indices: IndexRow[]; main_index_code: string | null; refresh_indices: boolean }
-interface Quick { key: string; label: string; to: string; hint: string }
 /** 业务状态与读面状态分开：state 只说这一块读没读成，status 说到底有没有结论。 */
 type BusinessStatus = "published" | "partial" | "no_candidates" | "no_work" | "pending" | "failed" | "unpublished";
 interface SectorBoard { board_code: string; name: string }
@@ -56,26 +55,23 @@ interface RecapRow extends DailyBase {
   formal: boolean | null; artifact_class: string | null;
   deviations: number | null; facts: number | null; gaps: number | null; summary: string | null;
 }
-interface PoolRow extends DailyBase {
-  counts: { total: number; success: number; failed: number; pending: number; skipped: number; invalidated: number } | null;
-}
 interface WatchRow extends DailyBase {
   reports: { total: number; success: number; partial: number; failed: number; active: number } | null;
   item_id: string | null; instrument_code: string | null;
 }
-type DailyKey = "recap" | "pool_review" | "watch_research";
+type DailyKey = "recap" | "watch_research";
 interface Briefing extends IndexBoardView {
   generated_at: string;
   view_date: string;
   historical: boolean;
   blocks: {
     market: BlockStatus; indices: BlockStatus; news: BlockStatus; sector_today: BlockStatus;
-    recap: BlockStatus; pool_review: BlockStatus; watch_research: BlockStatus;
+    recap: BlockStatus; watch_research: BlockStatus;
   };
   latest_failure: Failure | null;
-  news_bias: NewsBias; quick_entries: Quick[];
+  news_bias: NewsBias;
   sector_today: SectorToday | null;
-  daily_results: { recap: RecapRow | null; pool_review: PoolRow | null; watch_research: WatchRow | null } | null;
+  daily_results: { recap: RecapRow | null; watch_research: WatchRow | null } | null;
 }
 
 const route = useRoute();
@@ -120,7 +116,7 @@ async function load(): Promise<void> {
   loading.value = true; error.value = "";
   const date = selectedDay.value;
   const day=date||currentDay.value;
-  now.value=new Date();risks.value=[];highlights.value='';pulse.value=null;previous.value='';nextRun.value='';next.value='';plan.value=false;chart.value=false;
+  now.value=new Date();risks.value=[];pulse.value=null;previous.value='';nextRun.value='';next.value='';plan.value=false;chart.value=false;
   void loadPulse(day);void sessions(day,id);refreshKey.value++;
   const res = await apiClient.get<Briefing>(`/api/workbench/home/briefing${date ? `?date=${encodeURIComponent(date)}` : ""}`);
   if (id !== seq) return;
@@ -202,7 +198,6 @@ function openRun(runId: string | number | null | undefined): void {
 /** 当日结果的目标日：服务端按北京时间给出；取不到时留空，不用本机日期顶替。 */
 const todayLabel = computed(() => {
   const target = data.value?.daily_results?.recap?.target_date
-    ?? data.value?.daily_results?.pool_review?.target_date
     ?? data.value?.daily_results?.watch_research?.target_date
     ?? data.value?.sector_today?.target_date ?? "";
   return target ? `目标日 ${target}` : "";
@@ -213,12 +208,12 @@ const SECTOR_STATUS_TEXT: Record<BusinessStatus, string> = {
   published: "已发布", partial: "部分成功", no_candidates: "无候选", no_work: "无待复核",
   pending: "进行中", failed: "失败", unpublished: "未发布",
 };
-/** 三行当日结果：每行自己拼一句可核的摘要，读面失败只影响这一行。 */
+/** 当日研究进度：每行自己拼一句可核的摘要，读面失败只影响这一行。 */
 interface DailyRowView {
   key: DailyKey; label: string; state: BlockStatus["state"]; status: BusinessStatus | "";
   text: string; data: DailyBase | null; linkLabel: string;
 }
-const DAILY_LABELS: Record<DailyKey, string> = { recap: "复盘", pool_review: "关注池复核", watch_research: "自选研究" };
+const DAILY_LABELS: Record<DailyKey, string> = { recap: "复盘", watch_research: "自选研究" };
 function statusToneOf(status: BusinessStatus | ""): string {
   if (status === "published" || status === "no_candidates" || status === "no_work") return "ok";
   if (status === "partial" || status === "pending") return "warn";
@@ -226,7 +221,6 @@ function statusToneOf(status: BusinessStatus | ""): string {
   return "";
 }
 function statusTextOf(key: DailyKey, status: BusinessStatus): string {
-  if (key === "pool_review" && status === "no_work") return "无待复核";
   if (status === "published") return key === "recap" ? "已产出" : "已完成";
   return SECTOR_STATUS_TEXT[status];
 }
@@ -257,7 +251,6 @@ const dailyRows = computed<DailyRowView[]>(() => {
       const tally = recap.deviations === null ? "" : ` · 偏离 ${recap.deviations} 条${recap.gaps ? ` · 缺项 ${recap.gaps} 项` : ""}`;
       return `${recap.summary ?? recap.message ?? ""}${tag ? `（${tag}）` : ""}${tally}`;
     }, (item) => productLink(item, "查看复盘")),
-    row("pool_review", current.pool_review, results.pool_review, (item) => item.message ?? "", () => "查看该次复核"),
     row("watch_research", current.watch_research, results.watch_research, (item) => {
       const watch = item as WatchRow;
       return [watch.message ?? "", watch.instrument_code ? `最新：${watch.instrument_code}` : ""].filter(Boolean).join(" · ");
@@ -363,9 +356,6 @@ const pulse=ref<Pulse|null>(null), pulseError=ref(false), pulseBusy=ref(false), 
 const previous=ref(''), next=ref(''), nextRun=ref(''), plan=ref(false),chart=ref(false);
 const phase=computed(()=>homePhase(shanghaiClock(now.value).minutes,pulse.value?.open,!!selectedDay.value));
 const sectorRun=computed(()=>plan.value&&nextRun.value?nextRun.value:sector.value?.run_id??'');
-const lead=computed(()=>boardLeaders(pulse.value,'领涨行业')[0]);
-const highlights=ref('');
-const pickLabel=ref('');
 function indexAmount(code:string){
  const value=pulse.value?.index_amounts?.[code],previous=pulse.value?.previous_amounts?.[code];
  if(!value)return '';
@@ -396,13 +386,6 @@ async function sessions(day:string,id:number){
  previous.value=b.ok?b.data.prev_open_date??'':'';next.value=n.ok?n.data.for_date??'':'';
  nextRun.value=next.value&&t.ok?[...t.data.items].reverse().find(r=>r.published&&r.formal&&r.session_phase==='postclose')?.run_id??'':'';
  plan.value=!!nextRun.value&&!selectedDay.value;
-}
-function jump(id:string){
- const target=document.getElementById(id);
- if(!target)return;
- target.tabIndex=-1;
- target.focus({preventScroll:true});
- target.scrollIntoView({block:'start'});
 }
 function updateClock(){
  if(document.hidden||loading.value)return;
@@ -468,12 +451,6 @@ function updateClock(){
         <div v-for="block in 2" :key="block" class="card sk-block">
           <span class="hs-skeleton sk-line head"></span>
           <span class="hs-skeleton sk-line"></span>
-          <span class="hs-skeleton sk-line"></span>
-          <span class="hs-skeleton sk-line short"></span>
-        </div>
-      </div>
-      <div class="tiles">
-        <div v-for="tile in 4" :key="tile" class="sk-tile">
           <span class="hs-skeleton sk-line"></span>
           <span class="hs-skeleton sk-line short"></span>
         </div>
@@ -578,14 +555,8 @@ function updateClock(){
       <div v-else-if="!pulse.open || phase==='盘前计划'" class="card">{{phase==='休市'?'当日休市':phase==='盘前计划'?'尚未开盘，先看事件和交易计划。':'交易日历未确认'}} <button v-if="previous" class="btn small" @click="selectDay(previous)">回看 {{previous}}</button></div>
       <HomeBreadth v-else :pulse="pulse" :time="clockShort(pulse.as_of)" />
       <div v-if="pulse?.open && phase!=='盘前计划' && (pulse.up==null || !pulse.industries?.length || pulse.limit_up==null || pulse.limit_down==null || pulse.broken==null)" class="block-error" role="status">{{[pulse.up==null?'个股行情':'',!pulse.industries?.length?'行业行情':'',pulse.limit_up==null||pulse.limit_down==null||pulse.broken==null?'涨跌停或炸板':''].filter(Boolean).join('、')}}暂缺 <button class="btn small" :disabled="pulseBusy" @click="loadPulse(viewDay,true)">{{pulseBusy?'读取中…':'重试'}}</button></div>
-      <nav class="highlights" aria-label="重点速览">
-        <a href="#directions" @click.prevent="jump('directions')"><span>领涨行业</span><b v-if="lead">{{lead.name}} <em class="num">{{signedPct(lead.change_pct)}}</em></b><b v-else>板块强弱</b></a>
-        <a href="#directions" @click.prevent="jump('directions')"><span>研究方向</span><b>{{highlights||'查看板块研究'}}</b></a>
-        <a href="#ideas" @click.prevent="jump('ideas')"><span>重点个股</span><b>{{pickLabel||'查看名单'}} →</b></a>
-        <a href="#stories" @click.prevent="jump('stories')"><span>市场消息</span><b>事件与商品 →</b></a>
-      </nav>
       <div v-if="risks.length || sector?.later_failure || sectorError" class="card alerts" role="status">
-        <strong>风险提醒</strong><span v-for="r in risks.slice(0,3)" :key="r">{{r}}</span><RouterLink v-if="risks.length>3" to="/pool">其余 {{risks.length-3}} 项 →</RouterLink>
+        <strong>风险提醒</strong><span v-for="r in risks.slice(0,3)" :key="r">{{r}}</span><RouterLink v-if="risks.length>3" to="/sectors">其余 {{risks.length-3}} 项 →</RouterLink>
         <a v-if="sector?.later_failure" :href="sector.later_failure.link">板块 #{{sector.later_failure.run_id}} 失败</a>
         <button v-if="sectorError" class="btn small" @click="load">板块读取失败，重试</button>
       </div>
@@ -593,7 +564,7 @@ function updateClock(){
         <HomeForecast v-if="section==='forecast'" :day="viewDay" :previous="previous" :phase="phase" :indices="data.indices" :refresh-key="refreshKey" />
         <template v-if="section==='boards'">
           <div v-if="nextRun" class="head-actions"><button class="btn small" :aria-pressed="!plan" @click="plan=false">当日关注 · {{viewDay}}</button><button class="btn small" :aria-pressed="plan" @click="plan=true">下期计划 · {{next}}</button></div>
-          <HomeBoards id="directions" :run="sectorRun" :day="viewDay" :applies="plan?next:viewDay" :produced="plan?viewDay:sector?.produced_date??''" :message="sector?.message??''" :pulse="pulse" :loading="pulseBusy" :refresh-key="refreshKey" @highlight="highlights=$event" @pick-label="pickLabel=$event" />
+          <HomeBoards id="directions" :run="sectorRun" :day="viewDay" :applies="plan?next:viewDay" :produced="plan?viewDay:sector?.produced_date??''" :message="sector?.message??''" :pulse="pulse" :loading="pulseBusy" :refresh-key="refreshKey" />
         </template>
         <HomeStocks id="ideas" v-if="section==='stocks'" :day="viewDay" :historical="!!selectedDay" :sector-run="sectorRun" :refresh-key="refreshKey" :quote-key="pulse?.as_of" @risks="risks=$event" />
         <HomeEvents id="stories" v-if="section==='events'" :day="viewDay" :historical="!!selectedDay" :refresh-key="refreshKey" />
@@ -621,13 +592,6 @@ function updateClock(){
             </li>
           </ul>
         </section>
-
-      <nav class="tiles" aria-label="快捷入口" data-testid="home-quick">
-        <RouterLink v-for="item in data.quick_entries" :key="item.key" class="tile" :to="item.to">
-          <span class="tile-name">{{ item.label }}</span>
-          <span class="tile-hint muted">{{ item.hint }}</span>
-        </RouterLink>
-      </nav>
     </template>
   </div>
 </template>
@@ -788,7 +752,7 @@ function updateClock(){
 }
 
 .phase{font-size:13px;color:var(--hs-accent-text);background:var(--hs-accent-soft);padding:4px 9px;border-radius:var(--hs-radius-inset);vertical-align:middle}
-.home>*{min-width:0}.index-card:disabled{opacity:1;cursor:default}.index-top,.index-mid{width:100%;justify-content:space-between}.index-mid .price{font-size:23px}.index-mid .pct{font-size:15px}.index-top .name{font-weight:600;font-size:14px}.asof{font-size:12px}.daily-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.daily-row,.daily-row:first-child{border:0;padding:6px 0}.alerts{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--hs-status-warn);border-left:3px solid var(--hs-status-warn)}.head-actions [aria-pressed=true]{background:var(--hs-accent-soft);color:var(--hs-accent-text)}.block-error{color:var(--hs-status-danger)}
+.home>*{min-width:0}.index-card:disabled{opacity:1;cursor:default}.index-top,.index-mid{width:100%;justify-content:space-between}.index-mid .price{font-size:23px}.index-mid .pct{font-size:15px}.index-top .name{font-weight:600;font-size:14px}.asof{font-size:12px}.daily-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.daily-row,.daily-row:first-child{border:0;padding:6px 0}.alerts{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--hs-status-warn);border-left:3px solid var(--hs-status-warn)}.head-actions [aria-pressed=true]{background:var(--hs-accent-soft);color:var(--hs-accent-text)}.block-error{color:var(--hs-status-danger)}
 @media(max-width:950px){.matrix{grid-template-columns:repeat(2,minmax(0,1fr))}.daily-list{grid-template-columns:minmax(0,1fr);gap:6px}.index-mid .price{font-size:18px}.index-mid .pct{font-size:13px}.index-top .code{display:none}.index-card{padding:10px 9px}.index-mid{gap:3px;flex-wrap:wrap}.asof{font-size:11px}}
-.highlights{display:grid;grid-template-columns:1.35fr 1.25fr 1fr 1fr;border:1px solid var(--hs-accent-border);background:var(--hs-accent-soft);border-radius:var(--hs-radius-panel)}.highlights a{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;color:var(--hs-text-primary);padding:12px 14px;text-decoration:none;font-size:14px}.highlights span{font-size:12px;color:var(--hs-accent-text)}.highlights em{color:var(--hs-market-up);font-style:normal}.highlights a:hover{text-decoration:underline}.home [id]{scroll-margin-top:70px}@media(max-width:900px){.highlights{grid-template-columns:1fr 1fr}.highlights a{flex-direction:column;align-items:start;font-size:13px;padding:8px 10px}}
+.home [id]{scroll-margin-top:70px}
 </style>

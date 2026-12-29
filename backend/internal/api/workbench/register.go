@@ -78,15 +78,13 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 
 	mux.HandleFunc("POST /api/workbench/analysis/{domain}/trigger", httpserver.WrapStatus(w.analysisTrigger))
 	mux.HandleFunc("POST /api/workbench/analysis/{domain}/runs/{runId}/retry", httpserver.WrapStatus(w.analysisRetry))
-	for _, domain := range []string{"market", "sector", "pool_review", "watch_research"} {
+	for _, domain := range []string{"market", "sector", "watch_research"} {
 		mux.HandleFunc("GET /api/workbench/analysis/"+domain+"/timeline", httpserver.Wrap(w.analysisTimelineRoute))
 		mux.HandleFunc("GET /api/workbench/analysis/"+domain+"/runs/{runId}", httpserver.Wrap(w.analysisRun))
 	}
 	mux.HandleFunc("GET /api/workbench/analysis/", httpserver.Wrap(func(_ http.ResponseWriter, _ *http.Request) (any, error) {
-		return nil, httpserver.BadRequest("domain 必须是 market / sector / pool_review / watch_research")
+		return nil, httpserver.BadRequest("domain 必须是 market / sector / watch_research")
 	}))
-	mux.HandleFunc("POST /api/workbench/analysis/runs/{runId}/adopt", httpserver.WrapStatus(w.analysisAdopt))
-	mux.HandleFunc("GET /api/workbench/analysis/runs/{runId}/adopt", httpserver.Wrap(w.analysisAdoptQuota))
 	mux.HandleFunc("GET /api/workbench/analysis/snapshots/{snapshotId}", httpserver.Wrap(w.analysisSnapshot))
 
 	mux.HandleFunc("GET /api/workbench/watch", httpserver.Wrap(w.watchList))
@@ -101,7 +99,6 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 	mux.HandleFunc("GET /api/workbench/value/plan", httpserver.Wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		return scheduler.ValuePlanAt(r.Context(), store, w.now())
 	}))
-	mux.HandleFunc("GET /api/workbench/entry/plans", httpserver.Wrap(w.entryPlans))
 	mux.HandleFunc("GET /api/workbench/topic-review/{topic}", httpserver.Wrap(func(_ http.ResponseWriter, r *http.Request) (any, error) {
 		v, err := research.VerifyTopic(r.Context(), store, r.PathValue("topic"), r.URL.Query().Get("day"), w.now())
 		if errors.Is(err, research.ErrTopicWindow) {
@@ -116,28 +113,14 @@ func Register(mux *http.ServeMux, store *storage.Store, triggerFn TriggerFunc) *
 		return v, nil
 	}))
 	mux.HandleFunc("GET /api/workbench/value/sources", httpserver.Wrap(w.valueSourcesList))
-	mux.HandleFunc("POST /api/workbench/value/adopt", httpserver.WrapStatus(w.valueAdoption))
-	mux.HandleFunc("GET /api/workbench/pool", httpserver.Wrap(w.pool))
-	mux.HandleFunc("POST /api/workbench/pool/entries", httpserver.WrapStatus(w.poolAdd))
-	mux.HandleFunc("POST /api/workbench/pool/entries/{id}/invalidate", httpserver.Wrap(w.poolInvalidate))
-	mux.HandleFunc("POST /api/workbench/pool/instruments/{code}/remove", httpserver.Wrap(w.poolInstrumentRemove))
-	mux.HandleFunc("POST /api/workbench/pool/entries/{id}/handover", httpserver.Wrap(w.poolHandover))
-	mux.HandleFunc("POST /api/workbench/pool/entries/{id}/review", httpserver.WrapStatus(w.poolEntryReview))
-	mux.HandleFunc("GET /api/workbench/pool/entries/{id}/reviews", httpserver.Wrap(w.poolEntryReviewRead))
-	mux.HandleFunc("POST /api/workbench/pool/entries/{id}/reviews/{runId}/confirm-invalidation", httpserver.Wrap(w.poolEntryConfirmInvalidation))
-	mux.HandleFunc("POST /api/workbench/pool/review", httpserver.WrapStatus(w.poolReview))
-	mux.HandleFunc("POST /api/workbench/pool/review/retry", httpserver.WrapStatus(w.poolRetry))
 
 	mux.HandleFunc("GET /api/workbench/sectors", httpserver.Wrap(w.sectors))
 	mux.HandleFunc("GET /api/workbench/sectors/limits", httpserver.Wrap(w.sectorLimits))
 	mux.HandleFunc("PUT /api/workbench/sectors/limits", httpserver.Wrap(w.sectorLimits))
 	mux.HandleFunc("GET /api/workbench/sectors/formal-rerun", httpserver.WrapStatus(w.sectorFormalRerun))
 	mux.HandleFunc("POST /api/workbench/sectors/formal-rerun", httpserver.WrapStatus(w.sectorFormalRerun))
-	mux.HandleFunc("GET /api/workbench/sectors/{run_id}/adoption", httpserver.WrapStatus(w.sectorAdoption))
-	mux.HandleFunc("POST /api/workbench/sectors/{run_id}/adoption", httpserver.WrapStatus(w.sectorAdoption))
 	mux.HandleFunc("POST /api/workbench/sectors/analyze", httpserver.WrapStatus(w.sectorsAnalyze))
 	mux.HandleFunc("GET /api/workbench/sectors/runs", httpserver.Wrap(w.sectorsRuns))
-	mux.HandleFunc("POST /api/workbench/sectors/runs/{runId}/resume-pool", httpserver.Wrap(w.sectorsResumePool))
 	mux.HandleFunc("GET /api/workbench/sector-radar", httpserver.Wrap(w.sectorRadar))
 	mux.HandleFunc("GET /api/workbench/sector-members", httpserver.Wrap(w.sectorMembers))
 

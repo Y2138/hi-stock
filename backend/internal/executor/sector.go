@@ -275,9 +275,6 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 			return run, err
 		}
 		run.Daily.ResearchVersion = "entry.v2"
-		if err = run.freezePoolPullbacks(ctx, store); err != nil {
-			return run, err
-		}
 		run.Daily.TrendDiscovery = run.radarPrompt()
 		run.Daily.Hash = run.summaryHash()
 		run.Gaps = append(run.Gaps, "板块未提供资金流和当日资讯；财务与估值仅以已核取的本地记录为准")

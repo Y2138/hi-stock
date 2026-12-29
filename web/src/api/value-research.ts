@@ -44,20 +44,15 @@ interface Revision {
 }
 export interface ValueSource extends Revision {
   source_ref: string; code: string; name: string; preset: string; quote_at: string; profit_comparison: string;
-  formal: boolean; active: boolean; eligible: boolean; pooled: boolean; remaining: number; unavailable_reason: string;
+  formal: boolean; active: boolean;
   review_required: boolean; review_reasons: string[]; review_on: string; review_gap?: string;
   gap?: string; history: (Omit<Revision, 'status'> & { role: string; status: Judgment })[];
-}
-export function canAdopt(s: ValueSource) {
-  // 已计入今日名额的同股可补挂来源，是否占新额度由服务端判定。
-  return s.formal && s.active && s.eligible && !s.pooled && !s.review_required;
 }
 
 const base = `/api/jobs/${VALUE_RESEARCH}`;
 export const valueResearch = {
   plan: () => apiClient.get<ValuePlan>('/api/workbench/value/plan'),
   sources: () => apiClient.get<{ sources: ValueSource[] }>('/api/workbench/value/sources'),
-  adopt: ({ source_ref, run_id }: ValueSource) => apiClient.post('/api/workbench/value/adopt', { source_ref, run_id, confirm: true }),
   list: () => apiClient.get<ValueRun[]>(`${base}/runs?limit=100`),
   start: (planned = false) => apiClient.post<{ run_id: number | string }>(`${base}/trigger`, planned ? { planned: true } : {}),
   async read(id: string): Promise<ApiResult<ValueDetail>> {

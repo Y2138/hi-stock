@@ -82,7 +82,7 @@ func freezeManual(ctx context.Context, s *storage.Store, r manualRequest) (manua
 	case "watch":
 		f.Targets, err = manualWatchTargets(ctx, s, r)
 	case "pool":
-		f.Targets, err = manualPoolTargets(ctx, s, r)
+		return f, errors.New("关注池已下线")
 	case "events":
 		f.Targets, err = manualEventTargets(ctx, s, r)
 	case "topic", "digest":

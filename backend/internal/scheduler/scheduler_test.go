@@ -122,7 +122,7 @@ func TestRunCommittedIndependentOfNotifications(t *testing.T) {
 		notifications++
 	})
 	ok := func(context.Context, int64, map[string]any) (string, error) { return "", nil }
-	for i, code := range []string{EntryCheckJobCode, ValueResearchJobCode} {
+	for i, code := range []string{ValueResearchJobCode, ValueResearchJobCode} {
 		if _, _, err := s.executeAgentRun(ctx, ok, code, 1, int64(801+i), "2026-12-23", nil, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestRunCommittedIndependentOfNotifications(t *testing.T) {
 		s.failPrecheck(ctx, ValueResearchJobCode, 1, 803, "2026-12-23", 1, nil, ErrPrecheckTimeout)
 	}
 	withOutput := func(context.Context, int64, map[string]any) (string, error) { return "report", nil }
-	if _, _, err := s.executeAgentRun(ctx, withOutput, EntryCheckJobCode, 1, 804, "2026-12-23", nil, 1); err == nil {
+	if _, _, err := s.executeAgentRun(ctx, withOutput, ValueResearchJobCode, 1, 804, "2026-12-23", nil, 1); err == nil {
 		t.Fatal("expected transaction rollback")
 	}
 	if _, _, err := s.executeDataRun(ctx, ok, "sync", 1, 805, "2026-12-23", nil, 1); err != nil {

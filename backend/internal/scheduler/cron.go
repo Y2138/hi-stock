@@ -19,16 +19,6 @@ type CronSchedule struct {
 
 // ParseCron parses a 5-field cron expression supporting `*`, `*/n`, `a-b`, `a-b/n`, and comma lists.
 func ParseCron(expr string) (*CronSchedule, error) {
-	// Entry slots are pairs, not a Cartesian product of minutes and hours.
-	if expr == EntryCheckCron {
-		first, second, _ := strings.Cut(expr, ";")
-		schedule, err := ParseCron(first)
-		if err != nil {
-			return nil, err
-		}
-		schedule.alternate, err = ParseCron(second)
-		return schedule, err
-	}
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return nil, fmt.Errorf("invalid cron %q: expected 5 fields, got %d", expr, len(fields))

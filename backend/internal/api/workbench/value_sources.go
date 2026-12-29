@@ -63,11 +63,6 @@ func (w *Workbench) valueSourcesList(_ http.ResponseWriter, r *http.Request) (an
 		s := &sources[i]
 		if !s.Formal {
 			s.UnavailableReason = "非正式试跑，仅供回看"
-			continue
-		}
-		s.Eligible, s.Pooled, s.Remaining, s.UnavailableReason, err = w.valueEligibility(ctx, *s)
-		if err != nil {
-			return nil, err
 		}
 	}
 	return map[string]any{"sources": sources}, nil

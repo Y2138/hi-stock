@@ -34,7 +34,6 @@ var scheduledTasks = []scheduledTask{
 	{"market_postclose_review", "盘后复盘"},
 	{"market_postclose_expectation", "盘后大盘预期"},
 	{"workbench_sector_analysis", "板块分析与筛选"},
-	{"workbench_pool_review", "系统关注池每日复核"},
 	{"workbench_watch_daily", "自选研究每日复核"},
 	{"ops_private_backup", "私有备份"},
 	{"workbench_memory_cleanup", "记忆清理建议"},

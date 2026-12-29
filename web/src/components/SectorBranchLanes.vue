@@ -2,8 +2,6 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { apiClient } from "../api/client";
 import { quoteTime } from "../api/manual-research";
-import type { SectorAdoption, SectorAdoptionItem } from "../api/sector-actions";
-import { selectable } from "../api/sector-actions";
 import { friendlyBranchError, shanghaiClock, STATUS_LABELS } from "../utils/analysis-format";
 import { signedPct, type Pulse } from "../utils/home-market";
 import { dayQuotes, type StockQuote } from "../utils/home-stocks";
@@ -51,23 +49,6 @@ const props = defineProps<{
   applies: string;
   produced: string;
   live: boolean;
-  published: boolean;
-  simulation: boolean;
-  canWrite: boolean;
-  writeReason: string;
-  liveCheck: boolean;
-  pool: SectorAdoption | null;
-  poolError: string;
-  checking: boolean;
-  poolBusy: boolean;
-  verification: string;
-  quotaLabel: string;
-  feedback: Array<{ instrument_code: string; ok: boolean; message: string }>;
-}>();
-
-const emit = defineEmits<{
-  reprice: [];
-  adopt: [branchId: string, candidate?: LaneCandidate];
 }>();
 
 const showInitial = ref(false);
@@ -200,41 +181,6 @@ function cleanCondition(c: LaneCandidate): string {
 function cleanRisk(c: LaneCandidate): string {
   return namedText(c.shortlist_item?.risk || c.entry?.invalidation || c.invalidation || "未记录风险");
 }
-function branchPoolItems(branchId: string): SectorAdoptionItem[] {
-  return (props.pool?.items ?? []).filter((item) => item.branch_id === branchId);
-}
-function poolItemFor(branchId: string, c: LaneCandidate): SectorAdoptionItem | undefined {
-  return branchPoolItems(branchId).find(
-    (item) => item.instrument_code === c.instrument_code && item.board_code === c.board_code,
-  );
-}
-function branchAvailable(b: LaneBranch): SectorAdoptionItem[] {
-  const all = branchPoolItems(b.branch_id).filter(selectable);
-  const picks = shortlisted(b);
-  if (!picks.length) return all;
-  const pickCodes = new Set(picks.map((p) => p.instrument_code));
-  const preferred = all.filter((item) => pickCodes.has(item.instrument_code));
-  return preferred.length ? preferred : all;
-}
-function unavailableText(item?: SectorAdoptionItem): string {
-  if (item?.pooled) return "已入池";
-  if (!props.canWrite) return props.writeReason || "只读";
-  if (!item) return props.poolError || (props.pool ? "不可入池" : "核验中…");
-  return selectable(item) ? "" : item.reason || (item.remaining === 0 ? "额度已满" : "不可入池");
-}
-function ratioText(ratio: number, price: number, stop?: number) {
-  const distance = stop && price > stop ? ` · 距止损 ${(price - stop).toFixed(2)} 元` : "";
-  return `盈亏比 ${ratio.toFixed(2)}（未扣费）${distance}`;
-}
-function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
-  if (!item?.quote_at || item.latest_price == null) return "";
-  const stop = c.shortlist_item?.plan?.stop ?? c.entry?.stop_price;
-  const ratio =
-    item.risk_reward == null
-      ? item.risk_reward_note || "缺少计算依据"
-      : ratioText(item.risk_reward, item.latest_price, stop);
-  return `核验 ${quoteTime(item.quote_at).slice(5, 16)} · 最新价 ${item.latest_price.toFixed(2)} 元 · ${item.zone_position || "入场区间未记录"} · ${ratio}`;
-}
 </script>
 
 <template>
@@ -255,19 +201,12 @@ function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
         </span>
       </div>
       <div class="bar-controls">
-        <button v-if="liveCheck && published && !simulation" type="button" class="btn small" :disabled="checking || poolBusy" @click="emit('reprice')">重新核价</button>
         <div class="seg" role="group" aria-label="展示范围">
           <button type="button" :aria-pressed="!showInitial" @click="showInitial = false">只看精选</button>
           <button type="button" :aria-pressed="showInitial" @click="showInitial = true">含初选对照</button>
         </div>
       </div>
     </header>
-
-    <ul v-if="feedback.length" class="feedback-list" role="status">
-      <li v-for="res in feedback" :key="res.instrument_code" :class="{ bad: !res.ok }">
-        {{ res.instrument_code }} · {{ res.message }}
-      </li>
-    </ul>
 
     <nav class="mobile-tabs" aria-label="切换研究流派">
       <button
@@ -300,20 +239,6 @@ function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
             <span v-else class="tag" :class="b.status === 'failed' ? 'danger' : 'warn'">
               {{ STATUS_LABELS[b.status] ?? b.status }}
             </span>
-          </div>
-          <div v-if="published && b.completed && !simulation && b.candidates?.length" class="lane-actions">
-            <span v-if="branchPoolItems(b.branch_id).length" class="muted num">
-              {{ quotaLabel }}剩 {{ branchPoolItems(b.branch_id)[0]?.remaining }}
-            </span>
-            <button
-              type="button"
-              class="btn small"
-              data-testid="pool-batch"
-              :disabled="!canWrite || poolBusy || !branchAvailable(b).length"
-              @click="emit('adopt', b.branch_id)"
-            >
-              一键入池
-            </button>
           </div>
         </header>
 
@@ -416,32 +341,8 @@ function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
                     <div v-if="c.indicators?.length" class="ind-list num">
                       <span v-for="(m, idx) in c.indicators" :key="idx">{{ m.name }} {{ m.value ?? "—" }}{{ m.unit || "" }}</span>
                     </div>
-                    <p v-if="published && priceCheckText(c, poolItemFor(b.branch_id, c))" class="check-note num">
-                      {{ priceCheckText(c, poolItemFor(b.branch_id, c)) }}
-                    </p>
                   </div>
                 </details>
-
-                <div class="pick-op">
-                  <span v-if="!published || simulation" class="muted">仅供查阅</span>
-                  <span
-                    v-else-if="unavailableText(poolItemFor(b.branch_id, c))"
-                    class="muted op-note"
-                    :title="unavailableText(poolItemFor(b.branch_id, c))"
-                  >
-                    {{ poolItemFor(b.branch_id, c)?.pooled ? "已入池" : !canWrite ? "只读" : "不可入池" }}
-                  </span>
-                  <button
-                    v-else
-                    type="button"
-                    class="btn small"
-                    data-testid="pool-add"
-                    :disabled="poolBusy"
-                    @click="emit('adopt', b.branch_id, c)"
-                  >
-                    入池
-                  </button>
-                </div>
               </div>
             </section>
           </div>
@@ -483,15 +384,6 @@ function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
                     <p v-for="ce in c.counter_evidence" :key="ce">本派反证 · {{ namedText(ce) }}</p>
                   </div>
                 </details>
-                <div class="pick-op">
-                  <span v-if="!published || simulation" class="muted">仅供查阅</span>
-                  <span v-else-if="unavailableText(poolItemFor(b.branch_id, c))" class="muted">
-                    {{ unavailableText(poolItemFor(b.branch_id, c)) }}
-                  </span>
-                  <button v-else type="button" class="btn small" :disabled="poolBusy" @click="emit('adopt', b.branch_id, c)">
-                    入池
-                  </button>
-                </div>
               </div>
             </div>
           </details>
@@ -506,8 +398,6 @@ function priceCheckText(c: LaneCandidate, item?: SectorAdoptionItem): string {
         </template>
       </article>
     </div>
-
-    <p v-if="verification" class="muted verify-foot">{{ verification }}</p>
   </section>
 </template>
 

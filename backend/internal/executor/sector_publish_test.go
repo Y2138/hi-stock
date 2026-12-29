@@ -2,7 +2,6 @@ package executor
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -57,41 +56,32 @@ func TestFormalSectorAutoAdoption(t *testing.T) {
 
 	run := newRun(1)
 	populate(1, true)
-	// Intraday confirmation does not consume the daily auto quota. A preexisting
-	// source, even after invalidation, reuses its own receipt and stays inactive.
-	exec(`INSERT INTO workbench_pool_entry(pool,instrument_code,agent_id,entry_date,entry_origin,status,source_ref) VALUES
-		('attention','600099.SH',7,?,'intraday_confirmed','active','intraday'),
-		('attention','600001.SH',7,?,'postclose_auto','invalidated','sector:1:7:70:A:600001.SH')`, day, day)
-	// Failure after the entries were attempted must also roll those entries back.
+	// Failure during index insert must roll back sector_analysis_result as well.
 	exec(`CREATE TRIGGER reject_sector_index BEFORE INSERT ON analysis_run_index BEGIN SELECT RAISE(ABORT,'test rollback'); END`)
 	if _, err := publishSectorRun(ctx, store, run, nil); err == nil || !strings.Contains(err.Error(), "test rollback") {
 		t.Fatalf("expected projection error, got %v", err)
 	}
-	if n := count(`SELECT count(*) FROM workbench_pool_entry`); n != 2 || count(`SELECT count(*) FROM sector_analysis_result`) != 0 {
-		t.Fatalf("failed publish leaked entries or result: entries=%d", n)
+	if count(`SELECT count(*) FROM sector_analysis_result`) != 0 {
+		t.Fatalf("failed publish leaked result")
 	}
 	exec(`DROP TRIGGER reject_sector_index`)
 	if _, err := publishSectorRun(ctx, store, run, nil); err != nil {
 		t.Fatal(err)
 	}
-	var receiptsRaw, headline, artifacts string
-	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT r.pool_receipts_json,i.headline_json,j.artifacts FROM sector_analysis_result r JOIN analysis_run_index i USING(run_id) JOIN job_run j ON j.id=r.run_id WHERE r.run_id=1 AND i.formal=1 AND i.status='complete'`).Scan(&receiptsRaw, &headline, &artifacts); err != nil {
+	var headline, artifacts string
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT i.headline_json,j.artifacts FROM sector_analysis_result r JOIN analysis_run_index i USING(run_id) JOIN job_run j ON j.id=r.run_id WHERE r.run_id=1 AND i.formal=1 AND i.status='complete'`).Scan(&headline, &artifacts); err != nil {
 		t.Fatal(err)
 	}
-	var receipts []sectorPoolReceipt
-	if err := json.Unmarshal([]byte(receiptsRaw), &receipts); err != nil || len(receipts) != 5 || !receipts[0].Idempotent || !receipts[1].Dropped || !receipts[2].Pooled || receipts[3].Pooled || receipts[3].Reason == nil || !receipts[4].Pooled {
-		t.Fatalf("bad adoption decisions: %s %v", receiptsRaw, err)
+	if !strings.Contains(headline, `"formal":true`) || count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=1`) != 0 {
+		t.Fatalf("bad published summary or leaked pool entries: %s", headline)
 	}
-	if !strings.Contains(headline, `"pooled":{"added":2,"dropped":1,"idempotent":1,"rejected":1}`) || !strings.Contains(artifacts, `"pool_results":[`) || count(`SELECT count(*) FROM workbench_pool_entry WHERE source_ref='sector:1:7:70:A:600001.SH' AND status='invalidated'`) != 1 {
-		t.Fatalf("bad published summary/receipts: %s %s", headline, artifacts)
-	}
-	if _, err := publishSectorRun(ctx, store, run, nil); err != nil || count(`SELECT count(*) FROM workbench_pool_entry`) != 4 {
-		t.Fatalf("same-attempt publish duplicated entries: %v", err)
+	if _, err := publishSectorRun(ctx, store, run, nil); err != nil {
+		t.Fatalf("same-attempt publish failed: %v", err)
 	}
 	exec(`UPDATE job_run SET attempt_count=2,evidence_replay_only=1 WHERE id=1`)
 	run.Attempt, run.Replay = 2, true
-	if _, err := publishSectorRun(ctx, store, run, nil); err != nil || count(`SELECT count(*) FROM sector_analysis_result WHERE run_id=1 AND pool_receipts_json=?`, receiptsRaw) != 1 {
-		t.Fatalf("replay changed the original receipts: %v", err)
+	if _, err := publishSectorRun(ctx, store, run, nil); err != nil {
+		t.Fatalf("replay publish failed: %v", err)
 	}
 
 	for i, tc := range []struct{ name, update string }{
@@ -121,22 +111,7 @@ func TestFormalSectorAutoAdoption(t *testing.T) {
 		})
 	}
 
-	t.Run("value adoption shares daily quota", func(t *testing.T) {
-		r := newRun(40)
-		r.Agents = []sectorIdentity{{Branch: "agent:9", Agent: 9, Version: 90, Model: 9}}
-		exec(`INSERT INTO workbench_pool_entry(pool,instrument_code,agent_id,entry_date,entry_origin,status,source_ref) VALUES ('attention','600099.SH',9,?,'value_confirmed','active','value:9')`, day)
-		submit(r.ID, r.Agents[0], "sector_candidates", picks)
-		submit(r.ID, r.Agents[0], "sector_complete", `{}`)
-		if _, err := publishSectorRun(ctx, store, r, nil); err != nil {
-			t.Fatal(err)
-		}
-		if n := count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, r.ID); n != 1 {
-			t.Fatalf("expected one remaining automatic entry, got %d", n)
-		}
-	})
-
-	// Test with a clean daily quota. A changed receipt or missing decision must
-	// never fall through to the legacy all-candidates publication path.
+	// Legacy review runs still validate review integrity without writing pool entries.
 	for i, mode := range []string{"missing", "changed", "empty", "selected"} {
 		t.Run("review/"+mode, func(t *testing.T) {
 			id := int64(50 + i)
@@ -173,12 +148,8 @@ func TestFormalSectorAutoAdoption(t *testing.T) {
 			if (err != nil) != failed || count(`SELECT count(*) FROM analysis_run_index WHERE run_id=? AND formal=?`, id, !failed) != 1 {
 				t.Fatal(report, err)
 			}
-			want := 0
-			if mode == "selected" {
-				want = 2
-			}
-			if count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, id) != want || count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=? AND instrument_code<>'600002.SH'`, id) != 0 {
-				t.Fatal("unexpected pool selection", report)
+			if count(`SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, id) != 0 {
+				t.Fatal("retired pool received entries", report)
 			}
 			if !failed && count(`SELECT count(*) FROM job_run WHERE id=? AND json_extract(artifacts,'$[0].review.status')='complete' AND json_array_length(artifacts,'$[0].review.items')=4`, id) != 1 {
 				t.Fatal("incomplete persisted review")

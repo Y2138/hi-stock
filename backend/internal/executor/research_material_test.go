@@ -39,9 +39,4 @@ func TestSharedResearchNewsScopeAndTime(t *testing.T) {
 	if !e.AvailableAt.Equal(at.Add(time.Hour)) || !strings.Contains(marketJSONString(e.Payload), "公开资料") || strings.Contains(marketJSONString(e.Payload), "迟到") {
 		t.Fatal(e)
 	}
-	p := poolSource{Code: "600001.SH", ReviewerID: 991, ReviewerVersion: 991, Captured: at.Add(2 * time.Hour).Format(time.RFC3339)}
-	attachPoolResearch(ctx, s, "2026-12-21", &p)
-	if !strings.Contains(marketJSONString(p.Research), "公开资料") || len(p.Research) != 1 {
-		t.Fatal(p.Research)
-	}
 }

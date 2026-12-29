@@ -142,7 +142,7 @@ func TestBranchShortlistEndToEndAndPoolAdoption(t *testing.T) {
 		t.Fatalf("reloaded state mismatch: %+v err=%v", reloaded, err)
 	}
 
-	// Publish formal run and verify ONLY the 2 shortlisted stocks enter the attention pool.
+	// Publish formal run and verify shortlist artifacts are stored without writing to retired pool.
 	report, err := publishSectorRun(ctx, store, run, map[string]string{})
 	if err != nil {
 		t.Fatalf("publishSectorRun failed: %v", err)
@@ -150,20 +150,12 @@ func TestBranchShortlistEndToEndAndPoolAdoption(t *testing.T) {
 	if !strings.Contains(report, "本派精选 2 只（初选 5 只）") || !strings.Contains(report, "600001.SH") || !strings.Contains(report, "600003.SH") {
 		t.Fatalf("report missing shortlist summary: %s", report)
 	}
-	var pooledCodes []string
-	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT instrument_code FROM workbench_pool_entry WHERE source_run_id=? ORDER BY instrument_code`, run.ID)
-	if err != nil {
-		t.Fatal(err)
+	var poolCount int
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT count(*) FROM workbench_pool_entry WHERE source_run_id=?`, run.ID).Scan(&poolCount); err != nil || poolCount != 0 {
+		t.Fatalf("retired pool should stay untouched, got count=%d err=%v", poolCount, err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var code string
-		if err := rows.Scan(&code); err != nil {
-			t.Fatal(err)
-		}
-		pooledCodes = append(pooledCodes, code)
-	}
-	if strings.Join(pooledCodes, ",") != "600001.SH,600003.SH" {
-		t.Fatalf("expected only 2 shortlisted picks in pool, got %v", pooledCodes)
+	var headline string
+	if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT headline_json FROM analysis_run_index WHERE run_id=?`, run.ID).Scan(&headline); err != nil || !strings.Contains(headline, `"shortlist_mode":"branch"`) || !strings.Contains(headline, `"shortlisted":2`) {
+		t.Fatalf("headline missing branch shortlist counts: %s err=%v", headline, err)
 	}
 }

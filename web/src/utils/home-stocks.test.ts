@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dayQuotes, originalRatio, rankedReview, sectorStocks, stockRisk, type HomeSector } from './home-stocks';
+import { dayQuotes, originalRatio, priceZoneStatus, rankedReview, sectorStocks, shortBranchName, stockRisk, type HomeSector } from './home-stocks';
 
 const day = '2026-12-17';
 const code = '600001.SH';
@@ -26,6 +26,29 @@ describe('首页个股', () => {
     expect(sectorStocks({...report,review},day,'1').map(r=>r.code)).toEqual([code]);
     expect(sectorStocks(updated,'2026-12-18','1')).toEqual([]);
     expect(sectorStocks(updated,day,'9')).toEqual([]);
+  });
+  it('各派自对比精选模式只展示入围标的并按派内排名排序', () => {
+    const slReport: HomeSector = {
+      run: { run_id: '9', status: 'success', formal: true, target_date: '2026-12-16' },
+      for_date: day,
+      branches: [
+        {
+          branch_id: 'agent:4', agent_name: '趋势交易派', completed: true,
+          shortlist: { items: [item('600002.SH', 1), item('600001.SH', 2), item('600003.SH', 0)] },
+          candidates: [
+            { instrument_code: '600001.SH', name: '甲', shortlist_rank: 2, shortlist_item: { ...item('600001.SH', 2), plan: { entry_score: 68, low: 10, high: 11, stop: 9.5 } } },
+            { instrument_code: '600002.SH', name: '乙', shortlist_rank: 1, shortlist_item: { ...item('600002.SH', 1), plan: { entry_score: 74, low: 20, high: 21, stop: 19 } } },
+            { instrument_code: '600003.SH', name: '丙', shortlist_rank: 0, shortlist_item: item('600003.SH', 0) },
+          ],
+        },
+      ],
+    };
+    const rows = sectorStocks(slReport, day, '9');
+    expect(rows.map(r => r.code)).toEqual(['600002.SH', '600001.SH']);
+    expect(rows[0]?.views[0]?.branchShort).toBe('趋势');
+    expect(rows[0]?.views[0]?.plan?.low).toBe(20);
+    expect(shortBranchName('筹码短线派')).toBe('筹码');
+    expect(shortBranchName('热点接力派')).toBe('接力');
   });
   it('待复核、失败、全部未入选均不回退到全量候选',()=>{
     for (const status of ['failed','pending'] as const) {
@@ -66,5 +89,14 @@ describe('首页个股', () => {
     const entry = { stop_price: 10, target_price: 14, risk_reward: 3 };
     expect(originalRatio(entry)).toBe('');
     expect(originalRatio({ ...entry, target_evidence: '已确认前高' })).toBe('3.00');
+  });
+  it('确定性价格区间状态准确区分破止损、已入区间、越区不追与低于区间', () => {
+    const plan = { low: 57.2, high: 58.0, stop: 56.0 };
+    expect(priceZoneStatus({ ...quote, price: 56.0 }, plan)?.code).toBe('stop_hit');
+    expect(priceZoneStatus({ ...quote, price: 57.5 }, plan)?.code).toBe('in_zone');
+    expect(priceZoneStatus({ ...quote, price: 58.5 }, plan)?.code).toBe('above_zone');
+    expect(priceZoneStatus({ ...quote, price: 56.8 }, plan)?.code).toBe('below_zone');
+    expect(priceZoneStatus(undefined, plan)).toBeNull();
+    expect(priceZoneStatus({ ...quote, price: 57.5 }, { entry_score: 70 })).toBeNull();
   });
 });

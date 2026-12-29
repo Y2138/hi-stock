@@ -562,10 +562,6 @@ func TestAnalysisTimelineRunSnapshotAndTrigger(t *testing.T) {
 	if got := mapValue(t, triggered, "status"); got != "queued" {
 		t.Fatalf("trigger status = %v", got)
 	}
-	quota := h.get(t, "/api/workbench/analysis/runs/"+strconvFormat(runID)+"/adopt")
-	if got := mapValue(t, quota, "limit"); int(got.(float64)) != intradayAdoptLimit {
-		t.Fatalf("adopt limit = %v", got)
-	}
 
 	failedID, _, err := w.insertRun(ctx, insertRunInput{
 		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
@@ -635,82 +631,6 @@ func TestSectorDetailUsesLatestCumulativeCandidates(t *testing.T) {
 	_, picks := w.readAnalysisSectorBranches(ctx, run, true)
 	if len(picks) != 2 || picks[0]["submission_id"] != picks[1]["submission_id"] {
 		t.Fatalf("expected only latest cumulative receipt: %+v", picks)
-	}
-}
-
-func TestAnalysisIntradayAdoptCandidate(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	w := &Workbench{store: h.store}
-	today := beijingDate(time.Now())
-	runID, _, err := w.insertRun(ctx, insertRunInput{
-		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
-		TargetDate: today, TriggerKind: "manual", Status: "success",
-		SessionPhase: "intraday", ScopeKey: "global", PipelineProtocol: pipelineSchema,
-		SideEffectPolicy: "none", Formal: true,
-		RunSnapshot: map[string]any{
-			"schema": "run_snapshot.v1",
-			"agents": []any{map[string]any{
-				"branch_id": "agent:501", "agent_id": "501",
-				"agent_version_id": "501", "version_no": 1,
-			}},
-		},
-		Artifacts: []any{map[string]any{
-			"kind": branchArtifactKind, "business_key": "sector:adopt",
-			"slots": map[string]any{"501": map[string]any{
-				"agent_id": "501", "agent_version_id": "501",
-				"status": "success", "version_no": 1,
-			}},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("insert intraday run: %v", err)
-	}
-	res, err := h.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO analysis_snapshot
-		(run_id, domain, trade_date, for_date, session_phase, as_of, captured_at, complete,
-		 coverage_json, gaps_json, digest_sha256)
-		VALUES (?, 'sector', ?, ?, 'intraday', ?, ?, 1, '{}', '[]', 'adopt-digest')`,
-		runID, today, today, nowISO(time.Now()), nowISO(time.Now()))
-	if err != nil {
-		t.Fatalf("insert adopt snapshot: %v", err)
-	}
-	snapshotID, _ := res.LastInsertId()
-	if _, err := h.store.OLTP.Writer.ExecContext(ctx,
-		"UPDATE job_run SET snapshot_id = ? WHERE id = ?", snapshotID, runID); err != nil {
-		t.Fatalf("bind adopt snapshot: %v", err)
-	}
-	submissionContent := `{"candidates":[{"code":"600000.SH","board_code":"881001.SH","reason":"盘中确认","indicators":[{"name":"涨幅","value":"3.2","unit":"%"}],"entry":{"condition":"放量","invalidation":"跌破均线"},"evidence_refs":["market_bar:600000.SH:2025-01-02"]}]}` + strings.Repeat(" ", 5000)
-	storedContent, _, err := h.store.Blobs.MaybeOffload(submissionContent, storage.DefaultOffloadThreshold)
-	if err != nil {
-		t.Fatalf("offload adopt submission: %v", err)
-	}
-	submission, err := h.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO task_submission
-		(run_id, task_code, branch_id, stage, schema_version, version_no, agent_id,
-		 agent_version_id, content, received_at)
-		VALUES (?, 'workbench_sector_analysis', 'agent:501', 'sector_candidates', 'v1', 1, 501, 501, ?, ?)`,
-		runID, storedContent, nowISO(time.Now()))
-	if err != nil {
-		t.Fatalf("insert adopt submission: %v", err)
-	}
-	submissionID, _ := submission.LastInsertId()
-	body := map[string]any{
-		"action": "add_to_pool", "instrument_code": "600000.SH", "board_code": "881001.SH",
-		"branch_id": "agent:501", "submission_id": strconvFormat(submissionID),
-	}
-	adopted := h.post(t, "/api/workbench/analysis/runs/"+strconvFormat(runID)+"/adopt", body, http.StatusCreated)
-	if got := mapValue(t, adopted, "created"); got != true {
-		t.Fatalf("adopt created = %v", got)
-	}
-	if got := mapValue(t, adopted, "entry_id"); got == nil {
-		t.Fatal("adopt entry_id is nil")
-	}
-	again := h.post(t, "/api/workbench/analysis/runs/"+strconvFormat(runID)+"/adopt", body, http.StatusOK)
-	if got := mapValue(t, again, "created"); got != false {
-		t.Fatalf("second adopt created = %v", got)
-	}
-	quota := h.get(t, "/api/workbench/analysis/runs/"+strconvFormat(runID)+"/adopt")
-	if got := mapValue(t, quota, "used"); int(got.(float64)) != 1 {
-		t.Fatalf("adopt quota used = %v", got)
 	}
 }
 
@@ -804,98 +724,6 @@ func TestWatchLifecycleAndResearch(t *testing.T) {
 	}
 }
 
-func TestPoolLifecycleReviewAndConfirm(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	w := &Workbench{store: h.store}
-	if _, err := h.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO agent_version
-		(id, agent_id, version_no, tools, created_at) VALUES (201, 101, 1, '[]', ?)`,
-		nowISO(time.Now())); err != nil {
-		t.Fatalf("insert agent_version: %v", err)
-	}
-	sourceID, _, err := w.insertRun(ctx, insertRunInput{
-		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
-		TargetDate: "2025-01-02", TriggerKind: "manual", Status: "success",
-		Artifacts: []any{map[string]any{
-			"kind": branchArtifactKind, "business_key": "sector:pool-source",
-			"slots": map[string]any{"201": map[string]any{
-				"agent_id": "101", "agent_version_id": "201", "status": "success",
-				"output": map[string]any{"instruments": []any{map[string]any{"code": "600000.SH"}}},
-			}},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("insert source run: %v", err)
-	}
-	submissionContent := `{"candidates":[{"code":"600000.SH","board_code":"881001.SH","reason":"趋势确认","evidence_refs":["market_bar:600000.SH:2025-01-02"],"indicators":[{"name":"MA20","value":"10.5","unit":"元","observed_at":"2025-01-02","evidence_ref":"market_bar:600000.SH:2025-01-02"}],"entry":{"target_date":"2025-01-03","status":"待触发","price_zone":"10-11","condition":"站上均线","invalidation":"跌破支撑"}}]}` + strings.Repeat(" ", 5000)
-	storedContent, _, err := h.store.Blobs.MaybeOffload(submissionContent, storage.DefaultOffloadThreshold)
-	if err != nil {
-		t.Fatalf("offload pool submission: %v", err)
-	}
-	if _, err := h.store.OLTP.Writer.ExecContext(ctx, `INSERT INTO task_submission
-		(run_id, task_code, branch_id, stage, schema_version, version_no, content, received_at)
-		VALUES (?, 'workbench_sector_analysis', 'agent:101', 'sector_candidates', 'v1', 1, ?, ?)`,
-		sourceID, storedContent, nowISO(time.Now())); err != nil {
-		t.Fatalf("insert submission: %v", err)
-	}
-	added := h.post(t, "/api/workbench/pool/entries", map[string]any{
-		"instrument_code": "600000.SH", "agent_id": "101", "agent_version_id": "201",
-		"source_run_id": strconvFormat(sourceID), "board_code": "881001.SH",
-		"entry_date": "2025-01-02", "evidence": "趋势确认", "invalidation": "跌破支撑",
-	}, http.StatusCreated)
-	entryID := stringValue(t, mapValue(t, added, "id"))
-	page := h.get(t, "/api/workbench/pool?page=1&page_size=20")
-	items := arrayValue(t, mapValue(t, page, "items"))
-	if len(items) != 1 {
-		t.Fatalf("pool items = %d", len(items))
-	}
-	sources := arrayValue(t, mapValue(t, items[0], "sources"))
-	if len(sources) != 1 {
-		t.Fatalf("pool sources = %d", len(sources))
-	}
-	if got := mapValue(t, sources[0], "evidence_detail", "reason"); got != "趋势确认" {
-		t.Fatalf("evidence detail reason = %v", got)
-	}
-	review := h.post(t, "/api/workbench/pool/entries/"+entryID+"/review",
-		map[string]any{"date": "2025-01-02"}, http.StatusCreated)
-	reviewID := stringValue(t, mapValue(t, review, "run_id"))
-	if got := mapValue(t, review, "in_flight"); got != true {
-		t.Fatalf("entry review in_flight = %v", got)
-	}
-	view := h.get(t, "/api/workbench/pool/entries/"+entryID+"/reviews")
-	if got := mapValue(t, view, "action"); got != "in_flight" {
-		t.Fatalf("entry review action = %v", got)
-	}
-	handover := h.post(t, "/api/workbench/pool/entries/"+entryID+"/handover", nil, http.StatusOK)
-	if got := mapValue(t, handover, "review_owner"); got != "source_agent" {
-		t.Fatalf("handover review_owner = %v", got)
-	}
-	invalidated := h.post(t, "/api/workbench/pool/entries/"+entryID+"/invalidate",
-		map[string]any{"reason": "条件失效"}, http.StatusOK)
-	if got := mapValue(t, invalidated, "status"); got != "invalidated" {
-		t.Fatalf("invalidate status = %v", got)
-	}
-	removed := h.post(t, "/api/workbench/pool/instruments/000001.SZ/remove", nil, http.StatusNotFound)
-	_ = removed
-
-	run := h.post(t, "/api/workbench/pool/review", map[string]any{"date": "2025-01-02"}, http.StatusCreated)
-	poolRunID := stringValue(t, mapValue(t, run, "run_id"))
-	if poolRunID == "" {
-		t.Fatal("pool review run_id empty")
-	}
-	retry := h.post(t, "/api/workbench/pool/review/retry", map[string]any{
-		"run_id": poolRunID, "date": "2025-01-02",
-	}, http.StatusCreated)
-	if got := mapValue(t, retry, "run_id"); got != poolRunID {
-		t.Fatalf("pool retry run_id = %v", got)
-	}
-	confirmStatus, confirm, _ := h.do(t, http.MethodPost,
-		"/api/workbench/pool/entries/"+entryID+"/reviews/"+reviewID+"/confirm-invalidation", nil)
-	if confirmStatus != http.StatusConflict {
-		t.Fatalf("confirm queued suggestion = %d: %v", confirmStatus, confirm)
-	}
-}
-
 func TestSectorsRadarMembersAnalyzeAndRuns(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
@@ -977,10 +805,6 @@ func TestSectorsRadarMembersAnalyzeAndRuns(t *testing.T) {
 	runs := arrayValue(t, h.get(t, "/api/workbench/sectors/runs?date=2025-01-02"))
 	if len(runs) < 1 {
 		t.Fatalf("sector runs = %d", len(runs))
-	}
-	resume := h.post(t, "/api/workbench/sectors/runs/"+stringValue(t, mapValue(t, analyze, "run_id"))+"/resume-pool", nil, http.StatusOK)
-	if _, ok := resume.(map[string]any)["patched_slots"]; !ok {
-		t.Fatalf("resume-pool response = %#v", resume)
 	}
 }
 
@@ -1268,17 +1092,13 @@ func TestWorkbenchParityFixes(t *testing.T) {
 		t.Fatalf("scheduler.declared = %v, want off", got)
 	}
 
-	// 2. Empty sector_today returns structured unpublished object & pool_review includes counts:nil
+	// 2. Empty sector_today returns structured unpublished object
 	briefing := h.get(t, "/api/workbench/home/briefing?date=2025-01-02")
 	if got := mapValue(t, briefing, "sector_today", "status"); got != "unpublished" {
 		t.Fatalf("empty sector_today.status = %v, want unpublished", got)
 	}
 	if got := mapValue(t, briefing, "sector_today", "reason"); got != "no_run" {
 		t.Fatalf("empty sector_today.reason = %v, want no_run", got)
-	}
-	poolReview := mapValue(t, briefing, "daily_results", "pool_review").(map[string]any)
-	if counts, exists := poolReview["counts"]; !exists || counts != nil {
-		t.Fatalf("missing pool_review counts = (%v, %v), want (nil, true)", counts, exists)
 	}
 
 	// 3. sector_today deduplicates candidates by code and caps unique boards at 3

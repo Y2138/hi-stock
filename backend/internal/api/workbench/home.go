@@ -235,7 +235,6 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 	}
 	sectorToday, sectorErr := w.readHomeSectorToday(ctx, day)
 	recap, recapErr := w.readHomeRecap(ctx, day)
-	poolReview, poolErr := w.readHomePoolReview(ctx, day)
 	watchResearch, watchErr := w.readHomeWatchResearch(ctx, day)
 
 	sectorErrMsg := "今日关注板块读取失败，可稍后重试"
@@ -248,7 +247,6 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 		"news":           blockStateWithMessage(newsBias["as_of"] == nil, newsErr, "消息区读取失败，可稍后重试"),
 		"sector_today":   blockStateWithMessage(sectorToday == nil || sectorToday["branches_done"] == nil, sectorErr, sectorErrMsg),
 		"recap":          blockStateWithMessage(recap == nil || asString(recap["status"]) != "published", recapErr, "复盘读取失败，可稍后重试"),
-		"pool_review":    blockStateWithMessage(poolReview == nil || poolReview["counts"] == nil, poolErr, "关注池复核读取失败，可稍后重试"),
 		"watch_research": blockStateWithMessage(watchResearch == nil || watchResearch["reports"] == nil, watchErr, "自选研究读取失败，可稍后重试"),
 	}
 	return map[string]any{
@@ -265,13 +263,11 @@ func (w *Workbench) homeBriefing(_ http.ResponseWriter, r *http.Request) (any, e
 		"quick_entries": []map[string]string{
 			{"key": "expectation", "label": "大盘结论", "to": "/expectation", "hint": "按批次读结论与缺项 →"},
 			{"key": "sectors", "label": "板块分析", "to": "/sectors", "hint": "各派别结论与候选 →"},
-			{"key": "pool", "label": "关注池", "to": "/pool", "hint": "进入关注池 →"},
 			{"key": "news", "label": "市场消息", "to": "/news", "hint": "打开完整市场消息流 →"},
 		},
 		"sector_today": sectorToday,
 		"daily_results": map[string]any{
 			"recap":          recap,
-			"pool_review":    poolReview,
 			"watch_research": watchResearch,
 		},
 	}, nil
@@ -1433,74 +1429,6 @@ func (w *Workbench) readHomeRecap(ctx context.Context, day string) (map[string]a
 	missing["facts"] = nil
 	missing["gaps"] = nil
 	missing["summary"] = nil
-	return missing, nil
-}
-
-func (w *Workbench) readHomePoolReview(ctx context.Context, day string) (map[string]any, error) {
-	if closed, err := w.homeClosedDay(ctx, day); err != nil {
-		return nil, err
-	} else if closed {
-		base := homeClosedBase(day)
-		base["counts"] = nil
-		return base, nil
-	}
-	runs, err := w.loadRuns(ctx, "d.code = ? AND r.target_date = ? AND COALESCE(r.scope_key, '') = 'global'", "workbench_pool_review", day)
-	if err != nil {
-		return nil, err
-	}
-	for _, run := range runs {
-		for _, value := range run.Artifacts {
-			artifact := asMap(value)
-			if asString(artifact["kind"]) != poolReviewKind || asString(artifact["business_key"]) != "pool_review:"+day {
-				continue
-			}
-			entries := asMap(artifact["entries"])
-			counts := map[string]int{"total": 0, "success": 0, "failed": 0, "pending": 0, "skipped": 0, "invalidated": 0}
-			for _, entryValue := range entries {
-				entry := asMap(entryValue)
-				if entry == nil {
-					continue
-				}
-				counts["total"]++
-				switch asString(entry["state"]) {
-				case "success":
-					counts["success"]++
-					if asString(entry["verdict"]) == "invalidated" {
-						counts["invalidated"]++
-					}
-				case "failed":
-					counts["failed"]++
-				case "skipped":
-					counts["skipped"]++
-				default:
-					counts["pending"]++
-				}
-			}
-			status := "published"
-			message := fmt.Sprintf("全池复核完成：成功 %d（失效 %d）· 失败 %d · 待复核 %d。",
-				counts["success"], counts["invalidated"], counts["failed"], counts["pending"])
-			if counts["total"] == 0 {
-				status, message = "no_work", "本次全池复核没有需要处理的来源。"
-			} else if counts["failed"] == counts["total"] {
-				status, message = "failed", fmt.Sprintf("全部 %d 个来源复核失败，可到任务页重试。", counts["total"])
-			} else if counts["failed"] > 0 || counts["pending"] > 0 || counts["skipped"] > 0 {
-				status = "partial"
-				message = "复核未全部完成，未完成来源可到任务页重试。"
-			}
-			return map[string]any{
-				"status": status, "reason": nil, "message": message,
-				"target_date": day, "run_id": strconvFormat(run.ID),
-				"run_status": run.Status, "trigger_kind": run.TriggerKind,
-				"link":   fmt.Sprintf("/tasks?code=workbench_pool_review&run=%d", run.ID),
-				"counts": counts,
-			}, nil
-		}
-	}
-	missing := w.homeMissingDaily(ctx, day, "全池复核", "workbench_pool_review",
-		"今天还没有全池复核。",
-		"全池复核已结束，但没有留下逐来源的复核工件，不能据此说「无待复核」。",
-		"尚未产出逐来源结论。")
-	missing["counts"] = nil
 	return missing, nil
 }
 

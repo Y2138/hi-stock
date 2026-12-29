@@ -3,8 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { apiClient } from '../api/client';
 import type { InstanceInfo } from '../api/types';
-import { canAdopt, judgments, trackingRows, valueResearch, valueRows, valueRunMode, type ValueDetail, type ValuePlan, type ValueRun, type ValueSource } from '../api/value-research';
-import UiConfirmAction from '../components/forms/UiConfirmAction.vue';
+import { judgments, trackingRows, valueResearch, valueRows, valueRunMode, type ValueDetail, type ValuePlan, type ValueRun, type ValueSource } from '../api/value-research';
 import { clockText, isInFlight, runStatusText, runStatusTone, VALUE_RESEARCH } from '../utils/task-status';
 import UiSelect from '../components/forms/UiSelect.vue';
 import SideDrawer from '../components/SideDrawer.vue';
@@ -27,8 +26,6 @@ const branches = computed(() => detail.value?.artifacts ?? []);
 const tracking = computed(() => route.query.run_id === undefined && route.query.view !== 'run');
 const sources = ref<ValueSource[]>([]);
 const formal = ref(false);
-const adopting = ref('');
-const feedback = ref({ ref: '', message: '', failed: false });
 const trial = computed(() => detail.value?.trigger_kind === 'manual');
 const rowsFor = (key: string) => tracking.value ? trackingRows(sources.value, formal.value, key) : valueRows(branches.value, key);
 const rows = computed(() => rowsFor(preset.value));
@@ -79,7 +76,6 @@ async function refresh() {
   window.clearTimeout(timer);
   loading.value = true;
   selected.value = preset.value = error.value = listError.value = '';
-  feedback.value.ref = '';
   sources.value = [];
   detail.value = undefined;
   plan.value = undefined;
@@ -120,21 +116,6 @@ async function start(planned: boolean) {
   if (!result.ok) error.value = `试跑提交失败：${result.message}`;
   else await choose(String(result.data.run_id));
 }
-async function adopt(s: ValueSource) {
-  if (adopting.value || !canWrite.value || !canAdopt(s)) return;
-  const seq = request;
-  adopting.value = s.source_ref;
-  const result = await valueResearch.adopt(s);
-  const current = result.ok ? await valueResearch.sources() : undefined;
-  adopting.value = '';
-  if (seq !== request) return;
-  feedback.value = { ref: s.source_ref, failed: !result.ok, message: result.ok ? '已采纳' : result.message };
-  if (current?.ok) sources.value = current.data.sources ?? [];
-  else if (current) {
-    canWrite.value = false;
-    error.value = `已采纳，刷新失败：${current.message}`;
-  }
-}
 watch([tracking, () => route.query.run_id], refresh, { immediate: true });
 onBeforeUnmount(() => { request++; window.clearTimeout(timer); });
 </script>
@@ -149,7 +130,7 @@ onBeforeUnmount(() => { request++; window.clearTimeout(timer); });
           <RouterLink class="tab" :class="{active:!tracking}" to="/value?view=run">单次研究</RouterLink>
         </div>
         <div class="head-actions">
-          <button class="btn small" :disabled="loading || !!starting || !!adopting" @click="refresh">刷新记录</button>
+          <button class="btn small" :disabled="loading || !!starting" @click="refresh">刷新记录</button>
           <button v-if="active && !live" class="btn small" @click="choose(active.id)">查看在途 #{{ active.id }}</button>
           <template v-else>
             <button v-if="plan?.can_run" class="btn small primary" :disabled="loading || !!starting || !canWrite || live" @click="start(true)">{{ starting === 'planned' ? '提交中…' : '按今日计划试跑' }}</button>
@@ -171,7 +152,7 @@ onBeforeUnmount(() => { request++; window.clearTimeout(timer); });
         <RouterLink class="btn small" :to="{ path:'/tasks', query:{code:VALUE_RESEARCH,config:'1'} }">管理流派与排程</RouterLink>
       </div>
       <p v-if="plan?.note && (!plan.next_day || plan.state === 'unknown' || plan.state === 'idle')" class="hs-note">{{ plan.note }}</p>
-      <p class="hs-note"><template v-if="plan?.independent">定时任务启用后按到期流派执行，正式来源符合条件时可手动采纳。手动试跑不替代正式记录。</template>试跑只读，不入关注池。14:00 可按需查看，发现机会不代表当前可以买入。</p>
+      <p class="hs-note"><template v-if="plan?.independent">定时任务启用后按到期流派执行，手动试跑不替代正式记录。</template>试跑只读，14:00 可按需查看，发现机会不代表当前可以买入。</p>
       <p v-if="tracking" class="hs-note">仅核本地已收录资料，未提示不代表无事件。仅展示跟踪来源，旧版和已停止跟踪的记录可在单次研究按原号回看。</p>
       <p v-if="!loading && !canWrite" class="hs-note">当前只读或未取得运行权限，可刷新记录重试。</p>
       <div v-if="!tracking && options.length" class="head-actions history">
@@ -236,13 +217,11 @@ onBeforeUnmount(() => { request++; window.clearTimeout(timer); });
         </table>
       </section>
       <SideDrawer v-if="stock" :title="stock.name || '名称待核'" :subtitle="stock.code" @close="selected=''">
-        <template #meta>价值研究 · {{ tracking ? (formal ? '正式' : '试跑 · 只读') : detail && `${valueRunMode(detail)} #${detail.id} · 只读` }}
-          <RouterLink class="btn small" :to="{path:'/entry',query:{code:stock.code}}">买点检查</RouterLink>
-        </template>
+        <template #meta>价值研究 · {{ tracking ? (formal ? '正式' : '试跑 · 只读') : detail && `${valueRunMode(detail)} #${detail.id} · 只读` }}</template>
         <div class="hs-tiers">
           <section v-for="s in stock.sources" :key="'source_ref' in s ? s.source_ref : s.preset" class="hs-tier">
             <h3 class="hs-tier-title">{{ labels[s.preset] ?? s.preset }} <span v-if="'source_ref' in s && s.review_required" class="pill warn">需复核</span><span v-else class="pill" :class="tones[s.status]">{{ judgments[s.status] }}</span></h3>
-            <p v-if="'source_ref' in s && s.review_required" class="hs-body-text">{{ s.review_reasons?.join('；') || '请复核新资料' }}。原判断（{{ s.day }}）：{{ judgments[s.status] }}，复核前不可采纳。</p>
+            <p v-if="'source_ref' in s && s.review_required" class="hs-body-text">{{ s.review_reasons?.join('；') || '请复核新资料' }}。原判断（{{ s.day }}）：{{ judgments[s.status] }}。</p>
             <p v-if="'source_ref' in s && s.review_gap" class="hs-body-text"><span class="pill warn">复核事件未核实</span> {{ s.review_gap }}</p>
             <p v-if="s.watch_reason" class="hs-lead">{{ s.watch_reason }}</p>
             <p v-if="s.profit_comparison" class="hs-lead">{{ s.profit_comparison }}</p>
@@ -260,12 +239,7 @@ onBeforeUnmount(() => { request++; window.clearTimeout(timer); });
             <template v-if="'source_ref' in s">
               <div class="head-actions history">
                 <button class="btn small" @click="choose(s.run_id)">{{ s.day }} · 回看 #{{ s.run_id }}</button>
-                <span v-if="s.pooled" class="pill ok">已采纳</span>
-                <UiConfirmAction v-else-if="canAdopt(s)" label="加入关注池" :disabled="!canWrite || !!adopting"
-                  :title="`将${s.name}（${s.code}）加入关注池？`" :description="`${s.preset} · #${s.run_id}，今日剩余 ${s.remaining} 个新增名额。`" @confirm="adopt(s)" />
-                <span v-else-if="s.formal && !s.review_required" class="hs-note">{{ s.unavailable_reason || '暂不可采纳' }}</span>
               </div>
-              <p v-if="feedback.ref===s.source_ref && !s.pooled" :class="{'hs-danger':feedback.failed}" role="status">{{ feedback.message }}</p>
               <details v-if="s.history.length>1" class="overview">
                 <summary>此前判断 · {{ s.history.length-1 }} 次</summary>
                 <article v-for="h in s.history.slice(1)" :key="h.run_id">

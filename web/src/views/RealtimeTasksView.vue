@@ -142,7 +142,7 @@ watch(() => route.query.code, openRouteTask);
         </div>
       </div>
       <p class="muted small">
-        盘中大盘分析、盘中板块分析、关注池复核与自选研究复核不设定时排程，只在需要时手动触发；
+        盘中大盘分析、盘中板块分析与自选研究复核不设定时排程，只在需要时手动触发；
         与定时任务共用同一套 Agent 管线，按盘中口径取数。
         <span v-if="!canWrite">当前实例{{ instance?.write_reason ?? "不可写" }}，只能查看定义与运行记录。</span>
       </p>

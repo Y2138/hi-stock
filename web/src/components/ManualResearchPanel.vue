@@ -29,14 +29,13 @@ const disabled = computed(() => posting.value || !phase.value || !writable.value
 const historyOptions = computed(() => reports.value.map(row => ({value:row.run_id, label:`#${row.run_id} · ${row.day} ${phaseLabel(row.phase)} · ${statusLabel(row.status)}`})));
 const canRecheck = computed(() => report.value && ['success','complete','partial'].includes(report.value.status) &&
   phase.value === 'intraday' && report.value.day === clock.value.date && report.value.phase === 'intraday' &&
-  ['watch','pool'].includes(props.kind) && report.value.results?.some(r => r.code));
+  props.kind === 'watch' && report.value.results?.some(r => r.code));
 const hint = computed(() => {
   if (!phase.value) return '当前仅可回看，交易日 09:30 后可发起。';
   if (!writable.value) return permissionError.value || '当前实例不可发起研究。';
   if (props.disabled) return '当前没有可研究的对象。';
   if (phase.value === 'intraday' && clock.value.minutes >= 690 && clock.value.minutes < 780) return '午休需可核实的 11:30 行情。';
-  return props.kind === 'digest' ? '仅汇总同一时段的可用主题，不发送邮件。' :
-    props.kind === 'pool' ? '只提供复核建议，不更改关注状态。' : '仅生成研究报告，不覆盖正式版本。';
+  return props.kind === 'digest' ? '仅汇总同一时段的可用主题，不发送邮件。' : '仅生成研究报告，不覆盖正式版本。';
 });
 let tick: ReturnType<typeof setInterval>, poll: ReturnType<typeof setTimeout>, generation = 0;
 async function permission() {

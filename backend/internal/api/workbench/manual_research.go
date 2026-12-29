@@ -204,6 +204,21 @@ func (w *Workbench) manualPrices(_ http.ResponseWriter, r *http.Request) (any, e
 	}
 	return map[string]any{"items": items}, nil
 }
+
+func (w *Workbench) recheckStocks(ctx context.Context, codes []string, now time.Time) map[string]datasource.BarRecord {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client, err := datasource.NewHithinkClientFromStore(ctx, w.store)
+	if err != nil {
+		return nil
+	}
+	bars, err := client.FetchStockRecheck(ctx, codes, now)
+	if err != nil {
+		return nil
+	}
+	return bars
+}
+
 func (w *Workbench) manualRetry(_ http.ResponseWriter, r *http.Request) (int, any, error) {
 	if err := w.requireWrite(); err != nil {
 		return 0, nil, err

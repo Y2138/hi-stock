@@ -200,7 +200,7 @@ async function submitManual(): Promise<void> {
 
     <section v-if="job.code === VALUE_RESEARCH" class="drawer-section">
       <h3>手动试跑</h3>
-      <p class="muted small">定时执行生成正式研究。手动试跑只读，不替代正式记录，不入关注池。</p>
+      <p class="muted small">定时执行生成正式研究。手动试跑只读，不替代正式记录。</p>
       <div><RouterLink class="btn small" to="/value">前往价值研究</RouterLink></div>
     </section>
     <form v-else class="drawer-section" @submit.prevent="submitManual">

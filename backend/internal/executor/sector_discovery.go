@@ -2,13 +2,10 @@ package executor
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
-
-	"hi-stock/backend/internal/storage"
 )
 
 // Merge two retrieval orders before pagination so a pullback isn't buried on page ten.
@@ -77,45 +74,4 @@ func (b sectorIdentity) nextSessionResearch() string {
 		text += "涉及经营判断时，可对已展开代码调用 query_fundamentals 核实财报期、盈利质量或亏损风险，按需补查估值、公告和消息。不可核写明影响，不能把缺数当作无风险。"
 	}
 	return text
-}
-
-// Pool membership stays local; a model with board access must not receive the
-// user's private list. Surface all matching active codes in the local report.
-func (run *sectorRun) freezePoolPullbacks(ctx context.Context, store *storage.Store) error {
-	if run.Day != time.Now().In(marketTZ).Format(time.DateOnly) {
-		return nil
-	}
-	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT DISTINCT instrument_code FROM workbench_pool_entry WHERE pool='attention' AND status='active' AND entry_date<=? AND julianday(created_at)<=julianday(?) ORDER BY instrument_code`, run.Day, run.Cutoff.Format(time.RFC3339Nano))
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var code string
-		if err := rows.Scan(&code); err != nil {
-			return err
-		}
-		s := run.Daily.Stocks[code]
-		if s.radarRank() > 0 {
-			run.Daily.PoolPullbacks = append(run.Daily.PoolPullbacks, code)
-		}
-	}
-	return rows.Err()
-}
-
-func (run sectorRun) poolPullbackReport() string {
-	if run.Daily == nil || len(run.Daily.PoolPullbacks) == 0 {
-		return ""
-	}
-	var out strings.Builder
-	fmt.Fprintf(&out, "\n## 已关注的缩量回踩 · %s 盘中待核（非精选）\n", run.ForDate)
-	for _, code := range run.Daily.PoolPullbacks {
-		s := run.Daily.Stocks[code]
-		r := s.Radar
-		if r == nil {
-			continue
-		}
-		fmt.Fprintf(&out, "\n- %s %s：%s，收 %.2f，近三日均量/此前六日 %.2f 倍。观察前五日低 %.2f 附近回踩后能否收回 %.2f；放量破低未收回或跳空远离不追。", code, s.Name, r.Signal, s.Price, r.RecentRatio, r.Low, r.Reclaim)
-	}
-	return out.String() + "\n"
 }

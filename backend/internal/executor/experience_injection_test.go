@@ -219,18 +219,6 @@ func TestExperienceBlockInjectsDomainRules(t *testing.T) {
 	}
 }
 
-// TestPoolExperienceAnchorUsesFrozenBarDate keeps a replayed pool review from
-// recalling experiences distilled after the bars it judges.
-func TestPoolExperienceAnchorUsesFrozenBarDate(t *testing.T) {
-	anchor := poolExperienceAnchor(poolSource{Facts: []poolFact{{Date: "2026-01-02"}, {Date: "2026-01-05"}}})
-	if !anchor.Equal(time.Date(2026, 1, 2, 15, 0, 0, 0, marketTZ)) {
-		t.Fatalf("anchor = %s", anchor)
-	}
-	if empty := poolExperienceAnchor(poolSource{}); !empty.IsZero() {
-		t.Fatalf("empty anchor = %s", empty)
-	}
-}
-
 // Explicitly granted live sessions may include the read-only experience tool.
 func TestWatchToolsExposeExperienceSearch(t *testing.T) {
 	store := maintenanceTestStore(t)

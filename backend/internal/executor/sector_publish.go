@@ -12,21 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"hi-stock/backend/internal/api/workbench"
 	"hi-stock/backend/internal/scheduler"
 	"hi-stock/backend/internal/storage"
 )
-
-type sectorPoolReceipt struct {
-	Branch     string  `json:"branch_id"`
-	Code       string  `json:"code"`
-	Board      string  `json:"board_code"`
-	Pooled     bool    `json:"pooled"`
-	Idempotent bool    `json:"idempotent"`
-	EntryID    string  `json:"entry_id,omitempty"`
-	Reason     *string `json:"reason"`
-	Dropped    bool    `json:"dropped,omitempty"`
-}
 
 type sectorBranchResult struct {
 	Branch string `json:"branch_id"`
@@ -95,7 +83,6 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 	slots := map[string]any{}
 	versions := []string{}
 	failed := 0
-	var added []string
 	var reviewFailed bool
 	err := store.OLTP.WithTx(ctx, func(tx *sql.Tx) error {
 		var status, artifactsRaw, snapshotRaw string
@@ -246,64 +233,11 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 			}
 			body := report.String()
 			report.Reset()
-			report.WriteString(summary.String() + run.poolPullbackReport() + "\n\n" + body)
+			report.WriteString(summary.String() + "\n\n" + body)
 		}
-		var pooled map[string]int
-		var poolRejected []sectorPoolReceipt
-		var receiptJSON any
 		if failed != 0 {
 			formal = false
 			formalReason = "分支未全部完成：不是完整结论"
-		}
-		if formal {
-			pooled = map[string]int{"added": 0, "idempotent": 0, "rejected": 0, "dropped": 0}
-			receipts := []sectorPoolReceipt{}
-			for i, state := range states {
-				b := run.Agents[i]
-				picks := state.Candidates
-				var branchPlans map[string]sectorReviewItem
-				if selected != nil {
-					picks = slices.DeleteFunc(slices.Clone(picks), func(p sectorCandidate) bool { return selected[p.Code] == 0 })
-					slices.SortStableFunc(picks, func(a, b sectorCandidate) int { return selected[a.Code] - selected[b.Code] })
-				} else if state.Shortlist != nil {
-					ranks := map[string]int{}
-					branchPlans = map[string]sectorReviewItem{}
-					for _, item := range state.Shortlist.Items {
-						if item.Rank > 0 {
-							ranks[item.Code] = item.Rank
-							branchPlans[item.Code] = item
-						}
-					}
-					picks = slices.DeleteFunc(slices.Clone(picks), func(p sectorCandidate) bool { return ranks[p.Code] == 0 })
-					slices.SortStableFunc(picks, func(a, b sectorCandidate) int { return ranks[a.Code] - ranks[b.Code] })
-				}
-				items, err := adoptSectorBranch(ctx, store, tx, run, b, picks, branchPlans)
-				if err != nil {
-					return err
-				}
-				version := strconv.FormatInt(b.Version, 10)
-				slots[version].(map[string]any)["output"].(map[string]any)["pool_results"] = items
-				receipts = append(receipts, items...)
-				for _, item := range items {
-					switch {
-					case item.Dropped:
-						pooled["dropped"]++
-					case item.Idempotent:
-						pooled["idempotent"]++
-					case item.Pooled:
-						pooled["added"]++
-						added = append(added, item.Code)
-					default:
-						pooled["rejected"]++
-						if len(poolRejected) < 20 {
-							poolRejected = append(poolRejected, item)
-						}
-					}
-				}
-			}
-			fmt.Fprintf(&report, "\n\n关注池：新增 %d，复用原来源 %d，额度拒绝 %d，忽略 %d。\n", pooled["added"], pooled["idempotent"], pooled["rejected"], pooled["dropped"])
-			raw, _ := json.Marshal(receipts)
-			receiptJSON = string(raw)
 		}
 		gapsJSON, _ := json.Marshal(gaps)
 		if _, err := tx.ExecContext(ctx, `UPDATE job_run SET data_gaps=? WHERE id=?`, string(gapsJSON), run.ID); err != nil {
@@ -318,7 +252,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		}
 		// Exact legacy result contract; richer presentation goes in headline/artifacts.
 		branchJSON, _ := json.Marshal(map[string]any{"branches": branches, "submissions": count})
-		_, err := tx.ExecContext(ctx, `INSERT INTO sector_analysis_result(run_id,market_context_run_id,branches_json,pool_receipts_json,gaps_json,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET market_context_run_id=excluded.market_context_run_id,branches_json=excluded.branches_json,pool_receipts_json=excluded.pool_receipts_json,gaps_json=excluded.gaps_json`, run.ID, marketID, string(branchJSON), receiptJSON, string(gapsJSON), time.Now().UTC().Format(time.RFC3339Nano))
+		_, err := tx.ExecContext(ctx, `INSERT INTO sector_analysis_result(run_id,market_context_run_id,branches_json,pool_receipts_json,gaps_json,created_at) VALUES(?,?,?,NULL,?,?) ON CONFLICT(run_id) DO UPDATE SET market_context_run_id=excluded.market_context_run_id,branches_json=excluded.branches_json,pool_receipts_json=excluded.pool_receipts_json,gaps_json=excluded.gaps_json`, run.ID, marketID, string(branchJSON), string(gapsJSON), time.Now().UTC().Format(time.RFC3339Nano))
 		if err != nil {
 			return err
 		}
@@ -330,7 +264,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		if formal {
 			reason = nil
 		}
-		head := map[string]any{"branches": len(branches), "submissions": count, "formal": formal, "formal_ineligible_reason": reason, "pooled": pooled, "gaps": gaps}
+		head := map[string]any{"branches": len(branches), "submissions": count, "formal": formal, "formal_ineligible_reason": reason, "gaps": gaps}
 		if review != nil {
 			head["review_status"], head["shortlisted"] = review["status"], len(selected)
 		} else {
@@ -354,9 +288,6 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		if run.Market != nil {
 			head["market_context_run_id"] = marketID
 			head["market_summary"] = run.Market.Summary
-		}
-		if len(poolRejected) > 0 {
-			head["pool_rejected"] = poolRejected
 		}
 		headline, _ := json.Marshal(head)
 		_, err = tx.ExecContext(ctx, `INSERT INTO analysis_run_index(run_id,domain,sub_kind,target_date,for_date,analysis_at,session_phase,trigger_kind,scope_key,scope_label,formal,status,headline_json,published_at,data_mode) VALUES(?,'sector',?,?,?,?,?,?,?,'全市场',?,?,?,?,'tool_evidence') ON CONFLICT(run_id) DO UPDATE SET formal=excluded.formal,status=excluded.status,headline_json=excluded.headline_json`, run.ID, run.Phase, run.Day, run.ForDate, run.Anchor.Format(time.RFC3339Nano), run.Phase, run.Trigger, run.Scope, formal, outcome, string(headline), time.Now().UTC().Format(time.RFC3339Nano))
@@ -399,9 +330,6 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 	if failed == len(branches) {
 		return "", errors.New("SECTOR_NO_BRANCH_COMPLETED：没有分支拿到最终回执，不发布板块结果")
 	}
-	if len(added) > 0 && run.Day == time.Now().In(marketTZ).Format(time.DateOnly) {
-		RefreshAddedStocks(ctx, store, added)
-	}
 	if len(gaps) > 0 {
 		report.WriteString("\n\n## 数据缺项\n\n- " + strings.Join(gaps, "\n- ") + "\n")
 	}
@@ -409,57 +337,9 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		return report.String(), scheduler.PartialResult("板块分析部分分支未获得最终回执")
 	}
 	if reviewFailed {
-		return report.String(), scheduler.PartialResult("主 Agent 复核未完成，未自动入池。续跑只复核原候选。")
+		return report.String(), scheduler.PartialResult("主 Agent 复核未完成。续跑只复核原候选。")
 	}
 	return report.String(), nil
-}
-
-func adoptSectorBranch(ctx context.Context, store *storage.Store, tx *sql.Tx, run sectorRun, b sectorIdentity, candidates []sectorCandidate, branchPlans map[string]sectorReviewItem) ([]sectorPoolReceipt, error) {
-	receipts := []sectorPoolReceipt{}
-	seen := map[string]bool{}
-	for _, p := range candidates {
-		item := sectorPoolReceipt{Branch: b.Branch, Code: p.Code, Board: p.BoardCode}
-		var reason string
-		switch {
-		case strings.TrimSpace(p.Code) == "" || strings.TrimSpace(p.BoardCode) == "":
-			reason = "候选缺少标的或板块代码"
-		case seen[p.Code]:
-			reason = "同一分支重复标的，只保留一条"
-		}
-		if reason != "" {
-			item.Dropped, item.Reason = true, &reason
-		} else {
-			seen[p.Code] = true
-			evidence := []string{p.Reason}
-			for _, v := range p.Indicators {
-				value := v.Name + " " + v.Value
-				if v.Unit != nil && *v.Unit != "" {
-					value += " " + *v.Unit
-				}
-				evidence = append(evidence, value)
-			}
-			evidence = append(evidence, fmt.Sprintf("介入：%s｜条件 %s｜失效 %s", p.Entry.Status, p.Entry.Condition, p.Entry.Invalidation))
-			if run.Daily != nil && run.Daily.ResearchVersion != "" {
-				if sl, ok := branchPlans[p.Code]; ok && sl.Rank > 0 {
-					evidence = append(evidence, fmt.Sprintf("本派精选计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, sl.Reason, sl.Condition, sl.Risk))
-				} else if run.Review != nil {
-					for _, item := range run.Review.Items {
-						if item.Code == p.Code && item.Rank > 0 {
-							evidence = append(evidence, fmt.Sprintf("主审计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, item.Reason, item.Condition, item.Risk))
-						}
-					}
-				}
-			}
-			result, err := workbench.AddFormalSectorPoolEntry(ctx, store, tx, run.ID, b.Agent, b.Version,
-				run.Day, p.Code, p.BoardCode, strings.Join(evidence, "；"), p.Entry.Invalidation)
-			if err != nil {
-				return nil, err
-			}
-			item.Pooled, item.Idempotent, item.EntryID, item.Reason = result.ID != "", result.Idempotent, result.ID, result.RejectedReason
-		}
-		receipts = append(receipts, item)
-	}
-	return receipts, nil
 }
 
 func appendSectorEvidenceGaps(ctx context.Context, tx *sql.Tx, id int64, gaps *[]string) error {
