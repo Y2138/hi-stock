@@ -24,12 +24,12 @@ func TestJobsGroupFilterAndTaskGroups(t *testing.T) {
 			t.Fatalf("group %q is empty: %v", want, groups)
 		}
 	}
-	for _, code := range []string{"realtime_market_analysis", "realtime_sector_analysis", "workbench_pool_review", "workbench_watch_research", "workbench_experience_distill"} {
+	for _, code := range []string{"realtime_market_analysis", "realtime_sector_analysis", "workbench_pool_review", "workbench_watch_research"} {
 		if got := findByCode(t, all, code)["task_group"]; got != "realtime" {
 			t.Fatalf("%s task_group = %v, want realtime", code, got)
 		}
 	}
-	for code := range map[string]struct{}{"workbench_pool_review": {}, "workbench_watch_research": {}, "workbench_experience_distill": {}} {
+	for code := range map[string]struct{}{"workbench_pool_review": {}, "workbench_watch_research": {}} {
 		view := findByCode(t, all, code)
 		if cron, _ := view["cron"].(string); cron != "" {
 			t.Fatalf("%s still exposes a cron: %v", code, view["cron"])

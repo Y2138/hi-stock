@@ -60,6 +60,7 @@ var scheduledTasks = []scheduledTaskSpec{
 	{Code: "topic_daily_digest", Name: "主题研究每日汇总与邮件", Group: "agent", Category: "sector", JobType: "analysis", Cron: "0 21 * * 1-5", TradingDayOnly: true, HistoricalRun: true, Purpose: "汇总当日全部主题结论、较前日变化与缺项，落库并发送晚间决策邮件；Barrier 也会提前触发。"},
 	{Code: "ops_private_backup", Name: "私有备份", Group: "ops", Category: "ops", JobType: "worker", Cron: "30 2 * * *", Requires: []string{"export"}, Purpose: "导出完整私有备份并保留校验记录。"},
 	{Code: "workbench_memory_cleanup", Name: "记忆清理建议", Group: "ops", Category: "ops", JobType: "analysis", Cron: "40 18 * * 1-5", TradingDayOnly: true, Purpose: "只生成归档建议与复验提醒，不自动归档。"},
+	{Code: "workbench_experience_distill", Name: "经验提炼", Group: "agent", Category: "analysis", JobType: "analysis", Cron: "30 18 * * 5", TradingDayOnly: true, Purpose: "每周五盘后结合周线行情指标、近两周消息与已核验预测，提炼跨周普适经验提案进入待审核队列；也支持手动投喂观点提炼。"},
 }
 
 // realtimeTasks are manual-only tasks: no cron, triggered from the realtime page.
@@ -70,7 +71,6 @@ var realtimeTasks = []scheduledTaskSpec{
 	{Code: "realtime_sector_analysis", Name: "盘中板块分析", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "盘中按当前板块强弱筛选候选板块与个股。"},
 	{Code: "workbench_pool_review", Name: "系统关注池复核", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "按目标日行情逐来源复核当前关注。"},
 	{Code: "workbench_watch_research", Name: "自选研究复核", Group: "agent", Category: "sector", JobType: "analysis", Purpose: "按目标日行情逐标的复核自选研究结论。"},
-	{Code: "workbench_experience_distill", Name: "经验提炼", Group: "agent", Category: "analysis", JobType: "analysis", Purpose: "结合目标日真实行情反推投喂观点的判断逻辑，产出经验新增/合并/冲突/验证提案进入待审核队列。"},
 }
 
 // realtimeTaskByCode indexes the manual-only task catalog.

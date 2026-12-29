@@ -683,19 +683,18 @@ func TestEnsureJobDefinitionsSeedsExperienceDistill(t *testing.T) {
 		return
 	}
 	name, cron, jobType, config, enabled := read()
-	if name != "经验提炼" || cron != "" || jobType != "analysis" || enabled != 1 || !strings.Contains(config, `"realtime"`) {
+	if name != "经验提炼" || cron != "30 18 * * 5" || jobType != "analysis" || enabled != 1 || !strings.Contains(config, `"scheduled"`) {
 		t.Fatalf("seed = %q %q %q %q %d", name, cron, jobType, config, enabled)
 	}
-	// A pre-existing row (old库升级) keeps its name but must lose any cron: a
-	// realtime task must never fire unattended.
-	if _, err := store.OLTP.Exec(ctx, `UPDATE job_definition SET name='运维改名',cron='0 9 * * *',config='{"x":1}' WHERE code=?`, experienceDistillTask); err != nil {
+	// A pre-existing operator-edited scheduled row keeps its name, cron, and config.
+	if _, err := store.OLTP.Exec(ctx, `UPDATE job_definition SET name='运维改名',cron='0 9 * * 5',config='{"x":1}' WHERE code=?`, experienceDistillTask); err != nil {
 		t.Fatal(err)
 	}
 	if err := EnsureJobDefinitions(ctx, store, ExperienceDistillSeed()); err != nil {
 		t.Fatal(err)
 	}
 	name, cron, _, config, enabled = read()
-	if name != "运维改名" || cron != "" || config != `{"x":1}` || enabled != 1 {
+	if name != "运维改名" || cron != "0 9 * * 5" || config != `{"x":1}` || enabled != 1 {
 		t.Fatalf("upgrade overwrote operator edits: %q %q %q %d", name, cron, config, enabled)
 	}
 	var total int

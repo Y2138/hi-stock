@@ -20,12 +20,12 @@ type JobSeed struct {
 	Config                                     map[string]any
 }
 
-// ExperienceDistillSeed returns the 经验提炼 task definition seed.
+// ExperienceDistillSeed returns the 经验提炼 task definition seed (weekly Friday 18:30).
 func ExperienceDistillSeed() JobSeed {
 	return JobSeed{
 		Code: "workbench_experience_distill", Name: "经验提炼", JobType: "analysis",
-		Category: "analysis", TriggerMode: "realtime", Enabled: true,
-		Config: map[string]any{"trigger_mode": "realtime", "category": "analysis"},
+		Category: "analysis", TriggerMode: "scheduled", Enabled: true,
+		Config: map[string]any{"trigger_mode": "scheduled", "category": "analysis"},
 	}
 }
 
@@ -54,17 +54,35 @@ func EnsureJobDefinitions(ctx context.Context, store *storage.Store, seeds ...Jo
 			if seed.Enabled {
 				enabled = 1
 			}
-			// A realtime task must never own a cron: the scheduler would start
-			// firing it unattended.
+			cron := ""
+			tradingOnly := 0
+			if seed.Code == experienceDistillTask {
+				cron = "30 18 * * 5"
+				tradingOnly = 1
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO job_definition
 				   (code, name, cron, job_type, config, enabled, created_at, updated_at, trading_day_only, execution_scope)
-				 VALUES (?, ?, '', ?, ?, ?, ?, ?, 0, 'global')
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'global')
 				 ON CONFLICT(code) DO NOTHING`,
-				seed.Code, seed.Name, seed.JobType, config, enabled, now, now,
+				seed.Code, seed.Name, cron, seed.JobType, config, enabled, now, now, tradingOnly,
 			); err != nil {
 				return fmt.Errorf("seed job definition %s: %w", seed.Code, err)
 			}
 			if seed.TriggerMode != "realtime" && seed.TriggerMode != "" {
+				// Upgrade legacy realtime-marked scheduled definitions (e.g. workbench_experience_distill)
+				// to weekly Friday 18:30 without overwriting an operator-configured cron.
+				if seed.Code == experienceDistillTask {
+					if _, err := tx.ExecContext(ctx, `UPDATE job_definition
+						   SET updated_at = ?,
+						       config = ?,
+						       cron = CASE WHEN COALESCE(cron,'') = '' THEN '30 18 * * 5' ELSE cron END,
+						       trading_day_only = 1
+						 WHERE code = ? AND COALESCE(config,'') LIKE '%"realtime"%'`,
+						now, config, seed.Code,
+					); err != nil {
+						return fmt.Errorf("upgrade job definition %s: %w", seed.Code, err)
+					}
+				}
 				continue // Scheduled definitions keep their operator-controlled schedule.
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE job_definition
