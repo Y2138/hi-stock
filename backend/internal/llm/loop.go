@@ -72,6 +72,7 @@ type LoopOptions struct {
 	SubmissionComplete func() bool               // Optional completion predicate for multi-stage submissions.
 	PlanSubmission     func() (ToolSpec, string) // Next incomplete stage and its scoped prompt.
 	PlanResearchTools  []string                  // Optional registered non-submission tools co-exposed with the planned submission.
+	PlanSubmitSteps    int                       // Submission-only tail of a planned research stage (default one).
 	BeforeModel        func(context.Context) (release func(), err error)
 	Invoke             func(context.Context, RegisteredTool, json.RawMessage) (any, error)
 }
@@ -120,6 +121,8 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 
 	result := &LoopResult{}
 	var lastFeedback string
+	var lastRejection error
+	lastResearchStep := maxSteps - max(1, opts.PlanSubmitSteps)
 	resetPlanStage := true
 	consecutiveFail := map[string]int{}
 	tripped := map[string]bool{}
@@ -146,7 +149,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				messages = append(messages, Message{Role: "user", Content: prompt + lastFeedback})
 			}
 			resetPlanStage = false
-			researchAllowed = research && !resetPlanStage && step != maxSteps && required != ""
+			researchAllowed = research && step <= lastResearchStep && required != ""
 			if researchAllowed {
 				for _, tool := range tools {
 					research, allowed := planResearchTools[tool.Spec.Name]
@@ -155,11 +158,9 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 					}
 				}
 			}
-			if step == maxSteps {
-				turnSpecs = turnSpecs[:1]
-			} else if researchAllowed && maxSteps >= 5 && step == maxSteps-1 {
+			if researchAllowed && maxSteps >= 5 && step == lastResearchStep {
 				if _, hasDiscard := planResearchTools["discard_research"]; hasDiscard {
-					messages = append(messages, Message{Role: "user", Content: "倒数第 2 步：若本轮已有未复核的计算结果，请立即完成 verify_research 或调用 discard_research 舍弃，以免最后一步无法提交 " + required + "。"})
+					messages = append(messages, Message{Role: "user", Content: "最后一轮研究：停止新增计算，立即完成 verify_research 或调用 discard_research 舍弃未复核结果。之后只能提交 " + required + "。"})
 				}
 			}
 			if step > 2 {
@@ -311,6 +312,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				}
 				out = env
 				if tc.Name == required {
+					lastRejection = callErr
 					lastFeedback = "\n上一轮提交失败：" + callErr.Error() + "。请修正并直接提交。"
 				}
 			} else {
@@ -332,6 +334,7 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			}
 			messages = append(messages, Message{Role: "tool", ToolCallID: tc.ID, Content: string(payload)})
 			if callErr == nil && !resetPlanStage && opts.PlanSubmission != nil && tc.Name == required {
+				lastRejection = nil
 				resetPlanStage = true
 				break
 			}
@@ -339,6 +342,9 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 
 	}
 
+	if opts.PlanSubmitSteps > 1 && lastRejection != nil {
+		return result, fmt.Errorf("agent loop reached max steps (%d) without final answer; 最后一次提交失败：%w", maxSteps, lastRejection)
+	}
 	return result, fmt.Errorf("agent loop reached max steps (%d) without final answer", maxSteps)
 }
 

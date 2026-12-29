@@ -413,12 +413,14 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 			lookup := run.stockFirstTool(ctx, &opts)
 			var compute bool
 			discovery, compute = plannedResearch([]llm.RegisteredTool{submit}, []llm.RegisteredTool{lookup, run.peerTool()}, run.Cutoff, &opts)
-			opts.MaxSteps = 6
+			opts.MaxSteps = 10
+			opts.PlanSubmitSteps = 2
+			prompt += fmt.Sprintf("\n发现阶段最多%d轮，最后%d轮只允许提交板块和修正拒收项；证据足够立即提交。", opts.MaxSteps, opts.PlanSubmitSteps)
 			prompt += "\n可直接从板块出发，也可先用 discover_sector_stocks 找股并反查 board_codes，或用 read_sector_peers 在登记前比较同行、寻找反例。按 covered/member_count 说明覆盖，分页不代表全体；发现结果不能替代候选成分核验。"
 			prompt += "\n需要继续核实的股票，可在对应 boards 条目填 focus_codes（最多10只本板代码），在 reason 说明待核假设或反例。线索不是提名，不填也可研究。"
 			if compute {
 				lookup.Spec.Parameters["properties"].(map[string]any)["universe"] = map[string]any{"type": "boolean", "description": "单独传 true 只返回全部合格个股的计算表目录，不分页、不筛选。board_codes 用逗号分隔。"}
-				prompt += "\n" + nativeResearchPrompt + "\n横向计算可单独传 universe=true 获取全部授权且有合格行情的个股表句柄，每股一行，不代表全市场。按 volume_unit 区分单位。发现阶段最多6轮，留出复核或舍弃及板块提交轮次；句柄仅限当前阶段。"
+				prompt += "\n" + nativeResearchPrompt + "\n横向计算可单独传 universe=true 获取全部授权且有合格行情的个股表句柄，每股一行，不代表全市场。按 volume_unit 区分单位。研究结束前必须复核或舍弃计算；句柄仅限当前阶段。"
 			}
 		}
 		result, err := llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, branch.systemPrompt(), "", discovery, opts)

@@ -91,6 +91,44 @@ func TestPlanResearchToolsKeepStageHistory(t *testing.T) {
 	}
 }
 
+func TestPlanResearchReservesCorrection(t *testing.T) {
+	for _, repair := range []bool{true, false} {
+		turn, reads := 0, 0
+		read := RegisteredTool{Spec: ToolSpec{Name: "read"}, Handler: func(context.Context, json.RawMessage) (any, error) {
+			reads++
+			return "evidence", nil
+		}}
+		submit := RegisteredTool{Spec: ToolSpec{Name: "submit"}, Handler: func(context.Context, json.RawMessage) (any, error) {
+			if turn == 9 {
+				return nil, errors.New("SUBMISSION_REJECTED: bad board")
+			}
+			if !repair {
+				return nil, errors.New("SUBMISSION_REJECTED: bad ref")
+			}
+			return "accepted", nil
+		}}
+		meter := researchMeter(func(_ context.Context, _ *ModelConfig, msgs []Message, specs []ToolSpec, chat ChatOptions) (*ChatResponse, error) {
+			turn++
+			calls := []ToolCall{{ID: "r", Name: "read", Arguments: `{}`}}
+			if turn >= 9 {
+				if len(specs) != 1 || chat.ForceTool != "submit" {
+					t.Fatal(turn, specs, chat)
+				}
+				if turn == 10 && !strings.Contains(msgs[len(msgs)-1].Content, "bad board") {
+					t.Fatal("lost rejection")
+				}
+				calls = append(calls, ToolCall{ID: "s", Name: "submit", Arguments: `{}`})
+			}
+			return &ChatResponse{ToolCalls: calls}, nil
+		})
+		opts := LoopOptions{MaxSteps: 10, PlanSubmitSteps: 2, ForceRequiredTool: true, PlanResearchTools: []string{"read"}, PlanSubmission: func() (ToolSpec, string) { return submit.Spec, "boards" }}
+		result, err := RunAgentLoopWithOptions(WithMeter(t.Context(), meter, CallOwner{}), NewClient(0), &ModelConfig{BaseURL: "https://example.invalid"}, "", "", []RegisteredTool{read, submit}, opts)
+		if turn != 10 || reads != 8 || (repair && (err != nil || result.FinalText != `"accepted"`)) || (!repair && (err == nil || !strings.Contains(err.Error(), "bad ref"))) {
+			t.Fatal(turn, reads, result, err)
+		}
+	}
+}
+
 func TestPlanResearchToolsStopOnLastStep(t *testing.T) {
 	invoke := 0
 	research, submit := RegisteredTool{Spec: ToolSpec{Name: "read"}, Handler: func(context.Context, json.RawMessage) (any, error) { invoke++; return "read", nil }},
