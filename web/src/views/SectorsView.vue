@@ -14,7 +14,7 @@ import {
 import UiDatePicker from "../components/forms/UiDatePicker.vue";
 import AnalysisTimePoints from "../components/AnalysisTimePoints.vue";
 import SectorOverview from '../components/SectorOverview.vue';
-import SectorLimits from '../components/SectorLimits.vue';
+import SectorBranchLanes from '../components/SectorBranchLanes.vue';
 import SectorShortlist, {type SectorReview} from '../components/SectorShortlist.vue';
 import {referencePrice, type Pick as SectorPick} from '../utils/sector-overview';
 import { studyFor } from '../utils/market-report';
@@ -154,6 +154,7 @@ const verifyMarketAsOf = computed(() => {
 });
 /** 2.0 工具证据运行按候选查询入池资格，旧快照运行保留原核对流程。 */
 const isEvidence2 = computed(() => detail.value?.run.data_mode === "tool_evidence");
+const isBranchShortlistMode = computed(() => !detail.value?.review && (detail.value?.branches ?? []).some((b) => b.completed && Boolean(b.shortlist)));
 const simulation = computed(() => detail.value?.run.simulation === true);
 /** 旧协议结果：按服务端协议识别旧正文，不用“有没有快照”猜。 */
 const isLegacy = computed(() => Boolean(legacy.value) && !isEvidence2.value);
@@ -252,8 +253,12 @@ async function loadPool() {
   if (result.ok) pool.value = result.data;
   else poolError.value = result.message;
 }
-async function openPool(candidate?: Candidate) {
+async function openPool(candidate?: Candidate, targetBranchId?: string) {
   if (simulation.value || !published.value || checking.value || poolBusy.value || !canWrite.value) return;
+  if (targetBranchId && targetBranchId !== branchId.value) {
+    branchId.value = targetBranchId;
+    feedback.value = [];
+  }
   const seq = selectionSeq;
   const selectedBranch = branchId.value;
   poolBusy.value = true;
@@ -261,7 +266,17 @@ async function openPool(candidate?: Candidate) {
   poolBusy.value = false;
   if (seq !== selectionSeq || selectedBranch !== branchId.value || !pool.value) return;
   choices.value = candidate ? available.value.filter(item => item === poolItem(candidate)) : available.value;
-  checked.value = initialSelection(choices.value);
+  if (!candidate && branch.value?.shortlist) {
+    const shortlistCodes = new Set(
+      (branch.value.candidates ?? [])
+        .filter((c) => typeof c.shortlist_rank === "number" && c.shortlist_rank > 0)
+        .map((c) => c.instrument_code),
+    );
+    const preferred = choices.value.filter((item) => shortlistCodes.has(item.instrument_code));
+    checked.value = initialSelection(preferred.length ? preferred : choices.value);
+  } else {
+    checked.value = initialSelection(choices.value);
+  }
   poolOpen.value = choices.value.length > 0;
 }
 function toggleChoice(item: SectorAdoptionItem, check: boolean) {
@@ -632,7 +647,6 @@ onUnmounted(() => {
       <div class="card-head">
         <h1 class="page-title">机会发现</h1>
         <div class="head-actions">
-          <SectorLimits :can-write="canWrite" />
           <UiDatePicker :model-value="date" aria-label="分析日期" @update:model-value="(day) => { lockedRun = null; void router.replace({ query: { date: day } }).then(() => loadDate(day, { ignoreRouteRun: true })); }" />
           <button class="btn" type="button" @click="loadDate(date)">刷新</button>
         </div>
@@ -719,6 +733,29 @@ onUnmounted(() => {
         </section>
 
         <template v-else-if="detail">
+          <SectorBranchLanes
+            v-if="isBranchShortlistMode"
+            :branches="detail.branches"
+            :run-id="runId"
+            :applies="detail.for_date ?? ''"
+            :produced="detail.run.target_date"
+            :live="inProgress"
+            :published="published"
+            :simulation="simulation"
+            :can-write="canWrite"
+            :write-reason="writeReason"
+            :live-check="liveCheck"
+            :pool="pool"
+            :pool-error="poolError"
+            :checking="checking"
+            :pool-busy="poolBusy"
+            :verification="verification"
+            :quota-label="quotaLabel"
+            :feedback="feedback"
+            @reprice="loadPool"
+            @adopt="(targetBranch, candidate) => openPool(candidate, targetBranch)"
+          />
+          <template v-else>
           <SectorShortlist v-if="detail.review" :key="'review'+runId" :review="detail.review" :branches="detail.branches" :applies="detail.for_date??''" :run="runId" />
           <SectorOverview v-if="detail.branches.some(b=>b.completed)" :key="runId" :branches="detail.branches" :run="runId" :applies="detail.for_date??''" :produced="detail.run.target_date" :live="inProgress" @source="goToSource" />
           <button v-if="detail.review && published" class="btn small" type="button" :aria-expanded="expandedRun===runId" @click="expandedRun=expandedRun===runId?'':runId">{{expandedRun===runId?'收起各派原文 ↑':'查看各派原文与入池记录 ↓'}}</button>
@@ -841,23 +878,6 @@ onUnmounted(() => {
                   </tbody>
                 </table>
               </div>
-              <DialogRoot v-model:open="poolOpen">
-                <DialogPortal><DialogOverlay class="action-overlay" /><DialogContent class="action-panel">
-                  <DialogTitle>加入关注池 · {{ branchLabel(branch) }}</DialogTitle>
-                  <DialogDescription>{{ date }} 运行 #{{ runId }} · {{ quotaLabel }}剩余 {{ choices[0]?.remaining }} 只。{{ verification ? `${verification}，历史结论不代表当前行情。` : '' }}请核对标的后确认。</DialogDescription>
-                  <p v-if="intraday" class="stale-quote">{{ freshness.text }}。核价不更新原分析，加入关注池不代表当前适合入场。</p>
-                  <label v-for="item in choices" :key="`${item.board_code}:${item.instrument_code}`" class="choice">
-                    <UiCheckbox :model-value="checked.includes(item)" :disabled="!checked.includes(item) && !canSelect(checked, item)"
-                      :aria-label="item.instrument_code" @update:model-value="toggleChoice(item, $event)" />
-                    <span>{{ instrumentName(item.instrument_code, branch.candidates.find(c => c.instrument_code === item.instrument_code)?.name) }}
-                      <code>{{ item.instrument_code }}</code> · {{ boardLabel(item.board_code) }}{{ item.consumes_quota === false ? '（不占新增额度）' : '' }}
-                      <small v-if="priceCheck(item)" class="quote-check">{{ priceCheck(item) }}</small></span>
-                  </label>
-                  <p class="muted">{{ checked.length ? `已选：${checked.map(c => c.instrument_code).join('、')}` : '请选择要加入的标的，同一标的只选一个板块。' }}</p>
-                  <div class="form-actions"><DialogClose class="btn">取消</DialogClose>
-                    <button type="button" class="btn primary" data-testid="pool-confirm" :disabled="!canWrite || !checked.length || poolBusy" @click="submitPool">确认加入关注池</button></div>
-                </DialogContent></DialogPortal>
-              </DialogRoot>
             </div>
             <p v-else class="muted" data-testid="branch-empty">
               {{ branch.completed
@@ -870,6 +890,24 @@ onUnmounted(() => {
           </section>
 
           </div>
+          </template>
+          <DialogRoot v-if="branch" v-model:open="poolOpen">
+            <DialogPortal><DialogOverlay class="action-overlay" /><DialogContent class="action-panel">
+              <DialogTitle>加入关注池 · {{ branchLabel(branch) }}</DialogTitle>
+              <DialogDescription>{{ date }} 运行 #{{ runId }} · {{ quotaLabel }}剩余 {{ choices[0]?.remaining }} 只。{{ verification ? `${verification}，历史结论不代表当前行情。` : '' }}请核对标的后确认。</DialogDescription>
+              <p v-if="intraday" class="stale-quote">{{ freshness.text }}。核价不更新原分析，加入关注池不代表当前适合入场。</p>
+              <label v-for="item in choices" :key="`${item.board_code}:${item.instrument_code}`" class="choice">
+                <UiCheckbox :model-value="checked.includes(item)" :disabled="!checked.includes(item) && !canSelect(checked, item)"
+                  :aria-label="item.instrument_code" @update:model-value="toggleChoice(item, $event)" />
+                <span>{{ instrumentName(item.instrument_code, branch.candidates.find(c => c.instrument_code === item.instrument_code)?.name) }}
+                  <code>{{ item.instrument_code }}</code> · {{ boardLabel(item.board_code) }}{{ item.consumes_quota === false ? '（不占新增额度）' : '' }}
+                  <small v-if="priceCheck(item)" class="quote-check">{{ priceCheck(item) }}</small></span>
+              </label>
+              <p class="muted">{{ checked.length ? `已选：${checked.map(c => c.instrument_code).join('、')}` : '请选择要加入的标的，同一标的只选一个板块。' }}</p>
+              <div class="form-actions"><DialogClose class="btn">取消</DialogClose>
+                <button type="button" class="btn primary" data-testid="pool-confirm" :disabled="!canWrite || !checked.length || poolBusy" @click="submitPool">确认加入关注池</button></div>
+            </DialogContent></DialogPortal>
+          </DialogRoot>
           <p v-if="!invalidScope && (detail.run.status === 'partial' || detail.run.status === 'failed')" class="muted retry-bar" data-testid="retry-bar">
             <span v-if="detail.review?.status==='failed'">仅使用原候选重试主 Agent 复核，已完成派别不重跑，回放不会自动入池。</span>
             <span v-else-if="isEvidence2">可续跑未完成分支，只回放原证据、不重新取数；已成功分支的回执不变。</span>
