@@ -14,12 +14,15 @@ const props=defineProps<{branches:SectorSource[];run:string;applies:string;produ
 const emit=defineEmits<{source:[id:string]}>();
 const summary=computed(()=>summarizeSector(props.branches));
 const board=ref(''),allBoards=ref(false),allStocks=ref(false);
-const filter=ref<'all'|'shared'|'disputed'>('all');
+const filter=ref<'shortlisted'|'all'|'shared'|'disputed'>('all');
+watch(()=>[props.run,summary.value.hasShortlist],()=>{
+  filter.value=summary.value.hasShortlist?'shortlisted':'all';
+},{immediate:true});
 const selected=computed(()=>summary.value.boards.find(b=>b.code===board.value));
 const consensus=computed(()=>summary.value.stocks.filter(s=>s.branches.size>1));
 const disputed=computed(()=>summary.value.stocks.filter(s=>s.disputed));
 const matches=computed(()=>summary.value.stocks.filter(s=>(!selected.value||selected.value.stocks.has(s.code))&&
-  (filter.value==='all'||(filter.value==='shared'?s.branches.size>1:s.disputed))));
+  (filter.value==='all'||(filter.value==='shortlisted'?s.shortlistedBranches.size>0:filter.value==='shared'?s.branches.size>1:s.disputed))));
 const visible=computed(()=>allStocks.value||selected.value?matches.value:matches.value.slice(0,4));
 const quotes=ref(new Map<string,StockQuote>()), pulse=ref<Pulse|null>(null),busy=ref(false),failed=ref(false);
 const moves=computed(()=>new Map([...(pulse.value?.industries??[]),...(pulse.value?.concepts??[])].map(b=>[b.code,b.change_pct])));
@@ -75,7 +78,7 @@ function entry(v?:string|null){return v?namedText(v):'未记录'}
       <span v-if="readonlyPlan" class="meta num">{{produced}} 产出 · #{{run}} · 适用 {{applies}}</span>
       <button v-if="consensus.length" class="focus-list" @click="choose('');filter='shared';focusStocks()">多派关注　{{consensus.map(s=>s.name).join('、')}} ↓</button>
     </div>
-    <div class="numbers num"><span><b>{{summary.completed}}/{{branches.length}}</b> 派完成</span><span><b>{{summary.boards.length}}</b> 个方向</span><span><b>{{summary.stocks.length}}</b> 只候选</span><span><b>{{consensus.length}}</b> 只多派关注</span></div>
+    <div class="numbers num"><span><b>{{summary.completed}}/{{branches.length}}</b> 派完成</span><span><b>{{summary.boards.length}}</b> 个方向</span><span v-if="summary.hasShortlist"><b>{{summary.shortlisted}}</b> 只精选</span><span><b>{{summary.stocks.length}}</b> 只{{summary.hasShortlist?'初选':'候选'}}</span><span><b>{{consensus.length}}</b> 只多派关注</span></div>
   </header>
   <div class="hint"><span v-if="at">{{at}} {{quoteDay===applies?'适用日':'分析日'}}行情对照 · </span><span v-else-if="busy">正在核对行情 · </span><span v-else-if="applies && !live">暂无可核行情 · </span>按关注派别数排序，介入与失效条件保留各派原判断。<button v-if="failed" class="link" @click="read">行情读取失败，重试</button></div>
   <div class="layout">
@@ -96,24 +99,26 @@ function entry(v?:string|null){return v?namedText(v):'未记录'}
       <header><h3>{{selected?.name||'重点个股'}} <span class="meta">{{matches.length}} 只</span></h3>
         <button v-if="selected" class="link" @click="choose('')">清除筛选 ×</button>
         <div v-else class="switch" role="group" aria-label="候选范围">
-          <button :aria-pressed="filter==='all'" @click="filter='all'">全部</button>
+          <button v-if="summary.hasShortlist" :aria-pressed="filter==='shortlisted'" @click="filter='shortlisted'">各派精选 {{summary.shortlisted}}</button>
+          <button :aria-pressed="filter==='all'" @click="filter='all'">{{summary.hasShortlist?'全部初选':'全部'}}</button>
           <button :aria-pressed="filter==='shared'" @click="filter='shared'">多派关注</button>
           <button :aria-pressed="filter==='disputed'" @click="filter='disputed'">有分歧 {{disputed.length}}</button>
         </div>
       </header>
-      <div v-if="!matches.length" class="meta empty">{{selected?'该方向没有已提交的个股候选，可展开派别理由。':filter==='shared'?'本批暂无多派同时关注的个股。':filter==='disputed'?'没有同时记录提名和明确反对的股票。未提名不代表反对。':'本批暂无已提交的个股候选。'}}</div>
+      <div v-if="!matches.length" class="meta empty">{{selected?'该方向没有已提交的个股候选，可展开派别理由。':filter==='shortlisted'?'各派完成初选对比后，本次暂无精选标的，可切到「全部初选」查看淘汰依据。':filter==='shared'?'本批暂无多派同时关注的个股。':filter==='disputed'?'没有同时记录提名和明确反对的股票。未提名不代表反对。':'本批暂无已提交的个股候选。'}}</div>
       <article v-for="s in visible" :key="run+s.code+board" class="stock">
         <div class="line"><button class="name" @click="openMarketDrawer({code:s.code,name:s.name,kind:'stock'})">{{s.name}} <small>{{s.code}} ↗</small></button>
           <span :class="s.branches.size>1?'multiple':'meta'">{{s.branches.size}} / {{summary.completed}} 个已完成流派提名</span>
           <span v-if="quotes.get(s.code)" class="quote num"><small>{{quoteTime(quotes.get(s.code)?.as_of).slice(5,16)}}</small> {{quotes.get(s.code)?.price.toFixed(2)}} <b :class="tone(quotes.get(s.code)?.change_pct)">{{signedPct(quotes.get(s.code)?.change_pct)}}</b></span>
         </div>
         <div class="view" v-for="v in s.views" :key="v.id+v.board">
-          <div class="line"><button class="source" @click="emit('source',v.id)">{{v.name}} ↗</button><span class="meta">{{v.board}}</span><span class="meta" v-if="referencePrice(v.pick)">原价 {{referencePrice(v.pick)}}</span><b v-if="originalRatio(v.pick.entry)" class="rr">原盈亏比 {{originalRatio(v.pick.entry)}}（未扣费）</b></div>
-          <p class="rule"><b>介入</b><span>{{entry(v.pick.entry?.condition)}}</span></p>
-          <p class="rule risk"><b>失效</b><span>{{entry(v.pick.entry?.invalidation||v.pick.invalidation)}}</span></p>
+          <div class="line"><button class="source" @click="emit('source',v.id)">{{v.name}} ↗</button><span v-if="v.shortlistRank && v.shortlistRank>0" class="multiple num">本派精选 #{{v.shortlistRank}}</span><span v-else-if="v.shortlistRank===0" class="meta">初选未入选</span><span class="meta">{{v.board}}</span><span class="meta" v-if="referencePrice(v.pick)">原价 {{referencePrice(v.pick)}}</span><b v-if="originalRatio(v.pick.entry)" class="rr">原盈亏比 {{originalRatio(v.pick.entry)}}（未扣费）</b></div>
+          <p class="rule"><b>介入</b><span>{{entry(v.pick.shortlist_item?.condition||v.pick.entry?.condition)}}</span></p>
+          <p class="rule risk"><b>失效</b><span>{{entry(v.pick.shortlist_item?.risk||v.pick.entry?.invalidation||v.pick.invalidation)}}</span></p>
           <RecomputedFacts :label="v.name" :items="v.pick.recomputed" :impact="v.pick.case_impact"
             :study="studyFor(v.pick.study, s.code, '个股前复权日线')" />
           <details><summary>入选依据 · {{v.pick.counter_evidence?.length ? `本派反证 ${v.pick.counter_evidence.length} 条` : '本派未记录反证'}}</summary>
+            <p v-if="v.pick.shortlist_item?.reason">派内对比 · {{entry(v.pick.shortlist_item.reason)}}</p>
             <p v-if="v.pick.entry?.target_price && v.pick.entry.target_evidence">压力 {{v.pick.entry.target_price.toFixed(2)}} 元 · {{v.pick.entry.target_evidence}}</p>
             <p v-if="v.pick.entry?.stop_price">原止损 {{v.pick.entry.stop_price.toFixed(2)}} 元</p>
             <p>{{entry(v.pick.reason)}}</p><p v-for="c in v.pick.counter_evidence" :key="c">本派反证 · {{entry(c)}}</p>

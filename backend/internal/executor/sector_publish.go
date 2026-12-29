@@ -151,9 +151,40 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 				gaps = append(gaps, b.Branch+" 失败："+branch.Error)
 			} else {
 				picks := []map[string]any{}
+				shortlistByCode := map[string]sectorReviewItem{}
+				shortlistedCount := 0
+				if state.Shortlist != nil {
+					for _, item := range state.Shortlist.Items {
+						shortlistByCode[item.Code] = item
+						if item.Rank > 0 {
+							shortlistedCount++
+						}
+					}
+					branchTitle := b.Name
+					if branchTitle == "" {
+						branchTitle = b.Branch
+					}
+					fmt.Fprintf(&report, "\n### %s · 本派精选 %d 只（初选 %d 只）\n", branchTitle, shortlistedCount, len(state.Candidates))
+					for rank := 1; rank <= shortlistedCount; rank++ {
+						for _, v := range state.Shortlist.Items {
+							if v.Rank == rank {
+								fmt.Fprintf(&report, "\n%d. %s · %s\n   关注条件：%s\n   风险：%s\n", rank, v.Code, v.Reason, v.Condition, v.Risk)
+							}
+						}
+					}
+					if shortlistedCount < branchShortlistLimit && strings.TrimSpace(state.Shortlist.Shortfall) != "" {
+						fmt.Fprintf(&report, "\n未满 %d 只：%s\n", branchShortlistLimit, state.Shortlist.Shortfall)
+					}
+				}
 				for _, p := range state.Candidates {
-					fmt.Fprintf(&report, "\n- %s（%s）：%s。%s：%s；失效：%s。", p.Code, p.BoardCode, p.Reason, p.Entry.Status, p.Entry.Condition, p.Entry.Invalidation)
-					picks = append(picks, map[string]any{"code": p.Code, "sector_code": p.BoardCode, "reason": p.Reason, "evidence": p.Refs, "invalidation": p.Entry.Invalidation, "entry": p.Entry, "indicators": p.Indicators})
+					if state.Shortlist == nil {
+						fmt.Fprintf(&report, "\n- %s（%s）：%s。%s：%s；失效：%s。", p.Code, p.BoardCode, p.Reason, p.Entry.Status, p.Entry.Condition, p.Entry.Invalidation)
+					}
+					row := map[string]any{"code": p.Code, "sector_code": p.BoardCode, "reason": p.Reason, "evidence": p.Refs, "invalidation": p.Entry.Invalidation, "entry": p.Entry, "indicators": p.Indicators}
+					if sl, ok := shortlistByCode[p.Code]; ok {
+						row["shortlist_rank"] = sl.Rank
+					}
+					picks = append(picks, row)
 				}
 				if state.EmptyReason != nil {
 					fmt.Fprintf(&report, "\n无候选：%s\n", *state.EmptyReason)
@@ -163,6 +194,9 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 					selected = append(selected, map[string]any{"code": pick.BoardCode, "name": run.Boards[pick.BoardCode].Name, "reason": pick.Reason, "evidence": pick.Refs})
 				}
 				output = map[string]any{"date": run.Day, "for_date": run.ForDate, "sectors": selected, "instruments": picks, "pool_results": []any{}, "empty_reason": state.EmptyReason}
+				if state.Shortlist != nil {
+					output["shortlist"] = state.Shortlist
+				}
 			}
 			branches = append(branches, branch)
 			version := strconv.FormatInt(b.Version, 10)
@@ -227,11 +261,23 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 			for i, state := range states {
 				b := run.Agents[i]
 				picks := state.Candidates
+				var branchPlans map[string]sectorReviewItem
 				if selected != nil {
 					picks = slices.DeleteFunc(slices.Clone(picks), func(p sectorCandidate) bool { return selected[p.Code] == 0 })
 					slices.SortStableFunc(picks, func(a, b sectorCandidate) int { return selected[a.Code] - selected[b.Code] })
+				} else if state.Shortlist != nil {
+					ranks := map[string]int{}
+					branchPlans = map[string]sectorReviewItem{}
+					for _, item := range state.Shortlist.Items {
+						if item.Rank > 0 {
+							ranks[item.Code] = item.Rank
+							branchPlans[item.Code] = item
+						}
+					}
+					picks = slices.DeleteFunc(slices.Clone(picks), func(p sectorCandidate) bool { return ranks[p.Code] == 0 })
+					slices.SortStableFunc(picks, func(a, b sectorCandidate) int { return ranks[a.Code] - ranks[b.Code] })
 				}
-				items, err := adoptSectorBranch(ctx, store, tx, run, b, picks)
+				items, err := adoptSectorBranch(ctx, store, tx, run, b, picks, branchPlans)
 				if err != nil {
 					return err
 				}
@@ -287,6 +333,23 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		head := map[string]any{"branches": len(branches), "submissions": count, "formal": formal, "formal_ineligible_reason": reason, "pooled": pooled, "gaps": gaps}
 		if review != nil {
 			head["review_status"], head["shortlisted"] = review["status"], len(selected)
+		} else {
+			shortlistedCodes := map[string]bool{}
+			hasBranchShortlist := false
+			for _, st := range states {
+				if st.Shortlist != nil {
+					hasBranchShortlist = true
+					for _, item := range st.Shortlist.Items {
+						if item.Rank > 0 {
+							shortlistedCodes[item.Code] = true
+						}
+					}
+				}
+			}
+			if hasBranchShortlist {
+				head["shortlist_mode"] = "branch"
+				head["shortlisted"] = len(shortlistedCodes)
+			}
 		}
 		if run.Market != nil {
 			head["market_context_run_id"] = marketID
@@ -351,7 +414,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 	return report.String(), nil
 }
 
-func adoptSectorBranch(ctx context.Context, store *storage.Store, tx *sql.Tx, run sectorRun, b sectorIdentity, candidates []sectorCandidate) ([]sectorPoolReceipt, error) {
+func adoptSectorBranch(ctx context.Context, store *storage.Store, tx *sql.Tx, run sectorRun, b sectorIdentity, candidates []sectorCandidate, branchPlans map[string]sectorReviewItem) ([]sectorPoolReceipt, error) {
 	receipts := []sectorPoolReceipt{}
 	seen := map[string]bool{}
 	for _, p := range candidates {
@@ -376,10 +439,14 @@ func adoptSectorBranch(ctx context.Context, store *storage.Store, tx *sql.Tx, ru
 				evidence = append(evidence, value)
 			}
 			evidence = append(evidence, fmt.Sprintf("介入：%s｜条件 %s｜失效 %s", p.Entry.Status, p.Entry.Condition, p.Entry.Invalidation))
-			if run.Daily != nil && run.Daily.ResearchVersion != "" && run.Review != nil {
-				for _, item := range run.Review.Items {
-					if item.Code == p.Code && item.Rank > 0 {
-						evidence = append(evidence, fmt.Sprintf("主审计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, item.Reason, item.Condition, item.Risk))
+			if run.Daily != nil && run.Daily.ResearchVersion != "" {
+				if sl, ok := branchPlans[p.Code]; ok && sl.Rank > 0 {
+					evidence = append(evidence, fmt.Sprintf("本派精选计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, sl.Reason, sl.Condition, sl.Risk))
+				} else if run.Review != nil {
+					for _, item := range run.Review.Items {
+						if item.Code == p.Code && item.Rank > 0 {
+							evidence = append(evidence, fmt.Sprintf("主审计划（仅%s）：%s｜%s｜风险 %s", run.ForDate, item.Reason, item.Condition, item.Risk))
+						}
 					}
 				}
 			}

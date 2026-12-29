@@ -70,10 +70,16 @@ func TestPoolPreparationFromFrozenRun(t *testing.T) {
 		{"code":"600002.SH","rank":0,"condition":"放量确认","risk":"破位","plan":{"window":"早盘","low":10,"high":11}}
 	]}}]`)
 	exec(`INSERT INTO analysis_run_index(run_id,domain,sub_kind,target_date,for_date,analysis_at,session_phase,trigger_kind,scope_key,formal,status,headline_json,published_at,data_mode) VALUES (800,'sector','postclose','2027-01-08','2027-01-11','2027-01-08T15:30:00+08:00','postclose','manual','global',0,'complete','{}','2027-01-08T15:30:00+08:00','tool_evidence')`)
-	plans, err := PoolSectorPlans(ctx, h.store, []int64{800, 800, 801})
+	exec(`INSERT INTO job_run(id,job_id,status,target_date,artifacts) VALUES(802,781,'success','2027-01-08',?)`, `[{"kind":"agent_branches","slots":{"40":{"status":"success","output":{"shortlist":{"items":[{"code":"600003.SH","rank":1,"condition":"回踩MA20缩量企稳","risk":"跌破前低","plan":{"window":"早盘","low":20,"high":21,"stop":19,"setup":"pullback","entry_score":78}},{"code":"600004.SH","rank":0,"condition":"仅观察","risk":"追高","plan":{"window":"仅观察"}}],"shortfall":"只选1只"}}}}}]`)
+	exec(`INSERT INTO analysis_run_index(run_id,domain,sub_kind,target_date,for_date,analysis_at,session_phase,trigger_kind,scope_key,formal,status,headline_json,published_at,data_mode) VALUES (802,'sector','postclose','2027-01-08','2027-01-11','2027-01-08T15:30:00+08:00','postclose','manual','global',0,'complete','{}','2027-01-08T15:30:00+08:00','tool_evidence')`)
+	plans, err := PoolSectorPlans(ctx, h.store, []int64{800, 800, 801, 802})
 	p := plans[800]["600001.SH"]
 	if err != nil || len(plans[800]) != 1 || p["for_date"] != "2027-01-11" || p["price_zone"] != "10.00-11.00" || p["stop_price"] != float64(9) || p["setup"] != "pullback" {
 		t.Fatal(plans, err)
+	}
+	p2 := plans[802]["600003.SH"]
+	if len(plans[802]) != 1 || p2["price_zone"] != "20.00-21.00" || p2["stop_price"] != float64(19) || p2["setup"] != "pullback" {
+		t.Fatalf("branch shortlist plan missing: %+v", plans[802])
 	}
 	add := func(id int, ref string) {
 		exec(`INSERT INTO job_run(id,job_id,scope_key,trigger_kind,formal,side_effect_policy,session_phase,status,target_date,started_at,finished_at,artifacts) VALUES(?,780,'global','manual',0,'none','intraday','partial','2027-01-11','2027-01-11T10:30:00+08:00','2027-01-11T10:31:00+08:00',?)`, id, `[{"kind":"entry_check","phase":"intraday","day":"2027-01-11","code":"600001.SH","price":10,"quote_at":"2027-01-11T10:30:00+08:00","sources":[{"entry_id":"801","source_ref":"`+ref+`","plan_run_id":"800","eligible":true}]}]`)

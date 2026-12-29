@@ -60,9 +60,6 @@ func (run sectorRun) reviewLimit() int {
 }
 
 func validateSectorReview(review *sectorReview, states []sectorState, limit int) error {
-	if review == nil || review.Items == nil {
-		return errors.New("缺少逐股复核清单")
-	}
 	remaining := map[string]bool{}
 	for _, state := range states {
 		if !state.Completed {
@@ -70,6 +67,19 @@ func validateSectorReview(review *sectorReview, states []sectorState, limit int)
 		}
 		for _, c := range state.Candidates {
 			remaining[c.Code] = true
+		}
+	}
+	return validateSectorItems(review, remaining, limit)
+}
+
+func validateSectorItems(review *sectorReview, allowed map[string]bool, limit int) error {
+	if review == nil || review.Items == nil {
+		return errors.New("缺少逐股复核清单")
+	}
+	remaining := make(map[string]bool, len(allowed))
+	for code, ok := range allowed {
+		if ok {
+			remaining[code] = true
 		}
 	}
 	if len(review.Items) != len(remaining) {

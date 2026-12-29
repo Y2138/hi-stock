@@ -1071,11 +1071,16 @@ func (w *Workbench) readAnalysisSectorBranches(
 		var boards []map[string]any
 		var candidates []map[string]any
 		var submissionID, versionNo, emptyReason any
+		var shortlist map[string]any
 		var opinions []any
 		for _, submission := range submissions {
 			content := asMap(submission["content"])
 			if rows := asSlice(content["opinions"]); len(rows) > 0 {
 				opinions = rows
+			}
+			if submission["stage"] == "sector_shortlist" {
+				shortlist = content
+				continue
 			}
 			if submission["stage"] == "sector_complete" {
 				emptyReason = content["empty_reason"]
@@ -1132,27 +1137,63 @@ func (w *Workbench) readAnalysisSectorBranches(
 				status = "unpublished"
 			}
 			if !completed {
-				boards, candidates, emptyReason = nil, nil, nil
+				boards, candidates, emptyReason, shortlist = nil, nil, nil, nil
+			}
+		}
+		shortlistByCode := map[string]map[string]any{}
+		if shortlist != nil {
+			for _, rawItem := range asSlice(shortlist["items"]) {
+				item := asMap(rawItem)
+				if code := asString(item["code"]); code != "" {
+					shortlistByCode[code] = item
+				}
 			}
 		}
 		for _, board := range boards {
 			board["name"] = w.instrumentName(ctx, asString(board["board_code"]))
 		}
 		for _, candidate := range candidates {
-			candidate["name"] = w.instrumentName(ctx, asString(candidate["instrument_code"]))
+			code := asString(candidate["instrument_code"])
+			candidate["name"] = w.instrumentName(ctx, code)
 			candidate["branch_id"] = branchID
+			if item, ok := shortlistByCode[code]; ok {
+				candidate["shortlist_rank"] = asInt(item["rank"])
+				candidate["shortlist_item"] = item
+			}
 			allCandidates = append(allCandidates, candidate)
+		}
+		if len(shortlistByCode) > 0 && len(candidates) > 1 {
+			for i := 0; i < len(candidates); i++ {
+				for j := i + 1; j < len(candidates); j++ {
+					ri, rj := asInt(candidates[i]["shortlist_rank"]), asInt(candidates[j]["shortlist_rank"])
+					swap := false
+					switch {
+					case ri == 0 && rj > 0:
+						swap = true
+					case ri > 0 && rj > 0 && rj < ri:
+						swap = true
+					}
+					if swap {
+						candidates[i], candidates[j] = candidates[j], candidates[i]
+					}
+				}
+			}
 		}
 		if !completed || !published {
 			opinions = nil
+		}
+		var shortlistVal any
+		if shortlist != nil {
+			shortlistVal = shortlist
 		}
 		branches = append(branches, map[string]any{
 			"branch_id": branchID, "agent_id": asString(agent["agent_id"]),
 			"agent_name": nilIfEmpty(agentNames[asString(agent["agent_id"])]), "version_no": asInt(agent["version_no"]),
 			"status": status, "error": nil, "completed": completed,
 			"empty_reason": emptyReason, "read_only": evidenceOnly,
-			"opinions": defaultEmptySlice(opinions),
-			"boards":   defaultEmptySlice(boards), "candidates": defaultEmptySlice(candidates),
+			"shortlist": shortlistVal,
+			"opinions":  defaultEmptySlice(opinions),
+			"boards":    defaultEmptySlice(boards), "candidates": defaultEmptySlice(candidates),
 		})
 	}
 	if branches == nil {
@@ -1173,7 +1214,7 @@ func (w *Workbench) readTaskSubmissions(ctx context.Context, runID int64, agent 
 		// Match the frozen identity and receipt order used by executor.readSectorState.
 		query += ` AND task_code='workbench_sector_analysis' AND schema_version='v1'
 			AND agent_id=? AND agent_version_id=? AND model_id=?
-			AND stage IN ('sector_boards','sector_candidates','sector_complete') ORDER BY id`
+			AND stage IN ('sector_boards','sector_candidates','sector_shortlist','sector_complete') ORDER BY id`
 		args = append(args, asInt(agent["agent_id"]), asInt(agent["agent_version_id"]), asInt(agent["model_id"]))
 	} else {
 		query += ` ORDER BY version_no, id`

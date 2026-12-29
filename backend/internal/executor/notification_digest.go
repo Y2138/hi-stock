@@ -114,45 +114,89 @@ func sectorDigest(ctx context.Context, s *storage.Store, id int64) (string, erro
 			Status string             `json:"status"`
 			Items  []sectorReviewItem `json:"items"`
 		} `json:"review"`
+		Slots map[string]struct {
+			AgentID string `json:"agent_id"`
+			Status  string `json:"status"`
+			Output  *struct {
+				Shortlist *sectorReview `json:"shortlist"`
+			} `json:"output"`
+		} `json:"slots"`
 	}
 	if err := sectorDecode(s, raw, &artifacts); err != nil {
 		return "", err
 	}
+	formatItem := func(prefix string, item sectorReviewItem) string {
+		if strings.TrimSpace(item.Condition) == "" {
+			return ""
+		}
+		var name string
+		_ = s.OLTP.Reader.QueryRowContext(ctx, `SELECT name FROM market_instrument WHERE code=? AND kind='stock'`, item.Code).Scan(&name)
+		if name == "" {
+			name = item.Code
+		}
+		head := fmt.Sprintf("%s %s", prefix, name)
+		condition, risk := item.Condition, item.Risk
+		if p := item.Plan; p != nil {
+			if p.Low <= 0 || p.High < p.Low || p.EntryScore < 1 || p.EntryScore > 100 {
+				return ""
+			}
+			head += fmt.Sprintf("｜%s %.2f–%.2f 元 · 进场 %d/100", p.Window, p.Low, p.High, p.EntryScore)
+			if strings.HasPrefix(condition, "次日") {
+				if _, tail, ok := strings.Cut(condition, "；"); ok {
+					condition = tail
+				}
+			}
+			if p.Stop > 0 && p.Stop < p.Low {
+				risk = fmt.Sprintf("计划止损 %.2f 元", p.Stop)
+			}
+		}
+		if risk == "" {
+			return ""
+		}
+		return head + "\n" + digestLine(condition, 160) + "\n风险：" + digestLine(risk, 100)
+	}
 	for _, a := range artifacts {
-		if a.Kind != "agent_branches" || a.Review.Status != "complete" {
+		if a.Kind != "agent_branches" {
 			continue
 		}
 		var blocks []string
-		slices.SortStableFunc(a.Review.Items, func(a, b sectorReviewItem) int { return a.Rank - b.Rank })
-		for _, item := range a.Review.Items {
-			if item.Rank < 1 || item.Rank > 3 || strings.TrimSpace(item.Condition) == "" {
-				continue
-			}
-			var name string
-			_ = s.OLTP.Reader.QueryRowContext(ctx, `SELECT name FROM market_instrument WHERE code=? AND kind='stock'`, item.Code).Scan(&name)
-			if name == "" {
-				name = item.Code
-			}
-			head := fmt.Sprintf("%d. %s", item.Rank, name)
-			condition, risk := item.Condition, item.Risk
-			if p := item.Plan; p != nil {
-				if p.Low <= 0 || p.High < p.Low || p.EntryScore < 1 || p.EntryScore > 100 {
+		if a.Review.Status == "complete" {
+			slices.SortStableFunc(a.Review.Items, func(a, b sectorReviewItem) int { return a.Rank - b.Rank })
+			for _, item := range a.Review.Items {
+				if item.Rank < 1 || item.Rank > 3 {
 					continue
 				}
-				head += fmt.Sprintf("｜%s %.2f–%.2f 元 · 进场 %d/100", p.Window, p.Low, p.High, p.EntryScore)
-				if strings.HasPrefix(condition, "次日") {
-					if _, tail, ok := strings.Cut(condition, "；"); ok {
-						condition = tail
+				if block := formatItem(fmt.Sprintf("%d.", item.Rank), item); block != "" {
+					blocks = append(blocks, block)
+				}
+			}
+		} else if a.Review.Status == "" {
+			slotKeys := make([]string, 0, len(a.Slots))
+			for k := range a.Slots {
+				slotKeys = append(slotKeys, k)
+			}
+			slices.Sort(slotKeys)
+			for _, k := range slotKeys {
+				slot := a.Slots[k]
+				if slot.Status != "success" || slot.Output == nil || slot.Output.Shortlist == nil {
+					continue
+				}
+				var agentName string
+				_ = s.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(name,'') FROM agent WHERE id=?`, slot.AgentID).Scan(&agentName)
+				if agentName == "" {
+					agentName = "Agent #" + slot.AgentID
+				}
+				items := slices.Clone(slot.Output.Shortlist.Items)
+				slices.SortStableFunc(items, func(a, b sectorReviewItem) int { return a.Rank - b.Rank })
+				for _, item := range items {
+					if item.Rank < 1 || item.Rank > branchShortlistLimit {
+						continue
+					}
+					if block := formatItem(fmt.Sprintf("[%s #%d]", agentName, item.Rank), item); block != "" {
+						blocks = append(blocks, block)
 					}
 				}
-				if p.Stop > 0 && p.Stop < p.Low {
-					risk = fmt.Sprintf("计划止损 %.2f 元", p.Stop)
-				}
 			}
-			if risk == "" {
-				continue
-			}
-			blocks = append(blocks, head+"\n"+digestLine(condition, 160)+"\n风险："+digestLine(risk, 100))
 		}
 		if len(blocks) == 0 {
 			return "", nil

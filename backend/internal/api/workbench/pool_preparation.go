@@ -46,32 +46,73 @@ func PoolSectorPlans(ctx context.Context, s *storage.Store, runIDs []int64) (map
 		if err := json.Unmarshal([]byte(text), &artifacts); err != nil {
 			return nil, err
 		}
-		review := asMap(findArtifact(artifacts, branchArtifactKind)["review"])
-		if review["status"] != "complete" {
-			continue
-		}
+		artifact := findArtifact(artifacts, branchArtifactKind)
+		review := asMap(artifact["review"])
 		out[id] = map[string]map[string]any{}
-		for _, v := range asSlice(review["items"]) {
-			item := asMap(v)
-			p := asMap(item["plan"])
-			code := asString(item["code"])
-			lo, hi := asFloat(p["low"]), asFloat(p["high"])
-			if code == "" || asInt(item["rank"]) <= 0 || lo == nil || hi == nil || *lo <= 0 || *hi < *lo || strings.TrimSpace(asString(item["condition"])) == "" || strings.TrimSpace(asString(item["risk"])) == "" {
+		type rankedPlan struct {
+			rank  int64
+			score int64
+			plan  map[string]any
+		}
+		picked := map[string]rankedPlan{}
+		collect := func(items []any) {
+			for _, v := range items {
+				item := asMap(v)
+				p := asMap(item["plan"])
+				code := asString(item["code"])
+				rank := asInt(item["rank"])
+				lo, hi := asFloat(p["low"]), asFloat(p["high"])
+				if code == "" || rank <= 0 || lo == nil || hi == nil || *lo <= 0 || *hi < *lo || strings.TrimSpace(asString(item["condition"])) == "" || strings.TrimSpace(asString(item["risk"])) == "" {
+					continue
+				}
+				switch p["window"] {
+				case "早盘", "午后", "盘中":
+				default:
+					continue
+				}
+				plan := map[string]any{"kind": "sector_plan", "run_id": strconvFormat(id), "for_date": day, "window": p["window"], "price_zone": fmt.Sprintf("%.2f-%.2f", *lo, *hi), "condition": item["condition"], "invalidation": item["risk"], "reason": item["reason"]}
+				if p["setup"] == "pullback" || p["setup"] == "breakout" {
+					plan["setup"] = p["setup"]
+				}
+				if stop := asFloat(p["stop"]); stop != nil && *stop > 0 && *stop < *lo {
+					plan["stop_price"] = *stop
+				}
+				score := asInt(p["entry_score"])
+				if prev, ok := picked[code]; !ok || rank < prev.rank || (rank == prev.rank && score > prev.score) {
+					picked[code] = rankedPlan{rank: rank, score: score, plan: plan}
+				}
+			}
+		}
+		if len(review) > 0 {
+			if review["status"] != "complete" {
+				delete(out, id)
 				continue
 			}
-			switch p["window"] {
-			case "早盘", "午后", "盘中":
-			default:
-				continue
+			collect(asSlice(review["items"]))
+		} else {
+			slots := asMap(artifact["slots"])
+			keys := make([]string, 0, len(slots))
+			for k := range slots {
+				keys = append(keys, k)
 			}
-			plan := map[string]any{"kind": "sector_plan", "run_id": strconvFormat(id), "for_date": day, "window": p["window"], "price_zone": fmt.Sprintf("%.2f-%.2f", *lo, *hi), "condition": item["condition"], "invalidation": item["risk"], "reason": item["reason"]}
-			if p["setup"] == "pullback" || p["setup"] == "breakout" {
-				plan["setup"] = p["setup"]
+			for i := 0; i < len(keys); i++ {
+				for j := i + 1; j < len(keys); j++ {
+					if keys[j] < keys[i] {
+						keys[i], keys[j] = keys[j], keys[i]
+					}
+				}
 			}
-			if stop := asFloat(p["stop"]); stop != nil && *stop > 0 && *stop < *lo {
-				plan["stop_price"] = *stop
+			for _, k := range keys {
+				slot := asMap(slots[k])
+				if asString(slot["status"]) != "success" {
+					continue
+				}
+				sl := asMap(asMap(slot["output"])["shortlist"])
+				collect(asSlice(sl["items"]))
 			}
-			out[id][code] = plan
+		}
+		for code, entry := range picked {
+			out[id][code] = entry.plan
 		}
 	}
 	return out, rows.Err()

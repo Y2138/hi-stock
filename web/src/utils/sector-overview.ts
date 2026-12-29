@@ -1,7 +1,17 @@
+export interface BranchShortlistItem {
+  code:string; rank:number; reason:string; risk:string; condition:string;
+  plan?:{quality?:number; entry_score?:number; comparison?:string; window?:string; low?:number; high?:number; stop?:number; setup?:string};
+}
+export interface BranchShortlist {
+  items: BranchShortlistItem[];
+  shortfall?: string;
+}
 export interface Pick {
   study?: import('./market-report').StudyNote | null;
   case_impact?: import('./market-report').CaseImpact | null;
   recomputed?:string[];
+  shortlist_rank?: number | null;
+  shortlist_item?: BranchShortlistItem | null;
   instrument_code:string; name:string|null; board_code:string|null; reason:string|null;
   counter_evidence:string[]; invalidation:string|null;
   indicators:{name?:string; value?:unknown; unit?:string|null}[];
@@ -12,17 +22,19 @@ export interface SectorOpinion {
 }
 export interface SectorSource {
   opinions?: SectorOpinion[];
+  shortlist?: BranchShortlist | null;
   branch_id:string; agent_name:string|null;agent_id:string;completed:boolean;
   boards:{board_code:string;name:string|null;reason:string}[]; candidates:Pick[];
 }
 interface Source { id:string; name:string }
 interface Direction { code:string;name:string;views:Map<string,Source & {reason:string}>; stocks:Set<string> }
-interface Stock {code:string;name:string;views:(Source & {pick:Pick;board:string})[];branches:Set<string>;opinions:Map<string, Source & SectorOpinion>;disputed:boolean}
+interface Stock {code:string;name:string;views:(Source & {pick:Pick;board:string;shortlistRank:number|null})[];branches:Set<string>;shortlistedBranches:Set<string>;opinions:Map<string, Source & SectorOpinion>;disputed:boolean}
 
 // The same company may be selected for different boards with different entry conditions.
 export function summarizeSector(branches:SectorSource[]) {
   const directions=new Map<string,Direction>(), stocks=new Map<string,Stock>();
   const done=branches.filter(b=>b.completed);
+  const hasShortlist=done.some(b=>Boolean(b.shortlist));
   for(const b of done){
     const source={id:b.branch_id,name:b.agent_name||`Agent #${b.agent_id}`};
     for(const board of b.boards??[]){
@@ -36,9 +48,11 @@ export function summarizeSector(branches:SectorSource[]) {
       const code=pick.instrument_code;
       if(!code)continue;
       const board=directions.get(pick.board_code??'');
-      const row:Stock=stocks.get(code)??{code,name:pick.name||code,views:[],branches:new Set(),opinions:new Map(),disputed:false};
+      const row:Stock=stocks.get(code)??{code,name:pick.name||code,views:[],branches:new Set(),shortlistedBranches:new Set(),opinions:new Map(),disputed:false};
+      const rank=typeof pick.shortlist_rank==='number'?pick.shortlist_rank:null;
       row.branches.add(source.id);
-      row.views.push({...source,pick,board:board?.name||pick.board_code||'板块未记录'});
+      if(rank && rank>0) row.shortlistedBranches.add(source.id);
+      row.views.push({...source,pick,board:board?.name||pick.board_code||'板块未记录',shortlistRank:rank});
       board?.stocks.add(code);
       stocks.set(code,row);
     }
@@ -53,10 +67,13 @@ export function summarizeSector(branches:SectorSource[]) {
       if (opinion.decision === 'oppose') stock.disputed = true;
     }
   }
+  const stockList=[...stocks.values()].sort((a,b)=>b.shortlistedBranches.size-a.shortlistedBranches.size||b.branches.size-a.branches.size);
   return {
     completed:done.length,
+    hasShortlist,
+    shortlisted:stockList.filter(s=>s.shortlistedBranches.size>0).length,
     boards:[...directions.values()].sort((a,b)=>b.views.size-a.views.size||b.stocks.size-a.stocks.size),
-    stocks:[...stocks.values()].sort((a,b)=>b.branches.size-a.branches.size),
+    stocks:stockList,
   };
 }
 export function referencePrice(p:Pick){

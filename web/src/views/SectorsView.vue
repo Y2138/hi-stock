@@ -51,6 +51,7 @@ interface Candidate extends SectorPick {
 interface SectorBoard { board_code: string; name: string | null; reason: string; evidence_refs: string[] }
 interface BranchView {
   opinions?: import('../utils/sector-overview').SectorOpinion[];
+  shortlist?: import('../utils/sector-overview').BranchShortlist | null;
   branch_id: string; agent_id: string; agent_name: string | null; version_no: number;
   status: string; error: string | null; completed: boolean; empty_reason: string | null;
   boards: SectorBoard[]; candidates: Candidate[];
@@ -728,7 +729,8 @@ onUnmounted(() => {
               :class="{ primary: b.branch_id === branchId }" :aria-pressed="b.branch_id === branchId"
               data-testid="branch-tab" @click="selectBranch(b.branch_id)">
               <span>{{ branchLabel(b) }}</span>
-              <span v-if="b.status === 'success'" class="tab-count">{{ b.candidates?.length ?? 0 }} 只</span>
+              <span v-if="b.status === 'success' && b.shortlist" class="tab-count num">精选 {{ (b.shortlist.items ?? []).filter(i => i.rank > 0).length }}/{{ b.candidates?.length ?? 0 }}</span>
+              <span v-else-if="b.status === 'success'" class="tab-count">{{ b.candidates?.length ?? 0 }} 只</span>
               <span v-else class="pill" :class="b.status === 'failed' ? 'bad' : 'warn'">{{ statusLabels[b.status] ?? b.status }}</span>
             </button>
           </div>
@@ -765,6 +767,9 @@ onUnmounted(() => {
                 {{ opinion.decision === 'oppose' ? '反对当前介入' : '证据不足' }}：{{ namedText(opinion.reason) }}
               </p>
             </details>
+            <p v-if="branch.completed && branch.shortlist" class="muted">
+              本派自对比精选 {{ (branch.shortlist.items ?? []).filter(i => i.rank > 0).length }} 只（初选 {{ branch.candidates?.length ?? 0 }} 只）<template v-if="branch.shortlist.shortfall"> · {{ namedText(branch.shortlist.shortfall) }}</template>
+            </p>
             <div v-if="branch.candidates?.length" class="table-wrap">
               <div v-if="isEvidence2 && published && branch.completed && !simulation" class="pool-actions form-actions">
                 <button v-if="liveCheck" class="btn small" type="button" data-testid="reprice" :disabled="checking || poolBusy" @click="loadPool">重新核价</button>
@@ -796,6 +801,8 @@ onUnmounted(() => {
                   <tbody>
                     <tr v-for="candidate in branch.candidates" :key="`${candidate.board_code}:${candidate.instrument_code}`" data-testid="candidate-row">
                       <td class="col-stock">
+                        <span v-if="candidate.shortlist_rank && candidate.shortlist_rank > 0" class="pill ok num">精选 #{{ candidate.shortlist_rank }}</span>
+                        <span v-else-if="candidate.shortlist_rank === 0" class="pill">初选未入选</span>
                         <button type="button" class="link-code" @click="open(candidate.instrument_code, candidate.name, 'stock')">
                           {{ instrumentName(candidate.instrument_code, candidate.name) }}
                         </button>
@@ -803,8 +810,9 @@ onUnmounted(() => {
                         <small v-if="referencePrice(candidate)" class="num">原价 {{referencePrice(candidate)}} 元</small>
                       </td>
                       <td class="col-board" data-label="板块">{{ boardLabel(candidate.board_code) }}</td>
-                      <td class="col-reason" data-label="介入条件"><strong>{{namedText(candidate.entry?.condition||'未记录介入条件')}}</strong>
-                        <details :key="runId+branch.branch_id+candidate.instrument_code" class="logic"><summary>入选理由、反证和指标</summary>
+                      <td class="col-reason" data-label="介入条件"><strong>{{namedText(candidate.shortlist_item?.condition || candidate.entry?.condition || '未记录介入条件')}}</strong>
+                        <p v-if="candidate.shortlist_item?.reason" class="inline-hint">{{ namedText(candidate.shortlist_item.reason) }}</p>
+                        <details :key="runId+branch.branch_id+candidate.instrument_code" class="logic"><summary>初选理由、反证和指标</summary>
                           <p>{{namedText(candidate.reason||'未记录理由')}}</p>
                           <RecomputedFacts :label="branch.agent_name || candidate.instrument_code" :items="candidate.recomputed" :impact="candidate.case_impact"
                             :study="studyFor(candidate.study, candidate.instrument_code, '个股前复权日线')" />
@@ -819,7 +827,7 @@ onUnmounted(() => {
                         </small>
                         <small v-if="published && priceCheck(poolItem(candidate))" class="quote-check">{{ priceCheck(poolItem(candidate)) }}</small>
                       </td>
-                      <td class="col-inv" data-label="失效条件">{{ namedText(candidate.entry?.invalidation || candidate.invalidation || '未记录') }}<p v-if="candidate.entry?.invalidation && candidate.invalidation && candidate.entry.invalidation!==candidate.invalidation">{{namedText(candidate.invalidation)}}</p></td>
+                      <td class="col-inv" data-label="失效条件">{{ namedText(candidate.shortlist_item?.risk || candidate.entry?.invalidation || candidate.invalidation || '未记录') }}<p v-if="!candidate.shortlist_item?.risk && candidate.entry?.invalidation && candidate.invalidation && candidate.entry.invalidation!==candidate.invalidation">{{namedText(candidate.invalidation)}}</p></td>
                       <td class="col-op">
                         <span v-if="!published || simulation" class="muted">仅供查阅</span>
                         <template v-else-if="isEvidence2">

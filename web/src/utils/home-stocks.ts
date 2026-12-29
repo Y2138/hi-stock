@@ -10,12 +10,13 @@ interface Entry {
 interface Candidate {
   instrument_code:string; name?:string; board_code?:string; entry?:Entry|null; reason?:string;
   invalidation?:string; counter_evidence?:string[]; recommendation_score?:number;
+  shortlist_rank?:number|null; shortlist_item?:SectorReview['items'][number]|null;
   indicators?:{name:string;value:unknown}[];
 }
 export interface HomeSector {
   review?: SectorReview|null;
   run:{run_id:string;target_date:string;formal:boolean;status:string}; for_date?:string;
-  branches:{branch_id:string;agent_name?:string;completed:boolean;boards?:{board_code:string;name:string}[];candidates?:Candidate[]}[];
+  branches:{branch_id:string;agent_name?:string;completed:boolean;shortlist?:{items:SectorReview['items'];shortfall?:string}|null;boards?:{board_code:string;name:string}[];candidates?:Candidate[]}[];
 }
 export interface StockView {
   source:string; date:string; applies?:string; entry?:Entry|null; reason?:string; risk?:string|null;
@@ -41,18 +42,24 @@ export function sectorStocks(report:HomeSector, day:string, id:string):HomeStock
   const {run}=report;
   if (run.run_id!==id || !run.target_date || run.target_date>day || !['success','partial'].includes(run.status)) return [];
   const grouped = new Map<string,HomeStock>();
+  const hasBranchShortlist = !report.review && (report.branches ?? []).some(b => b.completed && Boolean(b.shortlist));
   for (const branch of report.branches ?? []) {
     if (!branch.completed) continue;
     for (const c of branch.candidates ?? []) {
+      if (hasBranchShortlist && !(c.shortlist_rank && c.shortlist_rank > 0)) continue;
       const applies = c.entry?.target_date || c.entry?.for_date || report.for_date;
       if (applies!==day && !(run.target_date===day && applies && applies>day)) continue;
       const code=c.instrument_code;
       const row:HomeStock=grouped.get(code) ?? {code,name:c.name || code,board:branch.boards?.find(b=>b.board_code===c.board_code)?.name,views:[]};
-      const score=Number(c.recommendation_score ?? c.indicators?.find(i=>['推荐度','进场推荐度'].includes(i.name))?.value);
-      row.views.push({source:branch.agent_name || branch.branch_id, date:run.target_date, applies,
-        entry:c.entry,reason:c.reason,risk:c.entry?.invalidation || c.invalidation,counter:c.counter_evidence,
+      const sl=c.shortlist_item;
+      const score=Number(sl?.plan?.entry_score ?? c.recommendation_score ?? c.indicators?.find(i=>['推荐度','进场推荐度'].includes(i.name))?.value);
+      row.views.push({source:(branch.agent_name || branch.branch_id)+(c.shortlist_rank && c.shortlist_rank>0 ? ` 精选#${c.shortlist_rank}` : ''), date:run.target_date, applies,
+        entry:c.entry,reason:sl?.reason || c.reason,risk:sl?.risk || c.entry?.invalidation || c.invalidation,counter:c.counter_evidence,
         score:Number.isFinite(score) && score>=1 && score<=100 ? score : undefined,
         link:`/sectors?date=${run.target_date}&run=${id}&branch=${encodeURIComponent(branch.branch_id)}`});
+      if (hasBranchShortlist && sl && (!row.selection || sl.rank < row.selection.rank)) {
+        row.selection = sl;
+      }
       grouped.set(code,row);
     }
   }

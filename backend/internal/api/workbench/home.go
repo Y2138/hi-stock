@@ -1283,6 +1283,7 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 		}
 		candidates := len(candidateCodes)
 		reviewStatus := ""
+		branchShortlisted := false
 		if asMap(run.RunSnapshot["sector_runtime"])["reviewer"] != nil {
 			review := asMap(artifact["review"])
 			reviewStatus = firstNonEmpty(asString(review["status"]), "pending")
@@ -1297,19 +1298,53 @@ func (w *Workbench) readHomeSectorToday(ctx context.Context, day string) (map[st
 				}
 			}
 			candidates = len(chosen)
+		} else {
+			chosen := map[string]bool{}
+			for _, rawSlot := range asMap(artifact["slots"]) {
+				slot := asMap(rawSlot)
+				if asString(slot["status"]) != "success" {
+					continue
+				}
+				sl := asMap(asMap(slot["output"])["shortlist"])
+				if len(sl) == 0 {
+					continue
+				}
+				branchShortlisted = true
+				for _, item := range asSlice(sl["items"]) {
+					row := asMap(item)
+					code := asString(row["code"])
+					if rank := asInt(row["rank"]); rank > 0 && candidateCodes[code] {
+						chosen[code] = true
+					}
+				}
+			}
+			if branchShortlisted {
+				candidates = len(chosen)
+			}
 		}
 		status := "published"
 		message := fmt.Sprintf("已发布 %d 个分支，候选 %d 只。", done, candidates)
+		if branchShortlisted {
+			message = fmt.Sprintf("各派初选 %d 只，自对比精选 %d 只。", len(candidateCodes), candidates)
+		}
 		switch {
 		case run.Status == "partial":
 			status = "partial"
-			message = fmt.Sprintf("部分分支完成：%d/%d，候选 %d 只。", done, total, candidates)
+			if branchShortlisted {
+				message = fmt.Sprintf("部分分支完成：%d/%d，已精选 %d 只。", done, total, candidates)
+			} else {
+				message = fmt.Sprintf("部分分支完成：%d/%d，候选 %d 只。", done, total, candidates)
+			}
 		case run.Status == "failed":
 			status = "failed"
 			message = "最近一次板块分析失败，可在板块页查看缺项。"
 		case run.Status == "success" && candidates == 0:
 			status = "no_candidates"
-			message = "本次板块分析已完成，没有候选。"
+			if branchShortlisted {
+				message = fmt.Sprintf("各派初选 %d 只，自对比后暂无精选。", len(candidateCodes))
+			} else {
+				message = "本次板块分析已完成，没有候选。"
+			}
 		}
 		if reviewStatus == "complete" {
 			message = fmt.Sprintf("主 Agent 逐股复核 %d 只，精选 %d 只。", len(candidateCodes), candidates)

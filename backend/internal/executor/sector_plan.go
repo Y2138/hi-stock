@@ -136,6 +136,10 @@ func (run sectorRun) validateReview(r *sectorReview, states []sectorState) error
 	if err := validateSectorReview(r, states, run.reviewLimit()); err != nil {
 		return err
 	}
+	return run.validateReviewPlans(r)
+}
+
+func (run sectorRun) validateReviewPlans(r *sectorReview) error {
 	for _, item := range r.Items {
 		p := item.Plan
 		if !run.requiresSectorPlan() {

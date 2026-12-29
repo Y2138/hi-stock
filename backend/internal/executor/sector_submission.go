@@ -60,6 +60,7 @@ type sectorState struct {
 	Opinions    []sectorOpinion `json:"opinions,omitempty"`
 	Boards      []sectorBoardPick
 	Candidates  []sectorCandidate
+	Shortlist   *sectorReview
 	Completed   bool
 	EmptyReason *string
 }
@@ -78,17 +79,25 @@ func readSectorState(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, id int64, branch sectorIdentity) (sectorState, error) {
 	state := sectorState{Candidates: []sectorCandidate{}}
-	rows, err := db.QueryContext(ctx, `SELECT stage,content FROM task_submission WHERE run_id=? AND task_code=? AND branch_id=? AND agent_id=? AND agent_version_id=? AND model_id=? AND schema_version='v1' AND stage IN ('sector_boards','sector_candidates','sector_complete') ORDER BY id`, id, sectorTask, branch.Branch, branch.Agent, branch.Version, branch.Model)
+	rows, err := db.QueryContext(ctx, `SELECT stage,content FROM task_submission WHERE run_id=? AND task_code=? AND branch_id=? AND agent_id=? AND agent_version_id=? AND model_id=? AND schema_version='v1' AND stage IN ('sector_boards','sector_candidates','sector_shortlist','sector_complete') ORDER BY id`, id, sectorTask, branch.Branch, branch.Agent, branch.Version, branch.Model)
 	if err != nil {
 		return state, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var stage, raw string
-		var val sectorStageRequest
 		if err := rows.Scan(&stage, &raw); err != nil {
 			return state, err
 		}
+		if stage == "sector_shortlist" {
+			var sl sectorReview
+			if err := json.Unmarshal([]byte(raw), &sl); err != nil {
+				return state, err
+			}
+			state.Shortlist = &sl
+			continue
+		}
+		var val sectorStageRequest
 		if err := json.Unmarshal([]byte(raw), &val); err != nil {
 			return state, err
 		}

@@ -55,6 +55,8 @@ watch(()=>[props.day,props.historical,props.sectorRun,props.refreshKey,tab.value
         note.value+=rows.value.length?' · 主 Agent 精选':' · 本次复核暂无适用的精选标的';
         if (rows.value.length<rankedReview(review).length) note.value+=' · 部分标的缺少对应日期或已完成的派别来源';
         if (review.shortfall) note.value+=` · ${namedText(review.shortfall)}`;
+      } else if ((r.data.branches ?? []).some(b => b.completed && Boolean(b.shortlist))) {
+        note.value+=rows.value.length?' · 各派自对比精选':' · 各派初选对比后暂无精选标的';
       } else if (!rows.value.length) note.value+=' · 暂无适用的候选';
     }
   } else if (tab.value==='watch') {

@@ -237,13 +237,6 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 	if len(run.Agents) == 0 {
 		return run, errors.New("AGENT_NOT_BOUND：板块分析任务未绑定 Agent")
 	}
-	run.Reviewer, err = freezeSectorReviewer(ctx, store)
-	if err != nil {
-		return run, err
-	}
-	if run.Reviewer == nil {
-		return run, errors.New("板块精选未找到可用主 Agent")
-	}
 	var quotes *intradayQuotes
 	if run.Phase == "intraday" {
 		if _, _, err = marketIntradayWindow(time.Now(), run.Day); err != nil {
@@ -441,10 +434,14 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	if run.requiresSectorPlan() {
 		prompt = run.memberStagePrompt(branch, state)
 	}
+	if run.branchSelfShortlist() {
+		prompt += fmt.Sprintf("\n【本派两步选股流程】当前为初选阶段，请先按本派逻辑充分调研并提交初选候选（最多 %d 只，不凑数）；提交完所有想对比的初选股后，调用 stage=complete 进入下一步「派内横向对比精选（0–%d 只）」。若无合适标的，直接提交 stage=complete 与 empty_reason 结束。", branch.limits().Stocks, branchShortlistLimit)
+	}
 	// Keep multi-batch selection until full or the model asks to finish. On
 	// a malformed finish, retry only the receipt, never the accepted picks.
 	repair := false
-	finishOnly := func() bool { return repair || len(state.Candidates) == branch.limits().Stocks }
+	screenDone := false
+	finishOnly := func() bool { return repair || screenDone || len(state.Candidates) == branch.limits().Stocks }
 	submitComplete := evidence
 	var loopErr error
 	if !finishOnly() {
@@ -455,7 +452,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 					props := spec.Parameters["properties"].(map[string]any)
 					delete(props, "boards")
 					props["stage"] = marketEnum("candidates", "complete")
-					spec.Description = "只交本批 candidates；完成时仅传 stage=complete，空选另传 empty_reason。" + branch.limits().rule()
+					spec.Description = "只交本批 candidates；初选结束或空选时传 stage=complete（空选另传 empty_reason）。" + branch.limits().rule()
 					tools[i].Spec = spec
 				}
 			}
@@ -468,6 +465,16 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 			clear(pending)
 			return llm.ModelSlot(ctx, store, 2)
 		}, Invoke: func(ctx context.Context, tool llm.RegisteredTool, args json.RawMessage) (any, error) {
+			if run.branchSelfShortlist() && tool.Spec.Name == sectorSubmit && len(state.Candidates) > 0 && state.Shortlist == nil {
+				var req struct {
+					Stage string `json:"stage"`
+				}
+				if json.Unmarshal(args, &req) == nil && req.Stage == "complete" {
+					screenDone = true
+					stopSelection()
+					return fmt.Sprintf("初选已收集 %d 只标的，进入本派横向对比精选阶段。", len(state.Candidates)), nil
+				}
+			}
 			result, err := evidence(ctx, tool, args)
 			if err != nil {
 				lastError = err.Error()
@@ -524,9 +531,18 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		if result != nil {
 			remaining -= len(result.Steps)
 		}
-		if err != nil && !repair {
+		if err != nil && !repair && !screenDone {
 			return lastError + "; " + err.Error()
 		}
+	}
+	if !state.Completed && run.branchSelfShortlist() && len(state.Candidates) > 0 {
+		if err := runBranchShortlist(ctx, store, run, branch, &state, cfg); err != nil {
+			return err.Error()
+		}
+		if state.Completed {
+			return ""
+		}
+		return lastError
 	}
 	if !state.Completed && finishOnly() {
 		spec := llm.ToolSpec{Name: sectorSubmit, Description: "已锁定候选，只确认完成，不得附带其他字段。", Parameters: marketObject(map[string]any{"stage": marketEnum("complete")}, "stage")}

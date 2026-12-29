@@ -4,15 +4,15 @@ import {apiClient} from '../api/client';
 import {boardLeaders,signedPct,type Pulse} from '../utils/home-market';
 import {openTaskRunDrawer} from '../utils/task-run-drawer';
 interface Pick {board_code:string;name:string;reason:string}
-interface Branch {agent_name:string;boards:Pick[];completed:boolean}
+interface Branch {agent_name:string;boards:Pick[];completed:boolean;shortlist?:{items:{code:string;rank:number}[]}|null}
 const props=defineProps<{pulse:Pulse|null;day:string;run:string;produced:string;applies:string;message:string;loading:boolean;refreshKey:number}>();
 const tab=ref('领涨行业'),branches=ref<Branch[]>([]),failed=ref(false),busy=ref(false),count=ref(0),formal=ref(false);
-const reviewStatus=ref('');
-const pickLabel=computed(()=>reviewStatus.value==='complete'?`精选 ${count.value} 只`:reviewStatus.value?'复核未完成':`${count.value} 只候选`);
+const reviewStatus=ref(''),branchShortlisted=ref(false);
+const pickLabel=computed(()=>reviewStatus.value==='complete'?`精选 ${count.value} 只`:reviewStatus.value?'复核未完成':branchShortlisted.value?`各派精选 ${count.value} 只`:`${count.value} 只候选`);
 const emit=defineEmits<{highlight:[string];pickLabel:[string]}>();
 let seq=0;
 async function load(){
-  const id=++seq;branches.value=[];failed.value=false;count.value=0;busy.value=!!props.run;reviewStatus.value='';emit('pickLabel','');
+  const id=++seq;branches.value=[];failed.value=false;count.value=0;busy.value=!!props.run;reviewStatus.value='';branchShortlisted.value=false;emit('pickLabel','');
   if(!props.run)return;
   const res=await apiClient.get<{branches:Branch[];run:{formal:boolean;target_date:string};candidates:{instrument_code:string}[];review?:{status:string;items:{rank:number}[]}}>(`/api/workbench/analysis/sector/runs/${props.run}`);
   if(id!==seq)return;
@@ -20,7 +20,19 @@ async function load(){
   if(!res.ok||res.data.run.target_date!==props.produced){failed.value=true;return}
   branches.value=res.data.branches??[];formal.value=res.data.run.formal;
   reviewStatus.value=res.data.review?.status??'';
-  count.value=res.data.review?(res.data.review.items??[]).filter(i=>i.rank>0).length:new Set(res.data.candidates?.map(c=>c.instrument_code)).size;
+  if (res.data.review) {
+    count.value=(res.data.review.items??[]).filter(i=>i.rank>0).length;
+  } else if (branches.value.some(b=>b.completed && Boolean(b.shortlist))) {
+    branchShortlisted.value=true;
+    const picked=new Set<string>();
+    for (const b of branches.value) {
+      if (!b.completed || !b.shortlist) continue;
+      for (const item of b.shortlist.items ?? []) if (item.rank > 0) picked.add(item.code);
+    }
+    count.value=picked.size;
+  } else {
+    count.value=new Set(res.data.candidates?.map(c=>c.instrument_code)).size;
+  }
   emit('pickLabel',pickLabel.value);
 }
 watch(()=>[props.run,props.refreshKey],load,{immediate:true});

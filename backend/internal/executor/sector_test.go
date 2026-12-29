@@ -93,8 +93,8 @@ func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
 	if run.ForDate != "2026-12-08" || run.Boards["BOARD"].Members["600001.SH"] != 24 || len(run.Agents) != 2 {
 		t.Fatalf("bad frozen scope: %+v", run)
 	}
-	if run.Reviewer == nil || run.Reviewer.Agent != 7 || run.Agents[0].StockLimit != 1 || run.Agents[0].BoardLimit != 1 {
-		t.Fatal("reviewer and limits not frozen")
+	if run.Reviewer != nil || run.Agents[0].StockLimit != 1 || run.Agents[0].BoardLimit != 1 {
+		t.Fatal("new run should omit main reviewer and freeze limits")
 	}
 	state := sectorState{}
 	tools := sectorReadTools(store, run, &state)
