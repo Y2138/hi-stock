@@ -440,7 +440,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	// Keep multi-batch selection until full or the model asks to finish. On
 	// a malformed finish, retry only the receipt, never the accepted picks.
 	repair := false
-	screenDone := false
+	screenDone := run.Replay && run.branchSelfShortlist() && len(state.Candidates) > 0
 	finishOnly := func() bool { return repair || screenDone || len(state.Candidates) == branch.limits().Stocks }
 	submitComplete := evidence
 	var loopErr error
