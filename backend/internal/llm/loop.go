@@ -157,6 +157,10 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 			}
 			if step == maxSteps {
 				turnSpecs = turnSpecs[:1]
+			} else if researchAllowed && maxSteps >= 5 && step == maxSteps-1 {
+				if _, hasDiscard := planResearchTools["discard_research"]; hasDiscard {
+					messages = append(messages, Message{Role: "user", Content: "倒数第 2 步：若本轮已有未复核的计算结果，请立即完成 verify_research 或调用 discard_research 舍弃，以免最后一步无法提交 " + required + "。"})
+				}
 			}
 			if step > 2 {
 				keep := 2

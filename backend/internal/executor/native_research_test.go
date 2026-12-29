@@ -348,9 +348,10 @@ func nativeResearchLoopCheck(t *testing.T, name, version string) {
 		trace = append(trace, step.ToolCalls...)
 	}
 	wantTrace := []string{"read", "compute", "blocked", "badverify", "verify", "done"}
+	badMsg, _ := initialBad["error"].(string)
 	if len(trace) != len(wantTrace) || len(initial) != len(wantTrace)-1 || len(cached["rows"].([]map[string]any)) != 2 || strings.Contains(string(nativeModelJSON(t, cached)), "native_tables") ||
 		!strings.Contains(initial["blocked"], "NATIVE_FOLLOWUP_REQUIRED") || strings.Contains(initial["verify"], "NATIVE_FOLLOWUP_REQUIRED") ||
-		badErr != nil || len(initialBad) != 4 || initialBad["error"] != "CITATION_MISMATCH" || initialBad["code"] != "TOOL_ERROR" ||
+		badErr != nil || len(initialBad) != 4 || !strings.HasPrefix(badMsg, "CITATION_MISMATCH") || initialBad["code"] != "TOOL_ERROR" ||
 		initialBad["retryable"] != true || initialBad["hint"] == "" ||
 		!strings.Contains(initial["verify"], `"bound_statement":"对照 10.5 与 21。"`) || !strings.Contains(initial["verify"], `"replayed":1`) {
 		t.Fatalf("gates/verification=%+v", initial)

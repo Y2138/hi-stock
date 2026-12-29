@@ -266,8 +266,8 @@ func reviewSectorCandidates(ctx context.Context, s *storage.Store, run sectorRun
 		var compute bool
 		tools, compute = plannedResearch(tools, []llm.RegisteredTool{read}, run.Cutoff, &opts)
 		if compute {
-			opts.MaxSteps = 6
-			system += "\n" + nativeResearchPrompt + "\n仅在候选存在明显流派分歧、或需要横向计算比较量价/涨幅/空间排序时，再用 read_review_quotes 将原候选行情转为计算表独立比较；候选清晰无分歧时可直接提交，不为了计算而空跑。不是额外行情来源，最多6轮，预留复核或弃用和最终提交。"
+			opts.MaxSteps = 8
+			system += "\n" + nativeResearchPrompt + "\n仅在候选存在明显流派分歧、或需要横向计算比较量价/涨幅/空间排序时，再用 read_review_quotes 将原候选行情转为计算表独立比较；候选清晰无分歧时可直接提交，不为了计算而空跑。不是额外行情来源，最多8轮，预留复核或弃用和最终提交。"
 		}
 	}
 	_, err = llm.RunAgentLoopWithOptions(ctx, llm.NewClient(0), cfg, strings.TrimSpace(system), "", tools, opts)

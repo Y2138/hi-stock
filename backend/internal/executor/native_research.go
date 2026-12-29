@@ -319,7 +319,7 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 			}
 			return page, err
 		}},
-		{Kind: llm.ToolKindAction, Version: "native-verify.v1", Spec: llm.ToolSpec{Name: "verify_research", Description: "复核数值结论：statement 用 {{1}} 等引用每个非空数值，evidence 逐条给实际计算输出的 handle、0起始row、col、精确原数值。后端回溯重放，失败先修正，成功才允许原提交。", Parameters: nativeResearchSchema(map[string]any{"statement": nativeStr(), "evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "items": nativeResearchSchema(map[string]any{"handle": nativeStr(), "row": nativeInt(0, 299999), "col": nativeStr(), "value": nativeStr()}, "handle", "row", "col", "value")}}, "statement", "evidence")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		{Kind: llm.ToolKindAction, Version: "native-verify.v1", Spec: llm.ToolSpec{Name: "verify_research", Description: "复核数值结论：statement 中除标准证券/板块代码（如 000063.SZ）外的所有数字与日期必须用 {{1}} 等占位符绑定，不可写裸数字；evidence 逐条给实际计算输出的 handle、0起始row、col、精确原数值。若不需要引用该计算表，可调用 discard_research 舍弃后再提交。", Parameters: nativeResearchSchema(map[string]any{"statement": nativeStr(), "evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "items": nativeResearchSchema(map[string]any{"handle": nativeStr(), "row": nativeInt(0, 299999), "col": nativeStr(), "value": nativeStr()}, "handle", "row", "col", "value")}}, "statement", "evidence")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

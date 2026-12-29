@@ -149,8 +149,12 @@ func TestNativeJSONExactDecimalBinding(t *testing.T) {
 		nativeReplayFailure(t, s, NativeClaim{Statement: "观测值 {{1}}", Evidence: []NativeReference{c}})
 	}
 	nativeReplayFailure(t, s, NativeClaim{Statement: "观测值 1.23", Evidence: []NativeReference{{Handle: h, Row: 0, Col: "x", Value: "1.23"}}})
+	nativeReplayFailure(t, s, NativeClaim{Statement: "000063.SZ 观测值 1.23", Evidence: []NativeReference{{Handle: h, Row: 0, Col: "x", Value: "1.23"}}})
 	nativeReplayFailure(t, s, NativeClaim{Statement: "变化 -{{1}}", Evidence: []NativeReference{{Handle: h, Row: 0, Col: "x", Value: "1.23"}}})
 	nativeReplayFailure(t, s, NativeClaim{Statement: "变化 {{2}}", Evidence: []NativeReference{{Handle: h, Row: 0, Col: "x", Value: "1.23"}}})
+	if v, err := s.Verify(t.Context(), NativeClaim{Statement: "000063.SZ 观测值 {{1}}", Evidence: []NativeReference{{Handle: h, Row: 0, Col: "x", Value: "1.23"}}}); err != nil || v.BoundStatement != "000063.SZ 观测值 1.23" {
+		t.Fatalf("standard security code should be allowed in statement: %+v %v", v, err)
+	}
 }
 
 func nativeWorkerTest(t *testing.T) {

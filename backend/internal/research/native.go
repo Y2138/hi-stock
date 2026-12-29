@@ -12,6 +12,7 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -385,6 +386,8 @@ var errNativeReference = errors.New("CITATION_MISMATCH")
 // Verify binds each placeholder to a real, non-null number from a usable
 // receipt, then replays every computed dependency using the remaining useful
 // time budget. A discarded ancestor or tampered table makes this fail closed.
+var nativeCodeToken = regexp.MustCompile(`\b\d{6}\.(?:SH|SZ|BJ|TI)\b`)
+
 func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (VerifiedEvidence, error) {
 	if s == nil {
 		return VerifiedEvidence{}, errors.New("INVALID_SCOPE")
@@ -394,19 +397,22 @@ func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (Verified
 	if err := ctx.Err(); err != nil {
 		return VerifiedEvidence{}, err
 	}
-	if len(claim.Evidence) < 1 || len(claim.Evidence) > 16 || !utf8.ValidString(claim.Statement) || len(claim.Statement) > 3000 || strings.TrimSpace(claim.Statement) == "" || alteredNumber.MatchString(claim.Statement) {
-		return VerifiedEvidence{}, errNativeReference
+	if len(claim.Evidence) < 1 || len(claim.Evidence) > 16 || !utf8.ValidString(claim.Statement) || len(claim.Statement) > 3000 || strings.TrimSpace(claim.Statement) == "" {
+		return VerifiedEvidence{}, fmt.Errorf("%w: statement 非空且 evidence 须为 1–16 条", errNativeReference)
+	}
+	if alteredNumber.MatchString(claim.Statement) {
+		return VerifiedEvidence{}, fmt.Errorf("%w: 占位符 {{n}} 前后不能拼接负号或小数点，正负号取自原单元格", errNativeReference)
 	}
 	text := claim.Statement
-	clean := marker.ReplaceAllString(text, "")
+	clean := nativeCodeToken.ReplaceAllString(marker.ReplaceAllString(text, ""), "")
 	if strings.ContainsAny(clean, "{}") || strings.IndexFunc(clean, unicode.IsDigit) >= 0 {
-		return VerifiedEvidence{}, errNativeReference
+		return VerifiedEvidence{}, fmt.Errorf("%w: statement 中除标准证券/板块代码（如 000063.SZ）外不能出现未用 {{n}} 绑定的数字或日期", errNativeReference)
 	}
 	used := map[int]bool{}
 	for _, m := range marker.FindAllStringSubmatch(text, -1) {
 		n, _ := strconv.Atoi(m[1])
 		if n > len(claim.Evidence) {
-			return VerifiedEvidence{}, errNativeReference
+			return VerifiedEvidence{}, fmt.Errorf("%w: 占位符 {{%d}} 超出 evidence 长度 %d", errNativeReference, n, len(claim.Evidence))
 		}
 		used[n] = true
 	}
@@ -416,23 +422,32 @@ func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (Verified
 	for i, ref := range claim.Evidence {
 		n := i + 1
 		r, ok := s.records[ref.Handle]
-		if !used[n] || r == nil || !ok || r.discarded || r.evidence.Table == nil || ref.Row < 0 || ref.Row >= len(r.evidence.Table.Rows) {
-			return VerifiedEvidence{}, errNativeReference
+		if !used[n] {
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 未在 statement 中使用 {{%d}}", errNativeReference, i, n)
+		}
+		if r == nil || !ok || r.discarded || r.evidence.Table == nil {
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 不存在或已舍弃", errNativeReference, i, ref.Handle)
+		}
+		if ref.Row < 0 || ref.Row >= len(r.evidence.Table.Rows) {
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 行号 %d 越界（共 %d 行，0起始）", errNativeReference, i, ref.Row, len(r.evidence.Table.Rows))
 		}
 		col := slices.Index(r.evidence.Table.Columns, ref.Col)
 		if col < 0 || col >= len(r.evidence.Table.Rows[ref.Row]) {
-			return VerifiedEvidence{}, errNativeReference
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 列 %q 不存在，可用列 %v", errNativeReference, i, ref.Col, r.evidence.Table.Columns)
 		}
 		actual, _, number := nativeNumeric(r.evidence.Table.Rows[ref.Row][col])
-		if !number || len(ref.Value) == 0 || len(ref.Value) > 64 || !s.verifyChain(ctx, ref.Handle, verified, &verifiedCount) {
-			return VerifiedEvidence{}, errNativeReference
+		if !number || len(ref.Value) == 0 || len(ref.Value) > 64 {
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 列 %q 第 %d 行不是有效数值", errNativeReference, i, ref.Col, ref.Row)
+		}
+		if !s.verifyChain(ctx, ref.Handle, verified, &verifiedCount) {
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 重放校验未通过", errNativeReference, i, ref.Handle)
 		}
 		a, ok := new(big.Rat).SetString(actual)
 		if !ok {
-			return VerifiedEvidence{}, errNativeReference
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 单元格数值无法解析", errNativeReference, i)
 		}
 		if b, ok := parseNativeDecimal(ref.Value); !ok || a.Cmp(b) != 0 {
-			return VerifiedEvidence{}, errNativeReference
+			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 传入 value 与单元格原值不符，请用 read_native_result 核对精确原值", errNativeReference, i)
 		}
 		text = strings.ReplaceAll(text, fmt.Sprintf("{{%d}}", n), actual)
 		out.Evidence = append(out.Evidence, VerifiedReference{Handle: ref.Handle, Row: ref.Row, Col: ref.Col, Value: actual})
