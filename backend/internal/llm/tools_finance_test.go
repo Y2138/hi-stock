@@ -84,5 +84,12 @@ func TestFinanceEvidenceCutoff(t *testing.T) {
 	if len(rows) != 2 || rows[0]["value"] != float64(110) || rows[0]["change_from_prior_observation"] != float64(10) || e.AvailableAt.After(cutoff) {
 		t.Fatalf("incorrect fund revision at cutoff: %#v", rows)
 	}
+	if _, err := s.OLAP.DB.ExecContext(ctx, `INSERT INTO market_fund_daily VALUES ('2025-12-31','margin_balance','SZ',10,'CNY','fixture','2026-01-01T01:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := ReadMarketFunds(ctx, s, "2026-01-05", cutoff, "", "", 2)
+	if err != nil || len(latest) != 2 || latest[1]["series"] != "SZ" || latest[0]["change_from_prior_observation"] != float64(10) {
+		t.Fatal(latest, err)
+	}
 
 }

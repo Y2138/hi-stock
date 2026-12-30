@@ -200,6 +200,9 @@ func marketStageInput(f marketFacts, sessions []marketSession) string {
 	if len(f.IntradayIndicators) > 0 {
 		note += "intraday_indicators 仅是30分钟周期，引用MA、MACD必须标明30分钟，不能当作日线指标。"
 	}
+	if len(f.DailyIndicators) > 0 {
+		note += "daily_indicators 按 date 截至的连续收盘日线计算MA、MACD、RSI14与区间涨跌幅，null表示窗口不足。引用其ref作趋势证据，不能代替实际高低价。"
+	}
 	var ranks []string
 	for _, b := range rankedMarketReturns(f) {
 		ranks = append(ranks, fmt.Sprintf("%s %+.2f%%", b.Name, *b.Return))
@@ -210,9 +213,7 @@ func marketStageInput(f marketFacts, sessions []marketSession) string {
 	if times := marketTurningPoints(f, sessions); times != "" {
 		note += "系统自动列出以下时段，摘要不要重复列举或合并不同的高低点，直接分析影响。" + times
 	}
-	if len(f.Funds) > 0 {
-		note += "资金日期只读 trade_date，不用UTC日期。缺当日数据只说明未取得，不能认定尚未发布。"
-	}
+	note += "融资余额、北向成交额、ETF份额按次晨披露处理，T日盘后未见T日值属正常时差，不列异常或缺口。各系列分别取截止前最新已披露值，注明所属日 trade_date，与 prior_observation_date 对照；过期仅作背景，不能冒充当日或跨日合计。北向成交额不是净流入，ETF份额不是资金金额。"
 	return marketJSONString(f) + note + "\n" + marketJSONString(sessions)
 }
 

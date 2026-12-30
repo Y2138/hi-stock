@@ -55,6 +55,14 @@ type marketPrior struct {
 	Indices     json.RawMessage `json:"indices,omitempty"`
 	Summary     string          `json:"summary,omitempty"`
 }
+type marketDailyIndicators struct {
+	indicators.IndicatorPoint
+	Date    string             `json:"date"`
+	Samples int                `json:"samples"`
+	Ref     string             `json:"ref"`
+	Returns map[string]float64 `json:"return_pct,omitempty"`
+}
+
 type marketFacts struct {
 	Cutoff             time.Time `json:"knowledge_cutoff"`
 	ResearchVersion    string    `json:"research_version,omitempty"`
@@ -67,6 +75,7 @@ type marketFacts struct {
 	StudyDays          []marketStudyDay                     `json:"study_days,omitempty"`
 	Intraday           []marketBar                          `json:"intraday"`
 	IntradayIndicators map[string]indicators.IndicatorPoint `json:"intraday_indicators,omitempty"`
+	DailyIndicators    map[string]marketDailyIndicators     `json:"daily_indicators,omitempty"`
 	Messages           []marketMessage                      `json:"messages"`
 	Overseas           []datasource.OverseasIndex           `json:"overseas_indices,omitempty"`
 	Previous           []marketPrior                        `json:"previous_versions"`
@@ -78,6 +87,7 @@ type marketFacts struct {
 	Breadth            map[string]any                       `json:"breadth,omitempty"`
 	IndexMembers       []marketIndexMembers                 `json:"index_members,omitempty"`
 	Rotation           []marketRotation                     `json:"board_rotation,omitempty"`
+	BoardQuotes        []marketBoardFact                    `json:"board_quotes,omitempty"`
 	Structure          []marketStructureFact                `json:"market_structure,omitempty"`
 	Recaps             []marketPrior                        `json:"recent_formal_recaps,omitempty"`
 	Memory             []marketMemory                       `json:"active_market_memory,omitempty"`
@@ -88,6 +98,9 @@ type marketFacts struct {
 
 func marketFactRefs(f marketFacts) map[string]bool {
 	x := map[string]bool{}
+	for _, point := range f.DailyIndicators {
+		x[point.Ref] = true
+	}
 	for _, stat := range f.Remaining {
 		x[stat.Ref] = true
 		for _, bar := range stat.Structure {
@@ -127,6 +140,9 @@ func marketFactRefs(f marketFacts) map[string]bool {
 	}
 	for _, v := range f.Previous {
 		x[v.Ref] = true
+	}
+	for _, b := range f.BoardQuotes {
+		x[b.Ref] = true
 	}
 	for _, g := range f.Rotation {
 		if g.Comparable == 0 {
@@ -379,6 +395,15 @@ func freezeMarketFacts(ctx context.Context, s *storage.Store, r *marketRun) (mar
 			}
 		}
 	}
+	through := f.TradeDate
+	if r.kind == "intraday" {
+		through = prev
+	}
+	if through != "" {
+		if f.DailyIndicators, err = readDailyIndicators(ctx, db, through, f.Cutoff); err != nil {
+			f.Gaps = append(f.Gaps, "核心指数日线指标不可用")
+		}
+	}
 	f.Messages, err = marketReadMessages(ctx, s, r.date, f.Cutoff, r.kind == "preopen")
 	if err != nil {
 		return f, err
@@ -438,6 +463,64 @@ func freezeMarketFacts(ctx context.Context, s *storage.Store, r *marketRun) (mar
 	}
 	err = writeMarketSnapshot(ctx, s, r, f)
 	return f, err
+}
+
+// Rank sessions before joining prices; a missing close breaks the continuous window.
+// The legacy importer labelled some THS index bars "forward" although the
+// index endpoint has no adjustment parameter. Only allow the audited batch
+// (186 matching OHLC rows); prefer an explicit unadjusted bar if both exist.
+func readDailyIndicators(ctx context.Context, db *sql.DB, through string, cutoff time.Time) (map[string]marketDailyIndicators, error) {
+	rows, err := db.QueryContext(ctx, `WITH sessions AS (
+	 SELECT trade_date, row_number() OVER(ORDER BY trade_date DESC)-1 AS age FROM market_trading_day
+	 WHERE is_open AND trade_date<=?::DATE AND fetched_at<=? ORDER BY trade_date DESC LIMIT 250)
+	 SELECT i.code,d.age,b.close FROM sessions d JOIN market_bar b ON d.trade_date=b.bar_date
+	 JOIN market_instrument i ON i.id=b.instrument_id WHERE i.code IN (SELECT unnest(?::VARCHAR[]))
+	 AND i.kind='index' AND b.freq='day' AND isfinite(b.close) AND b.close>0
+	 AND (coalesce(b.adjustment,'none') IN ('none','raw','') OR
+	      (b.channel='hithink' AND b.adjustment='forward' AND b.bar_date BETWEEN DATE '2026-09-16' AND DATE '2026-12-03'))
+	 AND (b.bar_time AT TIME ZONE 'Asia/Shanghai') BETWEEN b.bar_date::TIMESTAMP AND b.bar_date+INTERVAL 15 HOUR
+	 AND b.fetched_at>=((b.bar_date+INTERVAL 15 HOUR) AT TIME ZONE 'Asia/Shanghai') AND b.fetched_at<=?
+	 QUALIFY row_number() OVER(PARTITION BY i.code,b.bar_date ORDER BY coalesce(b.adjustment,'')='forward',b.fetched_at DESC,b.bar_time DESC,b.channel)=1
+	 ORDER BY i.code,d.age`, through, cutoff, marketCore, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byCode := map[string][]float64{}
+	for rows.Next() {
+		var code string
+		var age int
+		var close float64
+		if err := rows.Scan(&code, &age, &close); err != nil {
+			return nil, err
+		}
+		if age == len(byCode[code]) {
+			byCode[code] = append(byCode[code], close)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := map[string]marketDailyIndicators{}
+	for code, closes := range byCode {
+		n := len(closes)
+		if n < 5 {
+			continue
+		}
+		slices.Reverse(closes)
+		points, err := indicators.CalculateIndicators(closes)
+		if err != nil {
+			return nil, err
+		}
+		d := marketDailyIndicators{IndicatorPoint: points[n-1], Date: through, Samples: n, Ref: "daily_indicators:" + code + ":" + through, Returns: map[string]float64{}}
+		for _, window := range []int{5, 20, 60} {
+			if n > window {
+				d.Returns[fmt.Sprintf("%dd", window)] = statRound(100 * (closes[n-1]/closes[n-1-window] - 1))
+			}
+		}
+		out[code] = d
+	}
+	return out, nil
 }
 
 func marketAdjacentDay(ctx context.Context, db *sql.DB, date string, cutoff time.Time, next bool) (string, error) {

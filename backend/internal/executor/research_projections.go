@@ -11,7 +11,7 @@ import (
 )
 
 func marketProjection(f marketFacts) llm.RegisteredTool {
-	return marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动。", []string{"history", "intervals", "breadth", "rotation"}, func(kind, code string) researchAnswer {
+	return marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动摘要。board 必填 code（板块完整代码或中文关键词），查本次冻结行业和概念涨跌、组内排名及成交额（元），最多12条。", []string{"history", "intervals", "breadth", "rotation", "board"}, func(kind, code string) researchAnswer {
 		return projectMarket(f, kind, code)
 	})
 }
@@ -26,6 +26,23 @@ func projectMarket(f marketFacts, kind, code string) researchAnswer {
 			a.Refs = append(a.Refs, ref)
 		} else {
 			a.Gaps = append(a.Gaps, "缺可引用的市场广度")
+		}
+	case "board":
+		rank := map[string]int{}
+		for _, b := range f.BoardQuotes {
+			rank[b.Kind]++
+			if b.Ref == "" || !(strings.EqualFold(b.Code, code) || strings.Contains(b.Name, code)) {
+				continue
+			}
+			if len(rows) == 12 {
+				a.Gaps = append(a.Gaps, "匹配超过12条，请改用更精确的名称或板块代码")
+				break
+			}
+			rows = append(rows, map[string]any{"code": b.Code, "name": b.Name, "kind": b.Kind, "rank": rank[b.Kind], "close": b.Close, "return_pct": b.Change, "turnover": b.Turnover, "ref": b.Ref})
+			a.Refs = append(a.Refs, b.Ref)
+		}
+		if len(rows) == 0 {
+			a.Gaps = append(a.Gaps, "冻结可比板块中未匹配到该名称或代码")
 		}
 	case "rotation":
 		for _, g := range f.Rotation {

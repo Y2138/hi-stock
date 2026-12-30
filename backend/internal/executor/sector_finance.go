@@ -128,3 +128,58 @@ func sectorFinanceTool(store *storage.Store, run sectorRun, branch sectorIdentit
 		return nil, denied
 	}}, true
 }
+
+// Use the same cutoff, grants and audited evidence hook as initial screening.
+// Retry can only read a previously bound payload, never a newer local snapshot.
+func shortlistFinance(ctx context.Context, store *storage.Store, run sectorRun, branch sectorIdentity, codes []string) map[string]any {
+	if !run.requiresSectorPlan() || len(codes) == 0 {
+		return nil
+	}
+	visible := map[string]bool{}
+	for _, code := range codes {
+		visible[run.Daily.Stocks[code].Ref] = true
+	}
+	tool, ok := sectorFinanceTool(store, run, branch, visible)
+	if !ok {
+		return nil
+	}
+	invoke := llm.EvidenceHook(store, llm.EvidenceScope{RunID: run.ID, BranchID: branch.Branch, ScopeKey: run.Scope, Attempt: run.Attempt, AnchorAt: run.Anchor, CutoffAt: run.Cutoff, ReplayOnly: run.Replay}, sectorSubmit)
+	out := map[string]any{}
+	for _, kind := range []string{"financial_panel", "valuation"} {
+		if kind == "financial_panel" && !slices.Contains(branch.Tools, "financial") || kind == "valuation" && !slices.Contains(branch.Tools, "valuation") {
+			continue
+		}
+		rows := map[string]any{}
+		for batch := range slices.Chunk(codes, 5) {
+			request, _ := json.Marshal(map[string]any{"kind": kind, "codes": batch})
+			v, err := invoke(ctx, tool, request)
+			var data struct {
+				Rows []map[string]any `json:"rows"`
+			}
+			raw, _ := v.(json.RawMessage)
+			if err != nil || json.Unmarshal(raw, &data) != nil {
+				for _, code := range batch {
+					rows[code] = "缺截止前可核证据"
+				}
+				continue
+			}
+			for _, r := range data.Rows {
+				code, _ := r["code"].(string)
+				if !slices.Contains(batch, code) || rows[code] != nil {
+					continue
+				}
+				// The panel is newest first. Never replace a missing latest
+				// period with an older annual row and present it as current.
+				compact := map[string]any{}
+				for _, k := range []string{"gap", "report_period", "as_of_date", "available_at", "ref", "prior_ref", "revenue", "revenue_yoy_pct", "net_profit", "parent_net_profit", "parent_net_profit_yoy_pct", "operating_cashflow", "debt_ratio", "pe_ttm", "pb", "ps_ttm"} {
+					if r[k] != nil {
+						compact[k] = r[k]
+					}
+				}
+				rows[code] = compact
+			}
+		}
+		out[kind] = rows
+	}
+	return out
+}

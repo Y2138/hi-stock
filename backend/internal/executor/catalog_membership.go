@@ -13,6 +13,10 @@ import (
 )
 
 func syncBoardMemberships(ctx context.Context, store *storage.Store, client *datasource.HithinkClient, run int64, target string, now time.Time) (string, error) {
+	if !sectorMembershipMu.TryLock() {
+		return "", errors.New("板块成分正在核验，请稍后重试")
+	}
+	defer sectorMembershipMu.Unlock()
 	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT i.id,i.code FROM market_board b JOIN market_instrument i ON i.id=b.instrument_id WHERE b.active=1 AND b.source='hithink' AND b.board_type='industry' ORDER BY i.code`)
 	if err != nil {
 		return "", err
@@ -75,6 +79,69 @@ func syncBoardMemberships(ctx context.Context, store *storage.Store, client *dat
 	}
 	if len(gaps) > 0 {
 		return report, scheduler.PartialResult(fmt.Sprintf("%s 失败样例：%s", report, strings.Join(sampleErrs, "；")))
+	}
+	// Concept coverage is supplemental. A single retired concept must not
+	// block the downstream industry readiness gate for the whole week.
+	concepts, err := syncConceptMemberships(ctx, store, client, run, target)
+	return report + concepts, err
+}
+
+func syncConceptMemberships(ctx context.Context, store *storage.Store, client *datasource.HithinkClient, run int64, target string) (string, error) {
+	rows, err := store.OLTP.Reader.QueryContext(ctx, `SELECT i.id,i.code,coalesce(i.name,i.code),coalesce(c.id,0),
+	 coalesce((SELECT s.id FROM market_concept_snapshot s WHERE s.concept_id=c.id ORDER BY julianday(s.available_at) DESC,s.id DESC LIMIT 1),0)
+	 FROM market_board b JOIN market_instrument i ON i.id=b.instrument_id
+	 LEFT JOIN market_concept c ON c.instrument_id=i.id AND c.source='hithink'
+	 WHERE b.active=1 AND b.source='hithink' AND b.board_type='concept' ORDER BY 5,i.code`)
+	if err != nil {
+		return "", err
+	}
+	var boards []dueMembership
+	for rows.Next() {
+		var b dueMembership
+		if err := rows.Scan(&b.id, &b.code, &b.name, &b.concept, &b.snapshot); err != nil {
+			rows.Close()
+			return "", err
+		}
+		boards = append(boards, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	gaps := []string{}
+	ok := 0
+	for _, b := range boards {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		start := time.Now().UTC().Format(time.RFC3339Nano)
+		members, e := client.FetchBoardConstituents(ctx, b.code)
+		if e == nil {
+			e = saveSectorConcept(ctx, store, b, target, members)
+		}
+		var missing []catalogGap
+		n := len(members)
+		if e != nil {
+			n = 0
+			missing = []catalogGap{{b.code, e.Error()}}
+			gaps = append(gaps, b.code+" "+b.name+"："+e.Error())
+		} else {
+			ok++
+		}
+		if _, err := recordCatalogFetch(ctx, store, run, map[string]any{"pipeline": "sector_membership_verified", "board_code": b.code, "effective_date": target}, n, missing, start); err != nil {
+			return "", err
+		}
+		if dailyVendorStop(e) {
+			gaps = append(gaps, fmt.Sprintf("概念成分因限流或授权异常中止，剩余 %d 个未核验", len(boards)-ok-len(gaps)))
+			break
+		}
+	}
+	if _, err := store.OLTP.Exec(ctx, `UPDATE data_job_run SET data_gaps=? WHERE id=? AND job_code='data_board_membership'`, marketJSONString(gaps), run); err != nil {
+		return "", err
+	}
+	report := fmt.Sprintf("概念成分核验 %d/%d，失败或未核验保留原快照。", ok, len(boards))
+	if ok == 0 && len(boards) > 0 {
+		return report, scheduler.PartialResult(report)
 	}
 	return report, nil
 }

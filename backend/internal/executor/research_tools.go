@@ -55,7 +55,15 @@ func marketResearchTool(f marketFacts, name, description string, kinds []string,
 			Kind string `json:"kind"`
 			Code string `json:"code"`
 		}
-		if decodeMarketSubmission(raw, &a) != nil || !slices.Contains(kinds, a.Kind) || a.Code != "" && !slices.ContainsFunc(f.Indices, func(b marketBar) bool { return b.Code == a.Code }) {
+		if decodeMarketSubmission(raw, &a) != nil || !slices.Contains(kinds, a.Kind) {
+			return nil, errors.New("RESEARCH_OUT_OF_SCOPE")
+		}
+		if name == "query_market" && a.Kind == "board" {
+			a.Code = strings.TrimSpace(a.Code)
+			if a.Code == "" || len(a.Code) > 96 {
+				return nil, llm.InvalidQuery
+			}
+		} else if a.Code != "" && !slices.ContainsFunc(f.Indices, func(b marketBar) bool { return b.Code == a.Code }) {
 			return nil, errors.New("RESEARCH_OUT_OF_SCOPE")
 		}
 		result := project(a.Kind, a.Code)

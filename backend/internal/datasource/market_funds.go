@@ -135,7 +135,40 @@ func fetchMarketFunds(ctx context.Context, date string, client *http.Client) ([]
 	for _, market := range []struct{ name, code string }{{"SSE Northbound", "SH"}, {"SZSE Northbound", "SZ"}} {
 		before = len(out)
 		if err != nil {
-			gap(market.code+" 北向总成交额缺失", err)
+			// Both mainland exchanges publish their own northbound total in
+			// 100 million CNY (not HKEX's million CNY). Never use ETF-only turnover.
+			var amount, source string
+			var fallbackErr error
+			if market.code == "SH" {
+				var report struct {
+					Result []struct{ TradeDate, TotalAmount string }
+				}
+				source = sse + "services/hkexsc/hgtscsj/hgtcjgk/"
+				fallbackErr = request("https://query.sse.com.cn/commonSoaQuery.do", source, url.Values{"sqlId": {"FW_HGTZL_HGTSCSJ_HGTCJGK_MRTJ"}, "tradeDate": {compact}}, &report)
+				if fallbackErr == nil && len(report.Result) == 1 && report.Result[0].TradeDate == compact {
+					amount = report.Result[0].TotalAmount
+				}
+			} else {
+				var report []struct {
+					Metadata struct{ CatalogID, Subname, TabKey string }
+					Data     []struct{ Label, Total string }
+				}
+				source = szse + "szhk/szhktradeinfo/szdaily/index.html"
+				fallbackErr = request(szse+"api/report/ShowReport/data", source, url.Values{"SHOWTYPE": {"JSON"}, "CATALOGID": {"SGT_SGTJYRB"}, "TABKEY": {"tab1"}, "txtDate": {date}}, &report)
+				if fallbackErr == nil && len(report) > 0 && report[0].Metadata.CatalogID == "SGT_SGTJYRB" && report[0].Metadata.Subname == date && report[0].Metadata.TabKey == "tab1" {
+					for _, row := range report[0].Data {
+						if row.Label == "当日交易总额（亿元人民币）" {
+							amount = row.Total
+							break
+						}
+					}
+				}
+			}
+			if v, ok := parse(amount); ok && !math.IsInf(v*1e8, 0) {
+				add("northbound_turnover", market.code, "CNY", source, v*1e8)
+			} else {
+				gap(market.code+" 北向总成交额缺失（港交所 "+err.Error()+"，本所日报）", fallbackErr)
+			}
 			continue
 		}
 		for _, tab := range stockConnect {
@@ -194,7 +227,7 @@ func fetchMarketFunds(ctx context.Context, date string, client *http.Client) ([]
 			}
 		}
 		before = len(out)
-		err = request(szfund+"api/report/ShowReport/data", szfund+"marketdata/fundslist/index.html", url.Values{"SHOWTYPE": {"JSON"}, "CATALOGID": {"fund_jjgm"}, "TABKEY": {"tab1"}, "loading": {"first"}, "txtDm": {code}}, &szETF)
+		err = request(szfund+"api/report/ShowReport/data", szfund+"marketdata/fundslist/index.html", url.Values{"SHOWTYPE": {"JSON"}, "CATALOGID": {"fund_jjgm"}, "TABKEY": {"tab1"}, "txtStart": {date}, "txtEnd": {date}, "txtDm": {code}}, &szETF)
 		if err == nil && len(szETF) > 0 {
 			for _, row := range szETF[0].Data {
 				if row.Code == code && row.Date == date {

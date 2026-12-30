@@ -76,6 +76,9 @@ func TestSectorRadarFrozenCutoffAndRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	stocks := run.Daily.Stocks
+	if !strings.Contains(strings.Join(run.Gaps, "；"), "当日成交股数无效1只") {
+		t.Fatal(run.Gaps)
+	}
 	if stocks["A"].radarRank() <= 0 || stocks["A"].Resistance != 12 || stocks["B"].radarRank() >= 0 || stocks["C"].Radar != nil {
 		t.Fatalf("frozen: %+v %v", stocks, run.Gaps)
 	}
@@ -90,6 +93,43 @@ func TestSectorRadarFrozenCutoffAndRecall(t *testing.T) {
 	run.Daily = nil
 	if err := json.Unmarshal(raw, &run.Daily); err != nil || run.radarPrompt() != prompt {
 		t.Fatalf("replay %v: %s", err, run.radarPrompt())
+	}
+}
+
+func TestSectorCoverageReasons(t *testing.T) {
+	anchor := time.Date(2026, 12, 9, 15, 0, 0, 0, marketTZ)
+	run := sectorRun{Phase: "postclose", Day: "2026-12-09", Anchor: anchor, Cutoff: anchor.Add(time.Hour)}
+	run.ForDate = "2026-12-10"
+	run.Daily = &sectorSnapshot{AsOf: anchor, CapturedAt: anchor, Stocks: map[string]sectorStock{"A": {}}}
+	run.Boards = map[string]sectorBoard{
+		"I": {Kind: "industry", Members: map[string]int64{"A": 1, "B": 2}},
+		"C": {Kind: "concept", Members: map[string]int64{"A": 1, "B": 2}},
+		"D": {Name: "未收录"},
+		"E": {Name: "无行情", Members: map[string]int64{"Z": 3}},
+	}
+	value := 1e8
+	if err := run.buildSectorSummary(map[string]sectorObservation{"I": {}, "C": {turnover: &value}, "E": {}, "000300.SH": {}}); err != nil {
+		t.Fatal(err)
+	}
+	gaps := strings.Join(run.Gaps, "；")
+	for _, text := range []string{"2个不可评估", "缺涨跌1、缺成分名单1、成分均无可比行情1", "未收录(D)", "2个覆盖不完整", "缺成交额1个", "行业1个、概念1个", "成分去重1只"} {
+		if !strings.Contains(gaps, text) {
+			t.Fatal(text, gaps)
+		}
+	}
+	if !run.Daily.Eligible["I"] || !run.Daily.Eligible["C"] || len(run.Daily.Eligible) != 2 {
+		t.Fatal(run.Daily.Eligible)
+	}
+	bars := make([]indicators.TopicBar, 8)
+	for i := range bars {
+		bars[i] = indicators.TopicBar{Low: 10, High: 10, Close: 10, Volume: 1}
+	}
+	stock := sectorStock{Low: 10, Volume: &value, VolumeUnit: "股"}
+	if _, reason := sectorPullbackResult(stock, bars[:7], "前收链不符"); reason != "前收链不符" {
+		t.Fatal(reason)
+	}
+	if _, reason := sectorPullbackResult(stock, bars, "前收链不符"); reason != "前5日均振幅为零" {
+		t.Fatal(reason)
 	}
 }
 

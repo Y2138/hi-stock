@@ -31,6 +31,41 @@ func runProjection(t *testing.T, f marketFacts, name, kind string) researchAnswe
 	return researchAnswer{}
 }
 
+func TestMarketBoardProjectionScope(t *testing.T) {
+	q := make([]marketBoardFact, 9)
+	for i := range q {
+		q[i] = marketBoardFact{Name: "其他", Ref: "other", Kind: "industry"}
+	}
+	q[4] = marketBoardFact{Name: "半导体设备", Ref: "board:884229.TI:2026-01-05", Code: "884229.TI", Kind: "industry"}
+	g := marketRotation{Kind: "industry", Ref: "group", Comparable: len(q)}
+	g.splitRanking(q)
+	f := marketFacts{TradeDate: "2026-01-05", BoardQuotes: g.ranking, Rotation: []marketRotation{g}}
+	var frozen marketFacts
+	if err := json.Unmarshal([]byte(marketJSONString(f)), &frozen); err != nil {
+		t.Fatal(err)
+	}
+	stage := marketStageFacts(frozen, "recap", "")
+	if marketFactRefs(stage)[q[4].Ref] || strings.Contains(marketJSONString(stage), "半导体") || strings.Contains(marketJSONString(projectMarket(frozen, "rotation", "")), "半导体") {
+		t.Fatal("unrequested board leaked")
+	}
+	tool := marketProjection(frozen)
+	for _, key := range []string{"半导体", "884229.TI"} {
+		out, err := tool.Handler(t.Context(), json.RawMessage(`{"kind":"board","code":"`+key+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := out.(llm.EvidenceResult).Payload.(researchAnswer)
+		if !slices.Equal(a.Refs, []string{q[4].Ref}) || !strings.Contains(marketJSONString(a.Rows), `"rank":5`) {
+			t.Fatal(a)
+		}
+	}
+	for _, bad := range []string{`{"kind":"board"}`, `{"kind":"board","code":"半导体","date":"2026-01-06"}`, `{"kind":"history","code":"884229.TI"}`} {
+		if _, err := tool.Handler(t.Context(), json.RawMessage(bad)); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
 func TestMarketProjectionIntervalsAndHistory(t *testing.T) {
 	const code = "000001.SH"
 	at := time.Date(2026, 12, 15, 10, 0, 0, 0, marketTZ)

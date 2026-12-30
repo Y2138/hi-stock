@@ -153,8 +153,9 @@ func validateMarketDelta(c marketConclusion, f marketFacts) error {
 
 // Each submission is rebuilt from the frozen snapshot, never from a prior prompt.
 func marketStageFacts(f marketFacts, kind, index string) marketFacts {
-	f.StudyDays = nil  // Only the requested sample enters the conversation.
-	f.Hypothesis = nil // Only a successful validate_hypothesis call exposes these refs.
+	f.StudyDays = nil   // Only the requested sample enters the conversation.
+	f.Hypothesis = nil  // Only a successful validate_hypothesis call exposes these refs.
+	f.BoardQuotes = nil // Grant individual board citations only after lookup.
 	f.Intraday = slices.Clone(f.Intraday)
 	slices.SortStableFunc(f.Intraday, func(a, b marketBar) int {
 		if a.Code != b.Code {
@@ -207,6 +208,8 @@ func marketStageFacts(f marketFacts, kind, index string) marketFacts {
 		f.IndexMembers = slices.DeleteFunc(slices.Clone(f.IndexMembers), func(g marketIndexMembers) bool { return g.IndexCode != index })
 		f.Intraday = slices.DeleteFunc(f.Intraday, func(b marketBar) bool { return b.Code != index })
 		f.IntradayIndicators = maps.Clone(f.IntradayIndicators)
+		f.DailyIndicators = maps.Clone(f.DailyIndicators)
+		maps.DeleteFunc(f.DailyIndicators, func(code string, _ marketDailyIndicators) bool { return code != index })
 		for code := range f.IntradayIndicators {
 			if code != index {
 				delete(f.IntradayIndicators, code)

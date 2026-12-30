@@ -143,6 +143,44 @@ func TestCatalogKeepsExistingETFOnOTCConflict(t *testing.T) {
 	}
 }
 
+func TestWeeklyConceptRefreshPreservesFailedAndUnchanged(t *testing.T) {
+	ctx := t.Context()
+	s := maintenanceTestStore(t)
+	now := time.Now()
+	day := now.In(marketTZ).Format(time.DateOnly)
+	for _, q := range []string{
+		`INSERT INTO market_instrument(id,code,name,kind) VALUES(101,'885001.TI','甲','board'),(102,'885002.TI','乙','board')`,
+		`INSERT INTO market_board(instrument_id,board_type,source,active) VALUES(101,'concept','hithink',1),(102,'concept','hithink',1)`,
+		`INSERT INTO data_job_run(id,job_id,job_code,status,created_at,updated_at) VALUES(101,1,'data_board_membership','running','2026-01-01','2026-01-01')`,
+	} {
+		if _, err := s.OLTP.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		items := `[{"thscode":"000001.SZ","name":"样本"},{"thscode":"834683.NQ","name":"非 A 股"}]`
+		if r.URL.Query().Get("thscode") == "885002.TI" {
+			items = `[{"thscode":"834683.NQ","name":"非 A 股"}]`
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"timestamp":%d,"item":%s}}`, now.UnixMilli(), items)
+	}))
+	defer server.Close()
+	client := datasource.NewHithinkClient(server.URL, "fixture")
+	for range 2 {
+		if _, err := syncConceptMemberships(ctx, s, client, 101, day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count, gaps int
+	if err := s.OLTP.Reader.QueryRowContext(ctx, `SELECT (SELECT sum(member_count) FROM market_concept_snapshot),json_array_length(data_gaps) FROM data_job_run WHERE id=101`).Scan(&count, &gaps); err != nil || count != 1 || gaps != 1 {
+		t.Fatal(count, gaps, err)
+	}
+	due, err := dueSectorMemberships(ctx, s, time.Now())
+	if err != nil || len(due) != 1 || due[0].code != "885002.TI" {
+		t.Fatal(due, err)
+	}
+}
+
 func TestCatalogIncompleteDirectory(t *testing.T) {
 	ctx := context.Background()
 	s, err := storage.Open(ctx, t.TempDir())

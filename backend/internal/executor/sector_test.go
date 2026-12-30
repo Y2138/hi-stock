@@ -15,6 +15,13 @@ import (
 	"hi-stock/backend/internal/storage"
 )
 
+func TestSectorFinancialGapSummary(t *testing.T) {
+	got := sectorFinancialGapSummary([]string{"002439.SZ:2025-12-31:inventory", "002439.SZ:2024-12-31:inventory", "002439.SZ:2025-09-30:UNVERIFIED_REPORT_DATE", "600271.SH:2026-09-30:NO_QUALIFIED_DATA", "OTHER"})
+	if strings.Join(got, ";") != "OTHER;002439.SZ 部分报告期缺项：存货、披露日未核实;600271.SH 部分报告期缺项：无合格财报" {
+		t.Fatal(got)
+	}
+}
+
 func TestSectorOpinionRequiresDeliveredMemberAndCannotNominate(t *testing.T) {
 	run := sectorRun{Phase: "postclose"}
 	run.Boards = map[string]sectorBoard{"B": {Members: map[string]int64{"X": 1}}}

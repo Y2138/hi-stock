@@ -343,25 +343,66 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 }
 
 func appendSectorEvidenceGaps(ctx context.Context, tx *sql.Tx, id int64, gaps *[]string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT gaps_json FROM agent_tool_evidence WHERE run_id=? AND gaps_json IS NOT NULL ORDER BY id`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT coalesce(tool_name,''),gaps_json FROM agent_tool_evidence WHERE run_id=? AND gaps_json IS NOT NULL ORDER BY id`, id)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var finance []string
 	for rows.Next() {
-		var raw string
+		var tool, raw string
 		var values []string
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&tool, &raw); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(raw), &values); err != nil {
 			return err
 		}
 		for _, v := range values {
+			if tool == "query_fundamentals" {
+				finance = append(finance, v)
+				continue
+			}
 			if !slices.Contains(*gaps, v) {
 				*gaps = append(*gaps, v)
 			}
 		}
 	}
+	*gaps = append(*gaps, sectorFinancialGapSummary(finance)...)
 	return rows.Err()
+}
+
+// Group repeated code/period gaps in the report only. Tool evidence retains
+// each original field, period and reason for timeline inspection and replay.
+func sectorFinancialGapSummary(values []string) []string {
+	labels := map[string]string{
+		"NO_QUALIFIED_DATA": "无合格财报", "UNVERIFIED_REPORT_DATE": "披露日未核实", "NO_VERIFIED_QUARTER_BASE": "缺可核单季基数",
+		"deducted_parent_profit": "扣非归母净利润", "inventory": "存货", "contract_liabilities": "合同负债", "accounts_receivable": "应收账款",
+		"net_profit": "净利润", "parent_net_profit": "归母净利润", "revenue": "营收", "operating_cashflow": "经营现金流",
+		"cash_capex": "资本开支", "roe": "ROE", "gross_margin": "毛利率", "debt_ratio": "资产负债率",
+	}
+	var order, out []string
+	byCode := map[string][]string{}
+	for _, v := range values {
+		p := strings.Split(v, ":")
+		if len(p) != 3 || labels[p[2]] == "" || !manualShareCode.MatchString(p[0]) {
+			if v == "NO_QUALIFIED_DATA" {
+				v = "部分财报或估值查询无合格记录，以各股已核数据为准"
+			}
+			if !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+			continue
+		}
+		if byCode[p[0]] == nil {
+			order = append(order, p[0])
+		}
+		if !slices.Contains(byCode[p[0]], labels[p[2]]) {
+			byCode[p[0]] = append(byCode[p[0]], labels[p[2]])
+		}
+	}
+	for _, code := range order {
+		out = append(out, code+" 部分报告期缺项："+strings.Join(byCode[code], "、"))
+	}
+	return out
 }

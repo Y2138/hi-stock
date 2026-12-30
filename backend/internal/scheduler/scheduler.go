@@ -315,9 +315,9 @@ func (s *Scheduler) tick(ctx context.Context, now time.Time) {
 			continue
 		}
 		targetDate := today
-		// The morning funds release covers the previous trading session. Keep
-		// the cron claim on its actual occurrence, including after holidays.
-		if j.code == "data_market_funds" && occurrence.Hour() < 15 {
+		// Both the morning release and the late catch-up target the previous
+		// open session. Keep distinct occurrence claims, including after holidays.
+		if j.code == "data_market_funds" {
 			if err := s.store.OLTP.Reader.QueryRowContext(ctx, `SELECT trade_date FROM market_trading_day WHERE is_open=1 AND trade_date<? ORDER BY trade_date DESC LIMIT 1`, today).Scan(&targetDate); err != nil {
 				log.Printf("scheduler data_market_funds: previous session before %s unavailable: %v", today, err)
 				continue

@@ -149,6 +149,7 @@ func runBranchShortlist(ctx context.Context, store *storage.Store, run sectorRun
 	if err != nil {
 		return err
 	}
+	finance := shortlistFinance(ctx, store, run, branch, codes)
 	text := marketJSONType("string")
 	fields := map[string]any{
 		"code":      marketEnum(codes...),
@@ -246,6 +247,9 @@ func runBranchShortlist(ctx context.Context, store *storage.Store, run sectorRun
 		}
 	}
 	prompt := fmt.Sprintf("本派共初选 %d 只标的，请严格按本派选股逻辑横向对比并精选 0–%d 只。以下 JSON 为冻结只读资料：\n%s", len(codes), branchShortlistLimit, data)
+	if len(finance) != 0 {
+		prompt += "\n派内候选财务核对（只读，按实际截止，金额元，利润及经营现金流为年内累计，非单季；net_profit 非归母，_yoy_pct 为同比百分比；as_of_date 仅精确到日，不代表首次公告时间）。趋势派比较盈利质量，短线派核重大风险，不作单一门槛；估值须核日期，缺项或旧数据写入 risk，不推算：\n" + marketJSONString(finance)
+	}
 	opts := llm.LoopOptions{
 		MaxSteps:           5,
 		Timeout:            5 * time.Minute,

@@ -24,6 +24,7 @@ const DefaultHithinkBaseURL = "https://fuyao.aicubes.cn"
 
 var (
 	aShareCodeRe = regexp.MustCompile(`^\d{6}\.(?:SH|SZ|BJ)$`)
+	neeqCodeRe   = regexp.MustCompile(`^\d{6}\.NQ$`)
 	tickerCodeRe = regexp.MustCompile(`^\d{6}\.(?:SH|SZ|BJ|TI|OF)$`)
 	priceCodeRe  = regexp.MustCompile(`^\d{6}\.(?:SH|SZ|BJ|TI)$`)
 	shanghaiLoc  = func() *time.Location {
@@ -524,6 +525,11 @@ func (c *HithinkClient) FetchBoardConstituents(ctx context.Context, boardCode st
 	for _, row := range env.Item {
 		code := strings.ToUpper(strings.TrimSpace(anyStr(row["thscode"])))
 		name := strings.TrimSpace(anyStr(row["name"]))
+		// THS thematic indices can include NEEQ securities. Only known non-A
+		// members are out of scope; unknown or malformed rows still reject the batch.
+		if strings.HasSuffix(boardCode, ".TI") && neeqCodeRe.MatchString(code) {
+			continue
+		}
 		if !aShareCodeRe.MatchString(code) || name == "" {
 			return nil, errors.New("扶摇板块成分身份不完整")
 		}
@@ -533,6 +539,9 @@ func (c *HithinkClient) FetchBoardConstituents(ctx context.Context, boardCode st
 			Name:            name,
 			SourceUpdatedAt: time.UnixMilli(env.Timestamp).UTC().Format(time.RFC3339Nano),
 		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("板块没有可核 A 股成分，保留原名单")
 	}
 	return out, nil
 }

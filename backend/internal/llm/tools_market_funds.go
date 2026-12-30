@@ -30,5 +30,6 @@ func ReadMarketFunds(ctx context.Context, store *storage.Store, date string, cut
  value-lag(value) OVER(PARTITION BY metric,series ORDER BY trade_date) AS change_from_prior_observation,
  CAST(lag(trade_date) OVER(PARTITION BY metric,series ORDER BY trade_date) AS VARCHAR) AS prior_observation_date,
  concat('fund:',metric,':',series,':',trade_date) AS ref FROM latest
- ORDER BY trade_date DESC,CASE WHEN metric='etf_shares' THEN 1 ELSE 0 END,metric,series LIMIT ?`, date, date, cutoff, metric, metric, series, series, series, limit)
+ ORDER BY row_number() OVER(PARTITION BY metric,series ORDER BY trade_date DESC),trade_date DESC,
+ CASE WHEN metric='etf_shares' THEN 1 ELSE 0 END,metric,series LIMIT ?`, date, date, cutoff, metric, metric, series, series, series, limit)
 }

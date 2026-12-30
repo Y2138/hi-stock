@@ -62,6 +62,7 @@ func (run sectorRun) memberStagePrompt(b sectorIdentity, state sectorState) stri
 
 func (b sectorIdentity) nextSessionResearch() string {
 	text := `主动寻找能推翻判断的证据，可比较同行或另一种市场路径，不足时注明覆盖。reason 写明为何值得在适用日关注，entry.price_zone 给可守候范围或留空；condition 明确盘中如何验证，invalidation 写破位和高开错过怎么办。避免用当日整天成交额做次日早盘确认。不得由单日涨幅猜首板，不在候选描述混写其他股票的板数。`
+	text += "融资余额、北向总成交额及ETF份额按次晨披露处理，盘后当日尚未披露不是异常；仅用截止前已披露值，注明所属交易日。成交额、相对强弱与上涨家数可衡量活跃度，不能推算净流入。"
 	switch {
 	case b.trendStyle():
 		text += "趋势波段派：可从个股反查行业与同行，也可从板块集中调整找机会，不要求板块上涨。boards 记录候选归属及展开授权，不代表看好整个板块。可比较趋势回踩、突破、量价承接和相对强弱，注意无量阴跌等反例。只描述实际核过的范围，可全部否决。"

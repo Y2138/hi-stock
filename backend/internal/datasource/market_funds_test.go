@@ -10,6 +10,46 @@ import (
 
 type fundFixture string
 
+type exchangeDailyFixture struct{ stale bool }
+
+func (f exchangeDailyFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+	q := r.URL.Query()
+	status, body := 200, `[]`
+	switch {
+	case r.URL.Host == "www.hkex.com.hk":
+		status = 403
+	case q.Get("sqlId") == "FW_HGTZL_HGTSCSJ_HGTCJGK_MRTJ" && q.Get("tradeDate") == "20261228":
+		body = `{"result":[{"tradeDate":"20261228","totalAmount":"691.78","etfTotalAmount":"17.55"}]}`
+		if f.stale {
+			body = strings.ReplaceAll(body, "20261228", "20261225")
+		}
+	case q.Get("CATALOGID") == "SGT_SGTJYRB" && q.Get("txtDate") == "2026-12-28":
+		body = `[{"metadata":{"catalogid":"SGT_SGTJYRB","subname":"2026-12-28","tabkey":"tab1"},"data":[{"label":"当日ETF交易总额（亿元人民币）","total":"20.66"},{"label":"当日交易总额（亿元人民币）","total":"739.97"}]}]`
+		if f.stale {
+			body = strings.ReplaceAll(body, "2026-12-28", "2026-12-25")
+		}
+	case q.Get("CATALOGID") == "fund_jjgm" && q.Get("txtStart") == "2026-12-28" && q.Get("txtEnd") == "2026-12-28":
+		body = `[{"data":[{"size_date":"2026-12-28","fund_code":"159915","current_size":"5,000"}]}]`
+	}
+	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestMarketFundsExchangeDailyFallback(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		facts, gaps := fetchMarketFunds(t.Context(), "2026-12-28", &http.Client{Transport: exchangeDailyFixture{stale}})
+		if len(facts) == 0 || facts[len(facts)-1].Value != 5000e4 || facts[len(facts)-1].Series != "159915.SZ" {
+			t.Fatal(facts, gaps)
+		}
+		if stale {
+			if len(facts) != 1 || strings.Count(strings.Join(gaps, " "), "HTTP 403") != 2 {
+				t.Fatal(facts, gaps)
+			}
+		} else if len(facts) != 3 || facts[0].Series != "SH" || facts[0].Value != 691.78e8 || facts[1].Series != "SZ" || facts[1].Value != 739.97e8 || strings.Contains(strings.Join(gaps, " "), "北向") {
+			t.Fatal(facts, gaps)
+		}
+	}
+}
+
 func (hk fundFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	status, body := 200, `[]`
 	switch r.URL.Host {

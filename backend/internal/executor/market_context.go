@@ -32,6 +32,8 @@ type marketRotation struct {
 	Rising     int               `json:"rising"`
 	Leaders    []marketBoardFact `json:"leaders"`
 	Laggards   []marketBoardFact `json:"laggards"`
+	// Only the market analysis snapshot keeps the full ranking, not digest consumers.
+	ranking []marketBoardFact
 
 	Lunch *boardLunchComparison `json:"since_1130,omitempty"`
 }
@@ -63,6 +65,7 @@ func readMarketContext(ctx context.Context, s *storage.Store, r marketRun, f *ma
 		return err
 	}
 	for _, group := range f.Rotation {
+		f.BoardQuotes = append(f.BoardQuotes, group.ranking...)
 		if group.Comparable == 0 {
 			f.Gaps = append(f.Gaps, "缺截止前可比板块日线："+group.Kind)
 		}
@@ -165,12 +168,15 @@ func readMarketRotation(ctx context.Context, s *storage.Store, date string, cuto
 				g.Rising++
 			}
 		}
-		if len(q) > 0 {
-			g.Leaders = q[:min(4, len(q))]
-			g.Laggards = q[max(min(4, len(q)), len(q)-4):]
-		}
+		g.splitRanking(q)
 	}
 	return groups, nil
+}
+
+func (g *marketRotation) splitRanking(q []marketBoardFact) {
+	first := min(4, len(q))
+	last := max(first, len(q)-4)
+	g.Leaders, g.Laggards, g.ranking = q[:first], q[last:], q
 }
 
 func readMarketStructure(ctx context.Context, s *storage.Store, date string, cutoff time.Time) ([]marketStructureFact, error) {

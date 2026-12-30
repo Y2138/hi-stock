@@ -39,7 +39,7 @@ func marketSources(f marketFacts) []llm.RegisteredTool {
 			a.Rows = rows
 			return a
 		}),
-		marketResearchTool(f, "query_fundamentals", "仅提供事实日冻结市场资金（funds），不传 code；北向成交额不是净流入。财报与估值未冻结。", []string{"funds", "financials", "valuation"}, func(kind, code string) researchAnswer {
+		marketResearchTool(f, "query_fundamentals", "仅提供冻结截止时各系列最新已披露市场资金（funds），不传 code。按 trade_date 区分所属交易日，北向成交额不是净流入。财报与估值未冻结。", []string{"funds", "financials", "valuation"}, func(kind, code string) researchAnswer {
 			if code != "" {
 				return marketSourceGap("仅提供市场系列，不支持按代码查询")
 			}
@@ -85,14 +85,18 @@ func marketSourceFunds(f marketFacts) researchAnswer {
 			a.Gaps = append(a.Gaps, "非授权市场系列或单位无效")
 		case !marketSourceURL(source) || r["ref"] != ref:
 			a.Gaps = append(a.Gaps, "资金缺有效来源或引用")
-		case date == "" || date != f.TradeDate:
-			a.Gaps = append(a.Gaps, "非事实日资金已排除，不以旧值代替")
+		case date == "" || date > f.TradeDate:
+			a.Gaps = append(a.Gaps, "资金所属日无效或晚于事实日")
 		case available.IsZero() || available.After(f.Cutoff) || available.In(marketTZ).Format(time.DateOnly) < date:
 			a.Gaps = append(a.Gaps, "资金可用时间无效或晚于知识截止")
 		case !ok || value < 0 || math.IsNaN(value) || math.IsInf(value, 0):
 			a.Gaps = append(a.Gaps, "资金数值缺失或无效")
 		default:
-			rows = append(rows, map[string]any{"ref": ref, "metric": metric, "series": series, "trade_date": date, "value": value, "unit": r["unit"], "source_url": source, "available_at": available})
+			// ReadMarketFunds orders each series newest first, including legacy snapshots.
+			if slices.ContainsFunc(rows, func(row map[string]any) bool { return row["metric"] == metric && row["series"] == series }) {
+				continue
+			}
+			rows = append(rows, map[string]any{"ref": ref, "metric": metric, "series": series, "trade_date": date, "value": value, "unit": r["unit"], "source_url": source, "available_at": available, "prior_observation_date": r["prior_observation_date"], "change_from_prior_observation": r["change_from_prior_observation"]})
 			a.Refs = append(a.Refs, ref)
 		}
 	}

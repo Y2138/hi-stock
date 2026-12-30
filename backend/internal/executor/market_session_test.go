@@ -2,9 +2,57 @@ package executor
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestMarketDailyIndicators(t *testing.T) {
+	s := maintenanceTestStore(t)
+	db := s.OLAP.DB
+	_, err := db.Exec(`INSERT INTO market_instrument(id,code,kind) VALUES(1,'000001.SH','index'),(2,'000300.SH','index');
+	INSERT INTO market_trading_day(trade_date,is_open,fetched_at) SELECT date '2026-01-01'+i::int,true,'2026-01-01T00:00:00Z' FROM range(61) AS t(i);
+	INSERT INTO market_bar(instrument_id,freq,bar_date,bar_time,close,fetched_at)
+	SELECT id,'day',trade_date,trade_date AT TIME ZONE 'UTC',100+date_diff('day',date '2026-01-01',trade_date),trade_date AT TIME ZONE 'UTC'+interval 8 hour
+	FROM market_trading_day CROSS JOIN market_instrument WHERE id=1 OR (id=2 AND trade_date<>date '2026-02-20');
+	INSERT INTO market_bar(instrument_id,freq,bar_date,bar_time,close,fetched_at) VALUES(1,'day','2026-03-02','2026-03-02T07:00:00Z',999,'2026-03-02T10:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points, err := readDailyIndicators(t.Context(), db, "2026-03-02", time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, short := points["000001.SH"], points["000300.SH"]
+	if p.Samples != 61 || *p.MA60 != 130.5 || *p.RSI14 != 100 || p.MACDHist == nil || p.Returns["60d"] != 60 || short.Samples != 10 || short.MA20 != nil {
+		t.Fatal(points)
+	}
+	f := marketFacts{DailyIndicators: points}
+	stage := marketStageFacts(f, "postclose", "000001.SH")
+	if len(stage.DailyIndicators) != 1 || len(f.DailyIndicators) != 2 || !marketFactRefs(stage)[p.Ref] || !strings.Contains(marketStageInput(stage, nil), "次晨披露") {
+		t.Fatal(stage)
+	}
+}
+
+func TestDailyIndicatorsLegacyIndexLabel(t *testing.T) {
+	s := maintenanceTestStore(t)
+	db := s.OLAP.DB
+	_, err := db.Exec(`INSERT INTO market_instrument(id,code,kind) VALUES(1,'000688.SH','index');
+	INSERT INTO market_trading_day(trade_date,is_open,fetched_at) SELECT date '2026-11-25'+i::int,true,'2026-11-01T00:00:00Z' FROM range(10) AS t(i);
+	INSERT INTO market_bar(instrument_id,freq,bar_date,bar_time,close,fetched_at,channel,adjustment)
+	SELECT 1,'day',trade_date,trade_date AT TIME ZONE 'UTC',100,trade_date AT TIME ZONE 'UTC'+interval 8 hour,
+	case when trade_date=date '2026-11-26' then 'other' else 'hithink' end,'forward' FROM market_trading_day`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	for day, want := range map[string]int{"2026-12-03": 7, "2026-12-04": 0} {
+		points, err := readDailyIndicators(t.Context(), db, day, cutoff)
+		if err != nil || points["000688.SH"].Samples != want {
+			t.Fatal(day, points, err)
+		}
+	}
+}
 
 func TestMarketRanking(t *testing.T) {
 	a, b := -0.05, -0.15

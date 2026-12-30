@@ -17,6 +17,7 @@ import (
 type ResearchDataTarget struct {
 	Code                         string
 	Minute, Financial, Valuation bool
+	FinancialHistory             bool // Retrieve multiple verified periods instead of only the latest.
 }
 
 type ResearchDataGap struct {
@@ -146,6 +147,7 @@ func ensureResearchData(ctx context.Context, s *storage.Store, day string, targe
 		old := byCode[t.Code]
 		t.Minute = t.Minute || old.Minute
 		t.Financial = t.Financial || old.Financial
+		t.FinancialHistory = t.FinancialHistory || old.FinancialHistory
 		t.Valuation = t.Valuation || old.Valuation
 		byCode[t.Code] = t
 		if len(byCode) > 100 {
@@ -156,6 +158,16 @@ func ensureResearchData(ctx context.Context, s *storage.Store, day string, targe
 		return nil
 	}
 	codes := slices.Sorted(maps.Keys(byCode))
+	// Preserve the host's preselection order when the history request is
+	// time-boxed. Other research workflows retain their sorted requests.
+	if slices.ContainsFunc(targets, func(t ResearchDataTarget) bool { return t.FinancialHistory }) {
+		codes = codes[:0]
+		for _, target := range targets {
+			if _, ok := byCode[target.Code]; ok && !slices.Contains(codes, target.Code) {
+				codes = append(codes, target.Code)
+			}
+		}
+	}
 	// Before close manualStockBatch freezes completed intervals in this run only.
 	// Intraday requests must not update the official 30m series.
 	var need uint8
@@ -188,7 +200,12 @@ func ensureResearchData(ctx context.Context, s *storage.Store, day string, targe
 		}
 		ids[code] = id
 		t := byCode[code]
-		t.Financial = t.Financial && period < quarter && !checked
+		if t.Financial && t.FinancialHistory {
+			// A single recent snapshot does not establish multi-year coverage.
+			t.Financial = !checked
+		} else {
+			t.Financial = t.Financial && period < quarter && !checked
+		}
 		t.Valuation = t.Valuation && !valued && !now.Before(valuationStart)
 		byCode[code] = t
 		if at != nil && at.In(marketTZ).Format(time.DateOnly) == day {
@@ -288,6 +305,16 @@ func ensureResearchData(ctx context.Context, s *storage.Store, day string, targe
 	for i, code := range fins {
 		if ctx.Err() != nil || clock().In(marketTZ).Format(time.DateOnly) != day {
 			return remaining(nil, fins[i:], "补采超时或跨日，未全部完成")
+		}
+		if byCode[code].FinancialHistory {
+			quotes, _, err := vendor.FetchFundamentalHistory(ctx, code, 16)
+			if dailyVendorStop(err) {
+				return remaining(nil, fins[i:], "补采遇到限流或授权异常，已停止")
+			}
+			if err != nil || !storeSectorHistory(ctx, db, ids[code], day, quotes, clock) {
+				gaps = append(gaps, ResearchDataGap{code, "financial", "未完整取得披露日期可核的财报"})
+			}
+			continue
 		}
 		q, e := vendor.FetchLatestFundamental(ctx, code)
 		if dailyVendorStop(e) {

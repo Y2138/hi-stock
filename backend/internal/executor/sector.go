@@ -277,7 +277,10 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 		run.Daily.ResearchVersion = "entry.v2"
 		run.Daily.TrendDiscovery = run.radarPrompt()
 		run.Daily.Hash = run.summaryHash()
-		run.Gaps = append(run.Gaps, "板块未提供资金流和当日资讯；财务与估值仅以已核取的本地记录为准")
+		if !simulation && string(snapshot["simulation"]) != "true" && string(snapshot["shadow_product"]) != "true" {
+			run.prepareSectorFinance(ctx, store)
+		}
+		run.Gaps = append(run.Gaps, "未提供直接板块资金净流入，成交额和量价强弱不等于净流入")
 	}
 	snapshot["sector_runtime"], err = json.Marshal(run.sectorFrozen)
 	if err != nil {

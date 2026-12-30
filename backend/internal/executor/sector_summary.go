@@ -163,7 +163,9 @@ func (run *sectorRun) buildSectorSummary(quotes map[string]sectorObservation) er
 		summary.WriteString(" 低/收/高；全部为当日15:00收盘，源日线的日期标签不是成交时间")
 	}
 	summary.WriteString("；-为缺项，×不可选。仅代表已覆盖部分，重叠成分不可累加。\n")
-	partial := 0
+	var noQuote, noRoster, noValid, partial, noTurnover, partialIndustry, partialConcept int
+	var unavailable []string
+	missingMembers := map[string]bool{}
 	for _, code := range slices.Sorted(maps.Keys(run.Boards)) {
 		board := run.Boards[code]
 		kind := "I"
@@ -206,6 +208,7 @@ func (run *sectorRun) buildSectorSummary(quotes map[string]sectorObservation) er
 			summary.WriteString(" -")
 		}
 		if !ok {
+			noQuote++
 			if run.Live != nil {
 				summary.WriteString(" ×缺实时涨跌")
 			} else {
@@ -213,20 +216,47 @@ func (run *sectorRun) buildSectorSummary(quotes map[string]sectorObservation) er
 			}
 		}
 		if valid == 0 {
-			summary.WriteString(" ×缺有效成分")
+			if len(board.Members) == 0 {
+				noRoster++
+				summary.WriteString(" ×缺有效成分（无名单）")
+			} else {
+				noValid++
+				summary.WriteString(" ×缺有效成分（均无可比行情）")
+			}
 		} else if ok {
 			s.Eligible[code] = true
 			if valid < len(board.Members) || q.turnover == nil {
 				partial++
 			}
+			if q.turnover == nil {
+				noTurnover++
+			}
+			if valid < len(board.Members) {
+				if kind == "C" {
+					partialConcept++
+				} else {
+					partialIndustry++
+				}
+				for stock, id := range board.Members {
+					if _, found := s.Stocks[stock]; !found || id <= 0 {
+						missingMembers[stock] = true
+					}
+				}
+			}
+		}
+		if !s.Eligible[code] && len(unavailable) < 3 {
+			unavailable = append(unavailable, board.Name+"("+code+")")
 		}
 		summary.WriteByte('\n')
 	}
 	if len(s.Eligible) == 0 {
 		return errors.New("SECTOR_QUOTES_MISSING：没有同时具备当日行情和有效成分的板块")
 	}
-	if n := len(run.Boards) - len(s.Eligible); n > 0 || partial > 0 {
-		run.Gaps = append(run.Gaps, fmt.Sprintf("共%d个板块：%d个缺当日涨跌或有效成分不可评估，%d个成交额或成分行情覆盖不完整", len(run.Boards), n, partial))
+	if n := len(run.Boards) - len(s.Eligible); n > 0 {
+		run.Gaps = append(run.Gaps, fmt.Sprintf("共%d个板块，%d个不可评估（原因可重叠：缺涨跌%d、缺成分名单%d、成分均无可比行情%d），如%s", len(run.Boards), n, noQuote, noRoster, noValid, strings.Join(unavailable, "、")))
+	}
+	if partial > 0 {
+		run.Gaps = append(run.Gaps, fmt.Sprintf("可评估%d个板块中%d个覆盖不完整（原因可重叠）：缺成交额%d个，成分行情不全涉及行业%d个、概念%d个，缺可比行情的成分去重%d只；不能据此判定停牌", len(s.Eligible), partial, noTurnover, partialIndustry, partialConcept, len(missingMembers)))
 	}
 	s.Summary = summary.String()
 	s.Hash = run.summaryHash()

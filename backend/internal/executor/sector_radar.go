@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -51,18 +52,26 @@ func (run *sectorRun) freezeSectorRadar(ctx context.Context, store *storage.Stor
 	run.Daily.studyBars = bars
 	run.Daily.studyBreaks = reasons
 	covered := 0
+	missing := map[string]int{}
 	for code, stock := range run.Daily.Stocks {
 		history := bars[code]
 		stock.Resistance, stock.Basis, stock.Evidence = indicators.StrongResistance(history, stock.Price)
-		stock.Radar = sectorPullback(stock, history)
+		var reason string
+		stock.Radar, reason = sectorPullbackResult(stock, history, reasons[code])
 		if stock.Radar != nil {
 			covered++
+		} else {
+			missing[reason]++
 		}
 		stock.Deep = sectorDeepHistory(history, stock)
 		run.Daily.Stocks[code] = stock
 	}
 	if covered < len(run.Daily.Stocks) {
-		run.Gaps = append(run.Gaps, fmt.Sprintf("缩量回踩可比%d/%d只；其余缺同基准连续前8日、有效股数或可比高低价，不作无信号处理", covered, len(run.Daily.Stocks)))
+		var counts []string
+		for _, reason := range slices.Sorted(maps.Keys(missing)) {
+			counts = append(counts, fmt.Sprintf("%s%d只", reason, missing[reason]))
+		}
+		run.Gaps = append(run.Gaps, fmt.Sprintf("缩量回踩可比%d/%d只；其余%s，不作无信号处理", covered, len(run.Daily.Stocks), strings.Join(counts, "、")))
 	}
 	return nil
 }
@@ -109,8 +118,22 @@ func computeBigTrend(price float64, allBars []indicators.TopicBar) (ma20, ma60, 
 }
 
 func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
-	if len(allBars) < 8 || s.Low <= 0 || s.VolumeUnit != "股" || s.Volume == nil || *s.Volume <= 0 {
-		return nil
+	r, _ := sectorPullbackResult(s, allBars, "")
+	return r
+}
+
+func sectorPullbackResult(s sectorStock, allBars []indicators.TopicBar, historyBreak string) (*sectorRadar, string) {
+	if len(allBars) < 8 {
+		if historyBreak == "" {
+			historyBreak = "同基准历史不足8日"
+		}
+		return nil, historyBreak
+	}
+	if s.Low <= 0 {
+		return nil, "当日高低价无效"
+	}
+	if s.VolumeUnit != "股" || s.Volume == nil || *s.Volume <= 0 {
+		return nil, "当日成交股数无效"
 	}
 	ma20, ma60, trend20Pct, bigTrend, hasLong := computeBigTrend(s.Price, allBars)
 	bars := allBars[len(allBars)-8:]
@@ -122,7 +145,7 @@ func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
 	low := bars[0].Low
 	for i, b := range bars {
 		if b.Volume <= 0 {
-			return nil
+			return nil, "前8日成交股数无效"
 		}
 		if i < 6 {
 			base += b.Volume
@@ -141,7 +164,7 @@ func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
 		low = min(low, b.Low)
 	}
 	if r.Range <= 0 {
-		return nil
+		return nil, "前5日均振幅为零"
 	}
 	r.VolumeRatio = *s.Volume / (prior5 / 5)
 	r.RecentRatio = ((recent + *s.Volume) / 3) / (base / 6)
@@ -149,7 +172,7 @@ func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
 	r.Push = advance / r.Range
 	r.Fading = s.Price < r.Reclaim && r.Reclaim < bars[6].Close && bars[6].Close < bars[5].Close
 	if math.IsInf(r.VolumeRatio+r.RecentRatio+math.Abs(r.Distance), 0) {
-		return nil
+		return nil, "量价比值溢出"
 	}
 	// Compare non-overlapping windows: a quiet multi-day base need not shrink every day.
 	shrink := min(r.VolumeRatio, r.RecentRatio)
@@ -164,7 +187,7 @@ func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
 	case r.Push >= 1 && pullback >= 0.5 && shrink <= 0.85 && r.VolumeRatio < 1.2 && r.Distance >= -0.25:
 		if hasLong && !bigTrend {
 			r.Signal, r.Rank = "非多头大趋势，暂不作回踩", 0
-			return r
+			return r, ""
 		}
 		r.Signal = "缩量回踩"
 		if s.Price < r.Low {
@@ -181,7 +204,7 @@ func sectorPullback(s sectorStock, allBars []indicators.TopicBar) *sectorRadar {
 			r.Rank /= 2
 		}
 	}
-	return r
+	return r, ""
 }
 
 // sectorIntradayPullback evaluates big-trend shrinking pullback using completed

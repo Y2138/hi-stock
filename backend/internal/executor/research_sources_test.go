@@ -55,6 +55,18 @@ func TestResearchSources(t *testing.T) {
 	}
 }
 
+func TestResearchFundsNextMorning(t *testing.T) {
+	at := time.Date(2026, 1, 5, 17, 45, 0, 0, marketTZ)
+	f := marketFacts{TradeDate: "2026-01-05", Cutoff: at}
+	for _, date := range []string{"2026-01-06", "2026-01-02", "2025-12-31"} {
+		f.Funds = append(f.Funds, map[string]any{"metric": "margin_balance", "series": "SH", "unit": "CNY", "value": 10., "source_url": "https://www.sse.com.cn/", "available_at": at, "trade_date": date, "ref": "fund:margin_balance:SH:" + date})
+	}
+	a := marketSourceFunds(f)
+	if !slices.Equal(a.Refs, []string{"fund:margin_balance:SH:2026-01-02"}) || len(a.Gaps) != 1 {
+		t.Fatal(a)
+	}
+}
+
 func TestResearchSourcesMissing(t *testing.T) {
 	tools := marketSources(marketFacts{Indices: []marketBar{{Code: "index"}}})
 	for _, arg := range []string{`{"kind":"events"}`, `{"kind":"funds"}`, `{"kind":"funds","code":"index"}`, `{"kind":"financials"}`, `{"kind":"valuation"}`} {

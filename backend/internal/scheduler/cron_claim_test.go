@@ -97,7 +97,7 @@ func TestSectorFormalRerunClaimsOnlyTodaysFailedCronOnce(t *testing.T) {
 	}
 }
 
-func TestFundsMorningClaimsPreviousOpenDay(t *testing.T) {
+func TestFundsMorningAndCatchupClaimPreviousOpenDay(t *testing.T) {
 	ctx := t.Context()
 	store, err := storage.Open(ctx, t.TempDir())
 	if err != nil {
@@ -122,7 +122,7 @@ func TestFundsMorningClaimsPreviousOpenDay(t *testing.T) {
 	for _, tc := range []struct {
 		day, hour int
 		want      string
-	}{{14, 8, "2026-12-11"}, {14, 17, "2026-12-14"}, {15, 8, "2026-12-14"}} {
+	}{{14, 8, "2026-12-11"}, {14, 17, "2026-12-11"}, {15, 8, "2026-12-14"}} {
 		now := time.Date(2026, 12, tc.day, tc.hour, 30, 0, 0, s.loc)
 		s.tick(ctx, now)
 		select {

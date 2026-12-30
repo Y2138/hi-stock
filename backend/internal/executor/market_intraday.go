@@ -135,6 +135,9 @@ func acquireMarketIntraday(ctx context.Context, store *storage.Store, run *marke
 	}
 	if len(rotation) > 0 {
 		facts.Rotation = rotation
+		for _, group := range rotation {
+			facts.BoardQuotes = append(facts.BoardQuotes, group.ranking...)
+		}
 	}
 	facts.Gaps = append(facts.Gaps, rotationGaps...)
 	if len(structure) > 0 {
@@ -254,7 +257,7 @@ func intradayRotation(ctx context.Context, store *storage.Store, pack *intradayQ
 	// 兜底读取上一交易日收盘价，防止部分板块快照缺少 prev_close。
 	prevCloseByID := map[int64]float64{}
 	if previousDay != "" && store.OLAP != nil && store.OLAP.DB != nil {
-		if pRows, pErr := store.OLAP.DB.QueryContext(ctx, `SELECT instrument_id, close FROM market_bar WHERE instrument_id IN (SELECT unnest(?::BIGINT[])) AND freq='day' AND bar_date=?::DATE AND close>0 AND isfinite(close) AND COALESCE(adjustment,'none') IN ('none','raw','') QUALIFY row_number() OVER(PARTITION BY instrument_id ORDER BY fetched_at DESC,bar_time DESC,channel)=1`, ids, previousDay); pErr == nil {
+		if pRows, pErr := store.OLAP.DB.QueryContext(ctx, `SELECT instrument_id, close FROM market_bar WHERE instrument_id IN (SELECT unnest(?::BIGINT[])) AND freq='day' AND bar_date=?::DATE AND fetched_at<=? AND bar_time<=? AND close>0 AND isfinite(close) AND COALESCE(adjustment,'none') IN ('none','raw','') QUALIFY row_number() OVER(PARTITION BY instrument_id ORDER BY fetched_at DESC,bar_time DESC,channel)=1`, ids, previousDay, pack.CapturedAt, pack.AsOf); pErr == nil {
 			for pRows.Next() {
 				var id int64
 				var c float64
@@ -310,8 +313,7 @@ func intradayRotation(ctx context.Context, store *storage.Store, pack *intradayQ
 			}
 		}
 		if len(q) > 0 {
-			g.Leaders = q[:min(4, len(q))]
-			g.Laggards = q[max(min(4, len(q)), len(q)-4):]
+			g.splitRanking(q)
 		} else if g.Kind == "concept" {
 			gaps = append(gaps, "概念板块实时涨跌数据缺失，暂无法判断题材强弱")
 		} else {
