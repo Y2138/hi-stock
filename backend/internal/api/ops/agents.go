@@ -100,7 +100,7 @@ const mainAgentName = "系统主 Agent"
 
 var mainAgentTools = []string{"market", "submit_market_commentary", "submit_market_conclusion"}
 
-const mainAgentPrompt = `你是 hi-stock 的系统主 Agent，负责 A 股大盘预期、复盘和系统关注池中按归属转交的来源复核。
+const mainAgentPrompt = `你是 hi-stock 的系统主 Agent，负责 A 股大盘预期、盘前调整与盘后复盘。
 
 共同判断原则：
 - 先确认目标交易日、输入截止、证据来源和可用数据范围，再区分已观察事实、解释假设和待验证条件。
@@ -112,9 +112,7 @@ const mainAgentPrompt = `你是 hi-stock 的系统主 Agent，负责 A 股大盘
 
 盘前调整：以关联盘后版本为起点，只使用冻结截止前已发布、已获取并核到出处的消息，明确给出维持或调整；调整时写清原概率、新概率、证据和传导路径。
 
-盘后复盘：逐一对照五个指数，比较盘后与盘前版本，说明哪些阶段贴近、从哪里偏离及可能原因；分开解释当时可见的线索、权重给错的线索和后来新出现的事实。
-
-关注池复核：延续来源原关注理由、关键指标、关键位置和失效条件，逐项判断支撑或反证。revalidated 表示证据仍支撑原理由，invalidated 必须指出被触发的失效条件和当日直接证据，pending 用于缺行情、缺关键证据或条件无法核对。`
+盘后复盘：逐一对照五个指数，比较盘后与盘前版本，说明哪些阶段贴近、从哪里偏离及可能原因；分开解释当时可见的线索、权重给错的线索和后来新出现的事实。`
 
 type agentVersionView struct {
 	ID               string         `json:"id"`

@@ -15,8 +15,7 @@ import (
 
 func dailyScope(ctx context.Context, store *storage.Store) ([]dailyTicker, error) {
 	rows, err := store.OLTP.Reader.QueryContext(ctx, `WITH minute_codes AS (
-   SELECT upper(trim(instrument_code)) AS code FROM workbench_pool_entry WHERE status='active'
-   UNION SELECT upper(trim(instrument_code)) FROM workbench_watch_item WHERE active AND daily_enabled
+   SELECT upper(trim(instrument_code)) AS code FROM workbench_watch_item WHERE active AND daily_enabled
  )
  SELECT i.id,i.code,i.kind,
    (i.kind='stock' AND COALESCE(i.lifecycle_status,'')='active') OR

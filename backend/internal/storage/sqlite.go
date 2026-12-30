@@ -53,6 +53,10 @@ func openSQLite(ctx context.Context, dataDir string) (*SQLiteStore, error) {
 		_ = writer.Close()
 		return nil, fmt.Errorf("seed research agents: %w", err)
 	}
+	if err := RetireLegacyData(ctx, store); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("retire legacy data: %w", err)
+	}
 
 	reader, err := sql.Open(sqliteDriverName, sqliteDSN(path, true))
 	if err != nil {

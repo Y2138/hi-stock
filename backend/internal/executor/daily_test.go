@@ -189,3 +189,35 @@ func TestDailyCollectionFixtures(t *testing.T) {
 	scalar(`SELECT count(*) FROM market_bar WHERE bar_date NOT IN ('2026-12-07','2026-12-08')`, 0)
 	scalar(`SELECT count(*) FROM market_bar WHERE instrument_id IN (11,12,99)`, 0)
 }
+
+func TestDailyScopeExcludesLegacyPool(t *testing.T) {
+	ctx := context.Background()
+	s, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, stmt := range []string{
+		`INSERT INTO market_instrument(id,code,name,kind,lifecycle_status) VALUES (1,'600001.SH','自选股','stock','active'),(2,'600003.SH','旧关注池股','stock','active')`,
+		`INSERT INTO workbench_watch_item(instrument_code,active,daily_enabled) VALUES ('600001.SH',1,1)`,
+		`INSERT INTO workbench_pool_entry(pool,instrument_code,status) VALUES ('attention','600003.SH','active')`,
+	} {
+		if _, err := s.OLTP.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scope, err := dailyScope(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, item := range scope {
+		found[item.code] = item.minute
+	}
+	if !found["600001.SH"] {
+		t.Fatalf("expected active watch item in minute scope, got %+v", scope)
+	}
+	if found["600003.SH"] {
+		t.Fatalf("legacy active pool entry must not enter minute scope, got %+v", scope)
+	}
+}

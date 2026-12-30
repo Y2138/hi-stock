@@ -1922,7 +1922,7 @@ func (a *API) readTaskAgents(ctx context.Context, code string) (map[string]any, 
 	ownerRule := any(nil)
 	managePath := any(nil)
 	if owner, exists := ownerResolvedTasks[code]; exists {
-		ownerRule = "关注池按来源责任 Agent、自选按标的配置复核 Agent，任务级统一绑定不生效"
+		ownerRule = "自选按标的配置复核 Agent，任务级统一绑定不生效"
 		managePath = owner.ManagePath
 	}
 	if code == scheduler.ValueResearchJobCode && !definition.independentValue() {

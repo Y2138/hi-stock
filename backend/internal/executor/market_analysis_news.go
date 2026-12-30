@@ -20,7 +20,7 @@ import (
 
 const marketNewsFeed = "https://flash-api.jin10.com/get_flash_list?channel=-8200"
 const marketNewsWindow = 36 * time.Hour
-const marketNewsCoverageGap = "原冻结来源仅有金十公开快讯，未覆盖其他网页来源及关注池逐标的检索"
+const marketNewsCoverageGap = "原冻结来源仅有金十公开快讯，未覆盖其他网页来源及自选逐标的检索"
 
 type marketNewsSubmission struct {
 	MarketBias   string           `json:"market_bias"`
@@ -388,7 +388,11 @@ func collectMarketNews(ctx context.Context, s *storage.Store, r marketRun, b Fro
 	}
 	marketQueries := len(queries)
 	window := now.AddDate(0, 0, -1).Format(time.DateOnly) + " 15:00 至北京时间 " + now.Format("2006-01-02 15:04") + " 发布的新闻原文，排除行情页："
-	rows, err := s.OLTP.Reader.QueryContext(ctx, `SELECT t.code,COALESCE(i.name,'') FROM (SELECT instrument_code AS code FROM workbench_pool_entry WHERE status='active' UNION SELECT instrument_code AS code FROM workbench_watch_item WHERE active=1) t LEFT JOIN market_instrument i ON i.code=t.code ORDER BY t.code`)
+	rows, err := s.OLTP.Reader.QueryContext(ctx, `SELECT w.instrument_code, COALESCE(i.name, '')
+	  FROM workbench_watch_item w
+	  LEFT JOIN market_instrument i ON i.code = w.instrument_code
+	 WHERE w.active = 1
+	 ORDER BY w.instrument_code`)
 	if err != nil {
 		return fact, fmt.Errorf("读取盘前公开标的目录: %w", err)
 	}
@@ -410,7 +414,7 @@ func collectMarketNews(ctx context.Context, s *storage.Store, r marketRun, b Fro
 	}
 	rows.Close()
 	if len(queries) == marketQueries {
-		fact.Gaps = append(fact.Gaps, "关注池与自选无可检索标的，仅覆盖市场消息")
+		fact.Gaps = append(fact.Gaps, "自选无可检索标的，仅覆盖市场消息")
 	}
 	var key, base string
 	if slices.Contains(b.Tools, "web_search") {
