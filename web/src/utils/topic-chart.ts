@@ -258,6 +258,8 @@ export function chainRoleLabel(role: string | null | undefined): string {
     case "integrated_leader": return "一体化龙头";
     case "cost_leader": return "低成本龙头";
     case "midstream_smelting": return "中游冶炼加工";
+    case "wind_turbine": return "风电整机";
+    case "wind_component": return "风电零部件";
     default: return "产业链标的";
   }
 }

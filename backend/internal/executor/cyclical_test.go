@@ -7,9 +7,84 @@ import (
 	"testing"
 	"time"
 
+	"hi-stock/backend/internal/datasource"
 	"hi-stock/backend/internal/llm"
 	"hi-stock/backend/internal/storage"
 )
+
+func TestIndustryEvidenceAndConflict(t *testing.T) {
+	if validIndustryEvent("gold", "冶金矿山设备中标") || validIndustryEvent("steel", "高炉开工率下降") || validIndustryEvent("coal", "煤矿将在下月复产") || !validIndustryEvent("wind", "风电项目已完成并网") {
+		t.Fatal("industry event scope or completion mismatch")
+	}
+	ctx := context.Background()
+	s, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	spec := industryTargets[0]
+	a := datasource.IndustryArticle{Day: "2026-01-02", Publisher: "甲", URL: "https://example.com/a", Text: "铜精矿现货TC在上月回落，12月31日当周报-12美元/干吨"}
+	now, _ := time.Parse(time.DateOnly, a.Day)
+	c, ok := spec.candidate(a, spec.match.FindStringSubmatch(a.Text), now)
+	if !ok || c.End != "2025-12-31" {
+		t.Fatalf("wrong period: %+v", c)
+	}
+	items := verifyIndustryChoices([]industryCandidate{c}, []industryChoice{{1, "12"}, {2, "-12"}, {1, "-12"}, {1, "-12"}})
+	if len(items) != 1 || items[0].Number != "-12" {
+		t.Fatalf("unchecked amount: %+v", items)
+	}
+	other := c
+	other.Number, other.URL, other.Publisher = "-13", "https://example.com/b", "乙"
+	other.Text = strings.Replace(c.Text, "-12", "-13", 1)
+	other.Body = other.Text
+	_, err = persistSupplements(ctx, s, 1, 1, append(items, other), nil, []industryTarget{spec}, a.Day)
+	if err == nil {
+		t.Fatal("conflicting reports should be marked partial")
+	}
+	rows, err := readSupplement(ctx, s, spec, a.Day, time.Now())
+	if err != nil || len(rows) != 1 || !rows[0].Conflict || rows[0].Value != nil {
+		t.Fatalf("conflict leaked: %+v %v", rows, err)
+	}
+	rows, err = readSupplement(ctx, s, spec, "2026-01-01", time.Now())
+	if err != nil || len(rows) > 0 {
+		t.Fatal("future publication leaked into review")
+	}
+}
+
+func TestIndustryReplayUsesVisibleRevision(t *testing.T) {
+	ctx := context.Background()
+	s, err := storage.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cfg := CyclicalTopicConfig{Code: "wind"}
+	store := func(id int64, value float64) {
+		d := datasource.IndustryDocument{Source: "风电头条周报", URL: "https://example.com", Published: "2025-01-10", Body: []byte("test")}
+		d.Points = []datasource.IndustryPoint{{Topic: "wind", Indicator: "风机开标（周）", PeriodEnd: "2025-01-05", Period: "2025年第一周", Unit: "MW", Value: value}}
+		if _, err := saveIndustry(ctx, s, id, datasource.IndustryBatch{Documents: []datasource.IndustryDocument{d}}, map[string]string{"wind": "风电"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store(1, 100)
+	store(2, 100)
+	cutoff := time.Now()
+	store(3, 120)
+	check := func(day string, at time.Time, want float64) {
+		t.Helper()
+		got, _, err := industryReadings(ctx, s, cfg, day, at)
+		if err != nil || (want == 0 && len(got) > 0) || (want != 0 && (len(got) != 1 || got[0].Value != want)) {
+			t.Fatalf("read %s at %v: %+v, %v", day, at, got, err)
+		}
+	}
+	check("2025-01-09", time.Now(), 0)
+	check("2025-01-10", cutoff, 100)
+	check("2025-01-10", time.Now(), 120)
+	var n int
+	if err = s.OLTP.Reader.QueryRowContext(ctx, "SELECT count(*) FROM industry_observation").Scan(&n); err != nil || n != 2 {
+		t.Fatalf("revisions=%d err=%v", n, err)
+	}
+}
 
 func TestSubmitCyclicalReportRequiresAllSymbolsAndPersists(t *testing.T) {
 	ctx := context.Background()

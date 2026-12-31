@@ -14,12 +14,14 @@ import (
 //
 // 口径见 specs/周期研究升级/评审说明.md 第 2 节：
 //   - 退役原 6 条日频主题定时任务与每日汇总邮件（enabled=0, cron=''），保留历史运行只读；
-//   - 新增 2 条轻量任务：
+//   - 每个交易日 17:35 采集产业数据，供以下任务冻结读取：
 //     1) data_cyclical_metrics（交易日 18:10，零 Token 周期硬算与异动检测）；
 //     2) workbench_cyclical_weekly（每周五 19:30，周期深度研究与周期档案更新）。
 
 const (
 	// 周期研究新任务代码。
+	IndustryJobCode        = "data_industry"
+	IndustrySearchJobCode  = "workbench_industry_search"
 	CyclicalMetricsJobCode = "data_cyclical_metrics"
 	CyclicalWeeklyJobCode  = "workbench_cyclical_weekly"
 
@@ -65,6 +67,20 @@ type cyclicalJobSeed struct {
 func cyclicalJobSeeds() []cyclicalJobSeed {
 	return []cyclicalJobSeed{
 		{
+			Code:    IndustryJobCode,
+			Name:    "周期产业数据采集",
+			Cron:    "35 17 * * 1-5",
+			JobType: "datasource",
+			Config:  map[string]any{"trigger_mode": "cron", "category": "data"},
+		},
+		{
+			Code:    IndustrySearchJobCode,
+			Name:    "产业缺口智能补采",
+			Cron:    "40 17 * * 1-5",
+			JobType: "analysis",
+			Config:  map[string]any{"trigger_mode": "cron", "category": "analysis"},
+		},
+		{
 			Code:    CyclicalMetricsJobCode,
 			Name:    "周期硬算面板与异动检测",
 			Cron:    "10 18 * * 1-5",
@@ -91,7 +107,7 @@ func cyclicalJobSeeds() []cyclicalJobSeed {
 	}
 }
 
-// EnsureTopicJobDefinitions 幂等退役旧 6 条日频主题任务，并补齐周期研究 2 条新任务定义。
+// EnsureTopicJobDefinitions 幂等退役旧日频主题任务，并补齐周期研究任务定义。
 func EnsureTopicJobDefinitions(ctx context.Context, store *storage.Store) error {
 	if store == nil || store.OLTP == nil || store.OLTP.Writer == nil {
 		return fmt.Errorf("topic job seed requires sqlite")
@@ -108,7 +124,7 @@ func EnsureTopicJobDefinitions(ctx context.Context, store *storage.Store) error 
 			return fmt.Errorf("retire legacy topic jobs: %w", err)
 		}
 
-		// 2. 幂等写入 2 条周期研究新任务（已存在时不覆盖运维修改过的 cron 与 enabled）。
+		// 2. 已存在时保留运维修改过的 cron 与 enabled。
 		for _, seed := range cyclicalJobSeeds() {
 			cfg, err := json.Marshal(seed.Config)
 			if err != nil {

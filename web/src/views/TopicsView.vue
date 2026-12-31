@@ -167,7 +167,33 @@ interface CyclicalSymbolMetrics {
   data_gaps: string[];
 }
 
+interface IndustryReading {
+  indicator: string;
+  period: string;
+  value: number;
+  unit: string;
+  source: string;
+  source_url: string;
+  published_on: string;
+  stale: boolean;
+  change_label?: string;
+  change_pct?: number;
+  sources?: number;
+  excerpt?: string;
+}
+
+interface IndustryEvent {
+  value: null;
+  source: string;
+  source_url: string;
+  published_on: string;
+  excerpt: string;
+}
+
 interface CyclicalFullSnapshot {
+  industry_data?: IndustryReading[];
+  industry_supplements?: (IndustryReading | IndustryEvent)[] | null;
+  industry_gaps?: string[] | null;
   topic_code: string;
   topic_name: string;
   category: string;
@@ -248,6 +274,7 @@ interface TopicListResponse {
 }
 
 interface TopicDetailResponse {
+  current_industry?: { as_of: string; items: (IndustryReading | IndustryEvent)[]; gaps: string[] };
   topic_code: string;
   name: string;
   job_code: string;
@@ -488,6 +515,14 @@ function viewMarket(code: string, name: string): void {
 // ---------------------------------------------------------------------------
 
 const currentMetrics = computed<CyclicalFullSnapshot | null>(() => detail.value?.latest_metrics ?? null);
+const supplements = computed(() => detail.value?.current_industry?.items ?? currentMetrics.value?.industry_supplements ?? []);
+const industryGaps = computed(() => detail.value?.current_industry?.gaps ?? currentMetrics.value?.industry_gaps ?? []);
+const industryData = computed(() => [
+  ...(currentMetrics.value?.industry_data ?? []),
+  ...supplements.value.filter((row): row is IndustryReading => row.value != null),
+]);
+const industryEvents = computed(() => supplements.value.filter((row): row is IndustryEvent => row.value === null));
+const industryNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
 const currentReport = computed<CyclicalReportSummary | null>(() => detail.value?.report ?? null);
 const isCapacityMode = computed(() => (currentMetrics.value?.driver_mode ?? detail.value?.driver_mode ?? activeTopic.value?.driver_mode) === "capacity");
 
@@ -651,7 +686,7 @@ const combinedSymbols = computed<CombinedSymbolRow[]>(() => {
   }));
 });
 
-const ROLE_ORDER = ["upstream_resource", "integrated_leader", "cost_leader", "midstream_smelting"];
+const ROLE_ORDER = ["upstream_resource", "integrated_leader", "cost_leader", "midstream_smelting", "wind_turbine", "wind_component"];
 
 const groupedSymbols = computed(() => {
   const groups = new Map<string, CombinedSymbolRow[]>();
@@ -765,7 +800,7 @@ onMounted(async () => {
       <div class="cyc-title-wrap">
         <h1 class="cyc-title">周期研究</h1>
         <span class="cyc-subtitle num">
-          硬算截至 {{ metricsDate || "—" }} · 11 个强周期 · 日频零 Token 硬算 + 周五深度档案
+          硬算截至 {{ metricsDate || "—" }} · {{ listData ? topics.length : "—" }} 个强周期 · 日频零 Token 硬算 + 周五深度档案
         </span>
       </div>
       <div class="cyc-topbar-actions">
@@ -1196,6 +1231,65 @@ onMounted(async () => {
           </div>
         </article>
       </div>
+
+      <article v-if="!detailError" class="cyc-panel" aria-label="产业数据">
+        <header class="cyc-panel-head">
+          <div>
+            <h3 class="cyc-panel-title">产业数据</h3>
+            <p v-if="detail?.current_industry" class="cyc-panel-sub num">
+              补采截至 {{ detail.current_industry.as_of }} · 研究按档案当日取数
+            </p>
+          </div>
+          <div v-if="!pickedDate" class="cyc-desk-meta">
+            <RouterLink class="cyc-run-link" to="/tasks?code=data_industry">采集任务</RouterLink>
+            <RouterLink class="cyc-run-link" to="/tasks?code=workbench_industry_search">智能补采</RouterLink>
+          </div>
+        </header>
+        <div v-if="detailLoading" class="hs-skeleton is-line" aria-label="正在读取产业数据"></div>
+        <p v-else-if="!industryData.length" class="cyc-panel-sub">
+          {{ pickedDate ? "该期面板暂无产业数据" : "暂无产业数据，请运行采集任务后刷新硬算面板。" }}
+        </p>
+        <div v-else class="industry-list">
+          <div v-for="item in industryData" :key="item.source + item.indicator" class="industry-row">
+            <div>
+              <strong>{{ item.indicator }}</strong>
+              <span v-if="item.stale" class="cyc-pill tone-warn">已过期</span>
+              <div class="cyc-panel-sub num">{{ item.period }}</div>
+            </div>
+            <div class="industry-value num">
+              {{ industryNumber.format(item.value) }} {{ item.unit }}
+              <div v-if="item.change_pct != null" class="cyc-panel-sub">
+                {{ item.change_label }}
+                <span :class="`tone-${toneOf(item.change_pct)}`">{{ formatSignedPct(item.change_pct) }}</span>
+              </div>
+            </div>
+            <div class="industry-origin">
+              <a :href="item.source_url" rel="noopener noreferrer" target="_blank">{{ item.source }}</a>
+              <span v-if="item.sources">{{ item.sources > 1 ? item.sources + " 家报道一致" : "单一报道" }}</span>
+              <span class="num">{{ item.published_on }} 发布</span>
+            </div>
+            <details v-if="item.excerpt" class="industry-evidence">
+              <summary>查看原文摘录</summary>
+              {{ item.excerpt }}
+            </details>
+          </div>
+        </div>
+        <template v-if="!detailLoading">
+          <div v-if="industryEvents.length" class="industry-events">
+            <h4 class="cyc-panel-title">产业动态</h4>
+            <div v-for="event in industryEvents" :key="event.source_url" class="industry-event">
+              <div class="industry-origin">
+                <a :href="event.source_url" target="_blank" rel="noopener noreferrer">{{ event.source }}</a>
+                <span class="num">{{ event.published_on }} 发布</span>
+              </div>
+              {{ event.excerpt }}
+            </div>
+          </div>
+          <p v-if="industryGaps.length" class="cyc-panel-sub">
+            待核 · {{ industryGaps.join("、") }}
+          </p>
+        </template>
+      </article>
 
       <!-- 3.2 行业周期档案卡 -->
       <article class="cyc-panel" aria-label="行业周期档案">
@@ -2131,6 +2225,40 @@ onMounted(async () => {
   padding-top: 12px;
 }
 
+.industry-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 390px), 1fr));
+  column-gap: 28px;
+}
+.industry-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  padding: 10px 0;
+  font-size: 13px;
+  border-top: 1px solid var(--hs-border-subtle);
+}
+.industry-value { text-align: right; }
+.industry-origin {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--hs-text-muted);
+}
+.industry-origin a { color: var(--hs-accent-text); }
+.industry-evidence, .industry-event {
+  grid-column: 1 / -1;
+  color: var(--hs-text-secondary);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.industry-evidence summary { color: var(--hs-text-muted); cursor: pointer; }
+.industry-events { display: grid; gap: 8px; }
+.industry-event { padding-top: 8px; border-top: 1px solid var(--hs-border-subtle); }
 .cyc-mobile-only { display: none; }
 .cyc-desktop-only { display: block; }
 

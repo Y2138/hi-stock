@@ -11,7 +11,7 @@ import (
 // 周期研究主题与标的种子及平滑迁移。
 //
 // 口径来源：specs/周期研究升级/评审说明.md 第 3、7 节。
-//   - 11 个强周期主题（4 大分组），统一挂载到 workbench_cyclical_weekly，全主板可交易标的；
+//   - 4 大分组的强周期主题统一挂载到 workbench_cyclical_weekly，全主板可交易标的；
 //   - 清理非周期主题 electronics（消费电子），将 pv（光伏）原不可交易标的替换为可交易主板龙头；
 //   - 区分 futures（期货驱动）与 capacity（产能/资源驱动）两种硬算模式；
 //   - 幂等兼容空库与已有 oltp.db 平滑升级，不覆盖手工调整过的配置。
@@ -60,6 +60,8 @@ const (
 	roleIntegrated    = "integrated_leader"
 	roleMidstream     = "midstream_smelting"
 	roleCostLeader    = "cost_leader"
+	roleWindTurbine   = "wind_turbine"
+	roleWindComponent = "wind_component"
 )
 
 func topicSeeds() []topicSeed {
@@ -204,6 +206,19 @@ func topicSeeds() []topicSeed {
 			SortOrder: 100,
 		},
 		{
+			Code:           "wind",
+			JobCode:        cyclicalJobCode,
+			BranchID:       "wind",
+			Category:       categoryCapacity,
+			Name:           "风电",
+			IndustryIndex:  "881280.TI",
+			CommodityCodes: []string{},
+			DriverMode:     driverCapacity,
+			FocusPrompt: "风电按设备产能与订单周期研究。区分陆上与海上风电，跟踪招标量、中标价格、在手订单、交付与并网节奏，区分中标、收入确认和回款时点。" +
+				"分风电整机和零部件判断利润传导，结合原材料成本、产能利用率、毛利率、经营现金流和 PB 分位验证景气拐点。招标、装机和订单数据缺失时明确列为缺口。",
+			SortOrder: 105,
+		},
+		{
 			Code:           "shipping",
 			JobCode:        cyclicalJobCode,
 			BranchID:       "shipping",
@@ -269,6 +284,11 @@ func topicSymbolSeeds() []topicSymbolSeed {
 		{"pv", "601012.SH", "隆基绿能", "881279.TI", anchorNone, "硅片与组件龙头，看新技术路线兑现与行业现金流安全垫", roleIntegrated, true, 20},
 		{"pv", "002459.SZ", "晶澳科技", "881279.TI", anchorNone, "垂直一体化组件龙头，看海外渠道盈利与行业出清进度", roleIntegrated, true, 30},
 		{"pv", "601865.SH", "福莱特", "881279.TI", anchorNone, "光伏玻璃重资产龙头，窑炉冷修与产能收缩弹性直接", roleMidstream, true, 40},
+		// 风电
+		{"wind", "002202.SZ", "金风科技", "881280.TI", anchorNone, "风电整机，跟踪订单价格、交付规模和整机毛利率", roleWindTurbine, true, 10},
+		{"wind", "601615.SH", "明阳智能", "881280.TI", anchorNone, "风电整机，跟踪海上风电项目交付和应收款回收", roleWindTurbine, true, 20},
+		{"wind", "002487.SZ", "大金重工", "881280.TI", anchorNone, "风电塔筒和海上基础，跟踪海外订单交付及钢材成本传导", roleWindComponent, true, 30},
+		{"wind", "603218.SH", "日月股份", "881280.TI", anchorNone, "风电铸件，跟踪产能利用率、单位成本与毛利率", roleWindComponent, true, 40},
 		// 航运油运
 		{"shipping", "601919.SH", "中远海控", "881148.TI", anchorNone, "全球集运龙头，在手现金充沛、高分红与运价周期并重", roleIntegrated, true, 10},
 		{"shipping", "600026.SH", "中远海能", "881148.TI", anchorNone, "全球油运 VLCC 龙头，供给受限下运价弹性最大", roleUpstream, true, 20},
@@ -276,7 +296,7 @@ func topicSymbolSeeds() []topicSymbolSeed {
 	}
 }
 
-// SeedResearchTopics 幂等升级周期研究表结构并写入/迁移 11 个强周期主题与标的。
+// SeedResearchTopics 幂等升级周期研究表结构并写入强周期主题与标的。
 func SeedResearchTopics(ctx context.Context, store *SQLiteStore) error {
 	if store == nil || store.Writer == nil {
 		return fmt.Errorf("seed research topics: sqlite store is not open")
@@ -360,7 +380,7 @@ func seedResearchTopicsTx(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("retire non-tradable pv symbol: %w", err)
 	}
 
-	// 3. 幂等写入 11 个周期主题，并对仍停留在旧 topic_* 映射的已有库主题平滑升级主连与驱动模式。
+	// 3. 幂等写入周期主题，并对仍停留在旧 topic_* 映射的已有库主题平滑升级主连与驱动模式。
 	for _, topic := range topicSeeds() {
 		codes, err := json.Marshal(topic.CommodityCodes)
 		if err != nil {

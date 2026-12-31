@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"hi-stock/backend/internal/executor"
 	"hi-stock/backend/internal/httpserver"
 )
 
@@ -121,6 +122,8 @@ type topicDetailView struct {
 	Report         *cyclicalReportView         `json:"report"`
 	HistoryReports []cyclicalReportHistoryItem `json:"history_reports"`
 	WatchCodes     []string                    `json:"watch_codes"`
+
+	CurrentIndustry *executor.IndustrySupplements `json:"current_industry,omitempty"`
 }
 
 // topicSymbolView 是主题标的配置。
@@ -231,14 +234,14 @@ func (w *Workbench) topicsList(_ http.ResponseWriter, r *http.Request) (any, err
 			}
 			item.ScoreSeries = series
 		}
-		runID, status, err := w.topicLatestRun(ctx, topic.JobCode, targetDay)
+		runID, status, _, err := w.topicLatestRun(ctx, topic.JobCode, topic.Code, targetDay)
 		if err != nil {
 			return nil, err
 		}
-		if item.LatestReport != nil && item.LatestReport.RunID != "" {
-			item.LatestRunID = item.LatestReport.RunID
-		} else if runID > 0 {
+		if runID > 0 {
 			item.LatestRunID = strconvFormat(runID)
+		} else if item.LatestReport != nil && item.LatestReport.RunID != "" {
+			item.LatestRunID = item.LatestReport.RunID
 		} else if targetDay != "" {
 			var legacyRunID int64
 			_ = w.store.OLTP.Reader.QueryRowContext(ctx, `
@@ -326,17 +329,25 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 		return nil, err
 	}
 	view.AvailableDates = dates
+	if day == "" && len(dates) > 0 {
+		day = dates[0]
+	}
+	runID, status, runDay, err := w.topicLatestRun(ctx, topic.JobCode, topic.Code, day)
+	if err != nil {
+		return nil, err
+	}
 	if day == "" {
-		if len(dates) > 0 {
-			day = dates[0]
-		} else {
-			day, err = w.topicLatestRunDate(ctx, topic.JobCode)
-			if err != nil {
-				return nil, err
-			}
-		}
+		day = runDay
 	}
 	view.Date = day
+	if dateParam == "" && topic.Enabled {
+		now := w.now()
+		current, err := executor.ReadIndustrySupplements(ctx, w.store, topic.Code, beijingDate(now), now)
+		if err != nil {
+			return nil, err
+		}
+		view.CurrentIndustry = &current
+	}
 	if metricsRaw, mDate, err := w.loadCyclicalMetricsFull(ctx, topic.Code, day); err == nil && metricsRaw != nil {
 		view.LatestMetrics = metricsRaw
 		view.MetricsDate = mDate
@@ -355,14 +366,10 @@ func (w *Workbench) topicsDetail(_ http.ResponseWriter, r *http.Request) (any, e
 		}
 		view.Verdicts = verdicts
 	}
-	runID, status, err := w.topicLatestRun(ctx, topic.JobCode, day)
-	if err != nil {
-		return nil, err
-	}
-	if view.Report != nil && view.Report.RunID != "" {
-		view.RunID = view.Report.RunID
-	} else if runID > 0 {
+	if runID > 0 {
 		view.RunID = strconvFormat(runID)
+	} else if view.Report != nil {
+		view.RunID = view.Report.RunID
 	}
 	view.RunStatus = status
 	history, err := w.topicScoreSeries(ctx, topic.Code, topicHistoryDays)
@@ -866,44 +873,29 @@ func (w *Workbench) topicCloseSeries(ctx context.Context, code, kind, start, end
 	return []string{}, []float64{}, nil
 }
 
-// topicLatestRun 返回某任务在指定日的最近一次运行。
-func (w *Workbench) topicLatestRun(ctx context.Context, jobCode, day string) (int64, string, error) {
+// topicLatestRun 仅匹配当前行业的单周期运行，以及全周期和旧版无作用域运行。
+func (w *Workbench) topicLatestRun(ctx context.Context, jobCode, topicCode, day string) (int64, string, string, error) {
 	if jobCode == "" {
-		return 0, "", nil
+		return 0, "", "", nil
 	}
 	var id int64
-	var status string
+	var status, runDay string
 	query := `
-		SELECT r.id, COALESCE(r.status, '')
+		SELECT r.id, COALESCE(r.status, ''), COALESCE(r.target_date, '')
 		  FROM job_run r JOIN job_definition d ON d.id = r.job_id
-		 WHERE d.code = ?`
-	args := []any{jobCode}
+		 WHERE d.code = ?
+		   AND (COALESCE(r.scope_key, '') NOT LIKE 'cyclical:%' OR r.scope_key = ?)`
+	args := []any{jobCode, "cyclical:" + topicCode}
 	if day != "" {
 		query += " AND r.target_date = ?"
 		args = append(args, day)
 	}
 	query += " ORDER BY r.id DESC LIMIT 1"
-	err := w.store.OLTP.Reader.QueryRowContext(ctx, query, args...).Scan(&id, &status)
+	err := w.store.OLTP.Reader.QueryRowContext(ctx, query, args...).Scan(&id, &status, &runDay)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", nil
+		return 0, "", "", nil
 	}
-	if err != nil {
-		return 0, "", err
-	}
-	return id, status, nil
-}
-
-// topicLatestRunDate 返回任务最近一次运行的目标日。
-func (w *Workbench) topicLatestRunDate(ctx context.Context, jobCode string) (string, error) {
-	var day sql.NullString
-	err := w.store.OLTP.Reader.QueryRowContext(ctx, `
-		SELECT r.target_date FROM job_run r JOIN job_definition d ON d.id = r.job_id
-		 WHERE d.code = ? ORDER BY r.id DESC LIMIT 1
-	`, jobCode).Scan(&day)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return day.String, err
+	return id, status, runDay, err
 }
 
 // topicLatestDigestDate 返回最近一条汇总日期。

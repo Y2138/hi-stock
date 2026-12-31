@@ -80,14 +80,28 @@ func topicHarness(t *testing.T) (*workbenchHarness, []string) {
 
 func TestTopicsListIncludesDigestAndScores(t *testing.T) {
 	h, _ := topicHarness(t)
+	if _, err := h.store.OLTP.Writer.ExecContext(context.Background(), `
+		INSERT INTO cyclical_cycle_report(topic_code, trade_date, run_id)
+		VALUES ('wind', '2025-01-02', 77);
+		INSERT INTO job_run(id, job_id, target_date, scope_key, trigger_kind, status)
+		VALUES (78, 1, '2025-01-02', 'cyclical:wind', 'manual', 'running')`); err != nil {
+		t.Fatal(err)
+	}
 	value := h.get(t, "/api/workbench/topics")
 	date := stringValue(t, mapValue(t, value, "date"))
 	if date != "2025-01-02" {
 		t.Fatalf("date = %q, want the latest verdict date", date)
 	}
 	topics := arrayValue(t, mapValue(t, value, "topics"))
-	if len(topics) != 11 {
-		t.Fatalf("topics = %d, want all 11 seeded cyclical topics", len(topics))
+	if len(topics) != 12 {
+		t.Fatalf("topics = %d, want all 12 seeded cyclical topics", len(topics))
+	}
+	wind := findTopicItem(t, topics, "wind")
+	if mapValue(t, wind, "symbol_count") != float64(4) || len(arrayValue(t, mapValue(t, wind, "commodity_codes"))) != 0 {
+		t.Fatalf("expected four wind stocks without commodity anchors: %v", wind)
+	}
+	if mapValue(t, wind, "latest_run_id") != "78" || mapValue(t, wind, "run_status") != "running" {
+		t.Fatalf("wind run = %v", wind)
 	}
 	// sort_order keeps 有色金属 branches first: copper, lithium, gold, aluminum.
 	if stringValue(t, mapValue(t, topics[0], "topic_code")) != "copper" {

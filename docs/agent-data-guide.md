@@ -46,8 +46,12 @@
 | --- | --- | --- |
 | 我的自选 | `GET /api/workbench/watch`、`GET /api/workbench/watch/items/{id}/history` | 当前活跃自选名单（不维护持仓或关注池）与最近研究分支结论 |
 | 价值研究 | `GET /api/workbench/value/sources`、`GET /api/workbench/value/plan` | 价值研究持续跟踪来源（按流派与运行号回看）与调度计划 |
-| 周期研究 | `GET /api/workbench/topics`、`GET /api/workbench/topics/{code}`、`GET /api/workbench/topics/digest` | 11 个强周期主题全景、硬算指标（主连分位、期限结构、股商背离）、标的锚定与周报 |
+| 周期研究 | `GET /api/workbench/topics`、`GET /api/workbench/topics/{code}`、`GET /api/workbench/topics/digest` | 全部启用周期主题全景、硬算指标（主连分位、期限结构、股商背离）、标的锚定与周报 |
 | 期货行情 | `GET /api/futures`、`GET /api/futures/{code}` | 期货主力/合约列表与详情；历史日线可走 `/api/market/bars?code=CUZL.SHF&freq=futures_day&stored_only=1` |
+
+周期详情的 `latest_metrics.industry_data` 返回该面板冻结的产业指标。引用时同时给出 `period`、`unit`、`source`、`published_on`，按 `change_label` 解读 `change_pct`。过期项标有 `stale`，历史面板可能没有该数组。需要跨期明细时通过只读查询读取 `industry_observation`，按行业、指标、来源和统计期在截止时间内取最新修订。采集回执见 `GET /api/data-job-runs/{id}`，作业代码 `data_industry`。
+
+补采任务 `workbench_industry_search` 使用 `GET /api/job-runs/{id}` 和运行时间线回放。周期详情默认返回 `current_industry` 的查询日期、已核报道和缺项。指定日期后只读 `latest_metrics.industry_supplements` 与 `industry_gaps`。数值为空的条目是产业事件。报道日口径、单项目和单一来源须明示。需要历史修订时按 `industry_supplement` 表的入库时间及发布日期过滤，同一来源同一期取最新版本，分歧项待核。
 
 ### 5. 市场消息、结构、基础行情与控制面
 

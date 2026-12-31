@@ -1590,6 +1590,45 @@ CREATE TABLE IF NOT EXISTS "research_topic_symbol" (
 );
 CREATE INDEX IF NOT EXISTS research_topic_symbol_topic_idx ON "research_topic_symbol" (topic_code, sort_order);
 
+-- 同一指标同一期允许发布修订，旧版本按首次入库时间回放。
+CREATE TABLE IF NOT EXISTS industry_observation (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic_code TEXT NOT NULL,
+  indicator TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  period_label TEXT NOT NULL,
+  value REAL NOT NULL,
+  unit TEXT NOT NULL,
+  source TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  published_on TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  content_ref TEXT NOT NULL,
+  run_id INTEGER NOT NULL,
+  change_label TEXT NOT NULL DEFAULT '',
+  change_pct REAL,
+  UNIQUE(topic_code, indicator, period_end, source, run_id)
+);
+
+-- 行业补采保留每篇报道的出处及核对片段。事件没有数值，运行号指向研究任务。
+CREATE TABLE IF NOT EXISTS industry_supplement (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic_code TEXT NOT NULL,
+  indicator TEXT NOT NULL,
+  period_end TEXT NOT NULL,
+  period_label TEXT NOT NULL,
+  value REAL,
+  unit TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  source TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  published_on TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  content_ref TEXT NOT NULL,
+  run_id INTEGER NOT NULL,
+  UNIQUE(topic_code,indicator,period_end,source_url,content_ref)
+);
+
 CREATE TABLE IF NOT EXISTS "cyclical_daily_metrics" (
   "id" INTEGER PRIMARY KEY AUTOINCREMENT,
   "topic_code" TEXT NOT NULL,

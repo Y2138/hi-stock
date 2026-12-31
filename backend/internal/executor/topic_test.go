@@ -52,6 +52,8 @@ func TestEnsureTopicJobDefinitionsIsIdempotent(t *testing.T) {
 		cron    string
 		jobType string
 	}{
+		IndustryJobCode:        {cron: "35 17 * * 1-5", jobType: "datasource"},
+		IndustrySearchJobCode:  {cron: "40 17 * * 1-5", jobType: "analysis"},
 		CyclicalMetricsJobCode: {cron: "10 18 * * 1-5", jobType: "datasource"},
 		CyclicalWeeklyJobCode:  {cron: "30 19 * * 5", jobType: "analysis"},
 	}
@@ -236,7 +238,7 @@ func seedTestModel(t *testing.T, ctx context.Context, store *storage.Store) int6
 	return modelID
 }
 
-// TestLoadTopicBranchesForJobCodes 校验周期周度任务的 11 个周期分支与全可交易标的。
+// TestLoadTopicBranchesForJobCodes 校验周期周度任务的周期分支与全可交易标的。
 func TestLoadTopicBranchesForJobCodes(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.Open(ctx, t.TempDir())
@@ -249,8 +251,9 @@ func TestLoadTopicBranchesForJobCodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load cyclical branches: %v", err)
 	}
-	if len(branches) != 11 {
-		t.Fatalf("cyclical branches = %d, want 11", len(branches))
+	wantBranches := []string{"copper", "aluminum", "gold", "lithium", "coal", "steel", "chemicals", "potash", "livestock", "pv", "wind", "shipping"}
+	if len(branches) != len(wantBranches) {
+		t.Fatalf("cyclical branches = %d, want %d", len(branches), len(wantBranches))
 	}
 	seen := map[string]bool{}
 	for _, branch := range branches {
@@ -264,7 +267,7 @@ func TestLoadTopicBranchesForJobCodes(t *testing.T) {
 		}
 		seen[branch.BranchID] = true
 	}
-	for _, want := range []string{"copper", "aluminum", "gold", "lithium", "coal", "steel", "chemicals", "potash", "livestock", "pv", "shipping"} {
+	for _, want := range wantBranches {
 		if !seen[want] {
 			t.Fatalf("branch %s missing: %v", want, seen)
 		}

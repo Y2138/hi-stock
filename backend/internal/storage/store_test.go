@@ -36,8 +36,8 @@ func TestOpenCreatesSchemas(t *testing.T) {
 	`).Scan(&sqliteTables); err != nil {
 		t.Fatalf("count sqlite tables: %v", err)
 	}
-	if sqliteTables != 100 {
-		t.Fatalf("sqlite table count = %d, want 100", sqliteTables)
+	if sqliteTables != 102 {
+		t.Fatalf("sqlite table count = %d, want 102", sqliteTables)
 	}
 
 	var duckDBTables int
@@ -692,6 +692,7 @@ func TestResearchTopicSeedIdempotent(t *testing.T) {
 		{"potash", "workbench_cyclical_weekly", "potash", "agri", "881263.TI", "capacity"},
 		{"livestock", "workbench_cyclical_weekly", "livestock", "agri", "881102.TI", "futures"},
 		{"pv", "workbench_cyclical_weekly", "pv", "capacity", "881279.TI", "capacity"},
+		{"wind", "workbench_cyclical_weekly", "wind", "capacity", "881280.TI", "capacity"},
 		{"shipping", "workbench_cyclical_weekly", "shipping", "capacity", "881148.TI", "capacity"},
 	}
 

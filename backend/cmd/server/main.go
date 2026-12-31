@@ -156,10 +156,12 @@ func main() {
 		log.Fatalf("manual research: %v", err)
 	}
 
-	// 周期研究：幂等退役原 6 条日频主题与汇总邮件任务，注册零 Token 周期硬算与周度周期研究。
+	// 周期研究：产业数据采集、硬算与周度研究。
 	if err := executor.EnsureTopicJobDefinitions(ctx, store); err != nil {
 		log.Printf("seed cyclical job definitions failed: %v", err)
 	}
+	sched.Register(executor.IndustryJobCode, executor.NewIndustryHandler(store))
+	sched.Register(executor.IndustrySearchJobCode, executor.NewIndustrySearchHandler(store))
 	sched.Register(executor.CyclicalMetricsJobCode, executor.NewCyclicalMetricsHandler(store, func(tctx context.Context, topicCode, day string) error {
 		_, err := sched.Trigger(tctx, executor.CyclicalWeeklyJobCode, map[string]any{
 			"target_date":  day,

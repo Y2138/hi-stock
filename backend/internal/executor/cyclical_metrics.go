@@ -95,6 +95,9 @@ type CyclicalTopicSnapshot struct {
 	IndustryIndex  string                         `json:"industry_index_code"`
 	CommodityStats indicators.PriceWindowStats    `json:"commodity_stats"`
 	IndustryStats  indicators.PriceWindowStats    `json:"industry_stats"`
+	IndustryData   []industryReading              `json:"industry_data"`
+	Supplements    []industrySupplement           `json:"industry_supplements"`
+	IndustryGaps   []string                       `json:"industry_gaps"`
 	CSI300Ret20D   *float64                       `json:"csi300_ret_20d"`
 	IndustryRel20D *float64                       `json:"industry_rel_csi300_20d"`
 	TermStructure  indicators.TermStructureResult `json:"term_structure"`
@@ -327,6 +330,19 @@ func computeSingleCyclicalSnapshot(
 		DataGaps:       []string{},
 		ComputedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
+
+	readings, gaps, err := industryReadings(ctx, store, cfg, tradeDate, cutoff)
+	if err != nil {
+		return snap, fmt.Errorf("读取产业数据：%w", err)
+	}
+	snap.IndustryData = readings
+	snap.DataGaps = append(snap.DataGaps, gaps...)
+	supplements, err := ReadIndustrySupplements(ctx, store, cfg.Code, tradeDate, cutoff)
+	if err != nil {
+		return snap, fmt.Errorf("读取产业补采：%w", err)
+	}
+	snap.Supplements, snap.IndustryGaps = supplements.Items, supplements.Gaps
+	snap.DataGaps = append(snap.DataGaps, snap.IndustryGaps...)
 
 	// 1. 行业指数日线与相对沪深 300 强弱
 	var industryBars []indicators.TopicBar

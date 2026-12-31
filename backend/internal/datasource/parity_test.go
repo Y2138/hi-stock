@@ -249,6 +249,23 @@ func TestFetchFundamentalHistoryAndSpecialDataset(t *testing.T) {
 	}
 }
 
+func TestIndustryWindPricesAndOrderScope(t *testing.T) {
+	page := `陆上含塔筒1100元/kW 日期：2025-01-06 <div id="article">
+		据风电头条统计，2024年12月30日-2025年1月5日风电整机采购开标总计300MW，风电机组招标总计20MW。
+		本周含塔筒陆上风电项目共计2个，规模总计200MW，项目中标均价为1200元/kW。
+		本周不含塔筒陆上风电项目共计1个，规模总计100MW，项目中标均价为900元/kW。</div>`
+	d, conflict := parseWindWeekly(page, "https://example.com")
+	if !conflict || len(d.Points) != 3 || d.Points[0].Value != 20 || d.Points[1].Value != 300 ||
+		d.Points[2].Indicator != "陆上不含塔筒中标均价" || d.Points[2].Value != 900 {
+		t.Fatalf("unexpected weekly figures: %+v", d.Points)
+	}
+	var report IndustryDocument
+	report.extractWindReport("002202", "2025-09-30", "截至2025年9月30日，公司外部待执行订单总量为50MW，外部中标未签订单为20MW，在手外部订单共计90MW")
+	if len(report.Points) != 0 {
+		t.Fatal("accepted inconsistent external backlog")
+	}
+}
+
 func TestSHFEWeeklyInventoryParsersAndOECDCLI(t *testing.T) {
 	jsonBody := `{
 		"o_tradingday": "2026-12-04",
