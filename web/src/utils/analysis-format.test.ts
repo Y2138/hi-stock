@@ -1,7 +1,7 @@
 // 旧链运行识别（离线）：有的旧链运行带冻结身份、但没有发布的新协议分支结果，
 // 页面拿到的是 unknown 占位分支，正文只能在旧工件里。只按这个可证特征识别，不按「有没有快照」猜。
 import { describe, expect, it } from "vitest";
-import { intradayAge, isLegacyBranchPlaceholders, sessionOfClock, shanghaiClock } from "./analysis-format.js";
+import { friendlyBranchError, intradayAge, isLegacyBranchPlaceholders, sessionOfClock, shanghaiClock } from "./analysis-format.js";
 
 const RUN = { pipeline_protocol: "sector_evidence_v1" };
 
@@ -57,5 +57,19 @@ describe("板块页 · 旧链识别", () => {
     expect(isLegacyBranchPlaceholders({ data_mode: "snapshot" }, placeholders)).toBe(true);
     expect(isLegacyBranchPlaceholders({ pipeline_protocol: null, data_mode: "" }, placeholders)).toBe(true);
     expect(isLegacyBranchPlaceholders({ pipeline_protocol: "x", data_mode: "tool_evidence" }, placeholders)).toBe(false);
+  });
+});
+
+describe("板块分支报错文案", () => {
+  it("EMPTY_COMPLETION_BLOCKED 和 BRANCH_TECH_BLOCKED 输出中文提示并保留技术原文", () => {
+    for (const raw of [
+      "EMPTY_COMPLETION_BLOCKED: 本分支工具已熔断（verify_research）",
+      "BRANCH_TECH_BLOCKED: 上下文压缩导致无法核实成分",
+    ]) {
+      const info = friendlyBranchError(raw);
+      expect(info?.headline).toContain("工具熔断");
+      expect(info?.headline).toContain("重跑本派");
+      expect(info?.technical).toBe(raw);
+    }
   });
 });

@@ -157,6 +157,53 @@ func TestNativeJSONExactDecimalBinding(t *testing.T) {
 	}
 }
 
+func TestNativeVerifyAllowedLabelsAndDiagnostic(t *testing.T) {
+	s, _ := nativeFixture(t, nil)
+	h, _ := nativeIngest(t, s, `{"rows":[{"a":24.77,"b":1.35,"c":320.5}]}`)
+	v, err := s.Verify(t.Context(), NativeClaim{
+		Statement: "000063.SZ MA20 均线为 {{1}}，5日/20日均量比为 {{2}}，Q3营收 {{3}}，10cm首板 T+1 观察",
+		Evidence: []NativeReference{
+			{Handle: h, Row: 0, Col: "a", Value: "24.77"},
+			{Handle: h, Row: 0, Col: "b", Value: "1.35"},
+			{Handle: h, Row: 0, Col: "c", Value: "320.5"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected technical/window labels allowed, got %v", err)
+	}
+	want := "000063.SZ MA20 均线为 24.77，5日/20日均量比为 1.35，Q3营收 320.5，10cm首板 T+1 观察"
+	if v.BoundStatement != want {
+		t.Fatalf("bound=%q want=%q", v.BoundStatement, want)
+	}
+	// Adjacent window labels without separator should also pass.
+	if _, err := s.Verify(t.Context(), NativeClaim{
+		Statement: "5日20日均量 {{1}}",
+		Evidence:  []NativeReference{{Handle: h, Row: 0, Col: "b", Value: "1.35"}},
+	}); err != nil {
+		t.Fatalf("adjacent window labels rejected: %v", err)
+	}
+	cases := []struct {
+		stmt string
+		want string
+	}{
+		{"观测值 1.23", `"1.23"`},
+		{"2026-12-30 收盘 {{1}}", `"2026-12-30"`},
+		{"MA20=24.77 与 {{1}}", `"24.77"`},
+		{"12.5日均量 {{1}}", `"12.5"`},
+		{"12MA20 {{1}}", `"12"`},
+		{"MA20.5 {{1}}", `"5"`},
+	}
+	for _, tc := range cases {
+		_, err := s.Verify(t.Context(), NativeClaim{
+			Statement: tc.stmt,
+			Evidence:  []NativeReference{{Handle: h, Row: 0, Col: "a", Value: "24.77"}},
+		})
+		if !errors.Is(err, errNativeReference) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("stmt=%q err=%v want substring %s", tc.stmt, err, tc.want)
+		}
+	}
+}
+
 func nativeWorkerTest(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("isolated calculation worker requires macOS seatbelt")
@@ -356,12 +403,61 @@ func TestNativeRealReplayTimeoutAndPollution(t *testing.T) {
 	}
 	claim := NativeClaim{Statement: "{{1}}", Evidence: []NativeReference{{Handle: out.Handle, Row: 0, Col: "x", Value: "1"}}}
 	s.remaining = time.Nanosecond
-	if _, err := s.Verify(t.Context(), claim); !errors.Is(err, errNativeReference) {
-		t.Fatal("expired verification budget", err)
+	if _, err := s.Verify(t.Context(), claim); !errors.Is(err, errBudget) {
+		t.Fatalf("expected BUDGET_EXCEEDED for expired verification budget, got %v", err)
 	}
-	s.remaining = workerLimit
+	s.remaining = nativeSessionBudget
 	if len(nativeWorkerSlots) != 0 {
 		t.Fatal("real worker did not return its slot")
+	}
+}
+
+func TestNativeSessionBudgetAndVerifyChainErrors(t *testing.T) {
+	real, err := NewNativeSession(scopeForTest(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real.remaining != 45*time.Second {
+		t.Fatalf("expected 45s session budget, got %v", real.remaining)
+	}
+
+	var seenLimit time.Duration
+	mode := "ok"
+	s, _ := nativeFixture(t, func(_ context.Context, in Calculation, limit time.Duration) (Result, error) {
+		seenLimit = limit
+		switch mode {
+		case "budget":
+			return Result{}, errBudget
+		case "unavailable":
+			return Result{}, errUnavailable
+		case "mismatch":
+			return Result{Engine: "duckdb", Table: Table{Columns: []string{"x"}, Types: []string{"BIGINT"}, Rows: [][]any{{json.Number("99")}}}}, nil
+		default:
+			return Result{Engine: "duckdb", Table: Table{Columns: []string{"x"}, Types: []string{"BIGINT"}, Rows: [][]any{{json.Number("1")}}}}, nil
+		}
+	})
+	s.remaining = nativeSessionBudget
+	h, _ := nativeIngest(t, s, `{"columns":["x"],"rows":[[1]]}`)
+	out, err := s.Run(t.Context(), nativeQuery(h, "select x from bars"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenLimit != workerLimit {
+		t.Fatalf("expected per-call limit %v, got %v", workerLimit, seenLimit)
+	}
+	claim := NativeClaim{Statement: "{{1}}", Evidence: []NativeReference{{Handle: out.Handle, Row: 0, Col: "x", Value: "1"}}}
+
+	mode = "budget"
+	if _, err := s.Verify(t.Context(), claim); !errors.Is(err, errBudget) {
+		t.Fatalf("expected errBudget, got %v", err)
+	}
+	mode = "unavailable"
+	if _, err := s.Verify(t.Context(), claim); !errors.Is(err, errUnavailable) {
+		t.Fatalf("expected errUnavailable, got %v", err)
+	}
+	mode = "mismatch"
+	if _, err := s.Verify(t.Context(), claim); !errors.Is(err, errNativeReference) {
+		t.Fatalf("expected errNativeReference, got %v", err)
 	}
 }
 

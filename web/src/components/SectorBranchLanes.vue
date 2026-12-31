@@ -49,7 +49,11 @@ const props = defineProps<{
   applies: string;
   produced: string;
   live: boolean;
+  canRetryBranch?: boolean;
+  retryingBranch?: string;
 }>();
+
+const emit = defineEmits<{ retryBranch: [branchId: string] }>();
 
 const showInitial = ref(false);
 const activeBranch = ref("");
@@ -240,6 +244,16 @@ function cleanRisk(c: LaneCandidate): string {
               {{ STATUS_LABELS[b.status] ?? b.status }}
             </span>
           </div>
+          <button
+            v-if="canRetryBranch"
+            type="button"
+            class="link-btn lane-retry"
+            :disabled="Boolean(retryingBranch)"
+            :data-testid="`retry-branch-${b.branch_id}`"
+            @click="emit('retryBranch', b.branch_id)"
+          >
+            {{ retryingBranch === b.branch_id ? "提交中…" : "重跑本派" }}
+          </button>
         </header>
 
         <div v-if="b.error" class="lane-alert" role="alert">
@@ -598,6 +612,15 @@ function cleanRisk(c: LaneCandidate): string {
   font: inherit;
   cursor: pointer;
   text-align: left;
+}
+.lane-retry {
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.lane-retry:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 .picks {
   display: flex;

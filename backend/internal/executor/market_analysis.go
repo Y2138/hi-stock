@@ -396,7 +396,7 @@ func runMarketTask(ctx context.Context, store *storage.Store, id int64, code, ki
 					if r.kind != "recap" {
 						appendix += "\n" + studyGuide
 					}
-					appendix += "\n当今日出现明显异常（如冲高回落、普跌分化、权重与小盘背离或量价背离）且默认短历史不足以校准概率与区间时，可用 read_market_bars 自选同指数更长历史窗口，配合 query_native_table 做 1–2 步对照检验（如同类日后次日收涨比例与振幅分布），并将假设、反例与取舍写入 study。长窗口按指数分次取，比较时说明实际样本量及不适用条件；只看预览不能判断全体。through 只筛选样本日期，不代表当时已知全部资料。"
+					appendix += "\n当今日出现明显异常（如冲高回落、普跌分化、权重与小盘背离或量价背离）且默认短历史不足以校准概率与区间时，可用 read_market_bars 自选同指数更长历史窗口，配合 analyze_native 做 1–2 步对照检验（如同类日后次日收涨比例与振幅分布），并将假设、反例与取舍写入 study。长窗口按指数分次取，比较时说明实际样本量及不适用条件；只看预览不能判断全体。through 只筛选样本日期，不代表当时已知全部资料。"
 				}
 			}
 		}

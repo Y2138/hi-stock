@@ -128,7 +128,7 @@ func marketNativeHistory(f marketFacts, cutoff time.Time) llm.RegisteredTool {
 		return llm.RegisteredTool{}
 	}
 	const version = "market.frozen-bars.v2"
-	return llm.RegisteredTool{Version: version, FrozenProjection: true, Spec: llm.ToolSpec{Name: "read_market_bars", Description: "冻结指数未复权历史日线，不含事实日。可选 codes、截至日 through（含，YYYY-MM-DD）、每指数最近有效样本 days（默认30，最多250）。session_age 为距事实日的开市日数，缺失或不连续时不可当作相邻交易日。", Parameters: marketObject(map[string]any{"codes": map[string]any{"type": "array", "items": marketJSONType("string")}, "through": marketJSONType("string"), "days": map[string]any{"type": "integer", "minimum": 1, "maximum": 250}})}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: version, FrozenProjection: true, NativeSource: true, Spec: llm.ToolSpec{Name: "read_market_bars", Description: "冻结指数未复权历史日线，不含事实日。可选 codes、截至日 through（含，YYYY-MM-DD）、每指数最近有效样本 days（默认30，最多250）。session_age 为距事实日的开市日数，缺失或不连续时不可当作相邻交易日。", Parameters: marketObject(map[string]any{"codes": map[string]any{"type": "array", "items": marketJSONType("string")}, "through": marketJSONType("string"), "days": map[string]any{"type": "integer", "minimum": 1, "maximum": 250}})}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var a struct {
 			Codes   []string `json:"codes"`
 			Days    int      `json:"days"`

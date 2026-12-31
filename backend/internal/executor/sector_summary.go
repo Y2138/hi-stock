@@ -327,3 +327,53 @@ func (run *sectorRun) freezeSectorDaily(ctx context.Context, store *storage.Stor
 	}
 	return run.buildSectorSummary(quotes)
 }
+
+func (run *sectorRun) reloadSectorStudyBars(ctx context.Context, store *storage.Store) error {
+	if run.Daily == nil || len(run.Daily.Stocks) == 0 {
+		return nil
+	}
+	rows, err := store.OLAP.DB.QueryContext(ctx, `WITH params AS (SELECT ?::DATE AS day, ?::TIMESTAMPTZ AS cutoff),
+ prior AS (SELECT max(trade_date) AS day FROM market_trading_day,params WHERE is_open AND trade_date<params.day AND fetched_at<=params.cutoff),
+ bars AS (SELECT b.*,coalesce(b.adjustment,'') AS adj FROM market_bar b, params p, prior
+ WHERE b.freq='day' AND b.bar_date IN (p.day,prior.day) AND b.fetched_at<=p.cutoff
+ AND b.bar_time BETWEEN (b.bar_date::TIMESTAMP AT TIME ZONE 'Asia/Shanghai') AND ((b.bar_date + INTERVAL 15 HOUR) AT TIME ZONE 'Asia/Shanghai')
+ AND b.fetched_at>=((b.bar_date + INTERVAL 15 HOUR) AT TIME ZONE 'Asia/Shanghai')
+ QUALIFY row_number() OVER(PARTITION BY b.instrument_id,b.bar_date ORDER BY b.fetched_at DESC,b.bar_time DESC,b.channel,b.adjustment,b.close,b.prev_close,b.volume,b.turnover)=1),
+ facts AS (SELECT b.*,coalesce(CASE WHEN b.prev_close>0 AND isfinite(b.prev_close) THEN b.prev_close END,old.close) AS previous
+ FROM bars b CROSS JOIN params p CROSS JOIN prior
+ LEFT JOIN (SELECT DISTINCT instrument_id FROM market_corporate_action,params WHERE ex_date=params.day AND fetched_at<=params.cutoff) a ON a.instrument_id=b.instrument_id
+ LEFT JOIN bars old ON a.instrument_id IS NULL AND old.instrument_id=b.instrument_id AND old.bar_date=prior.day AND old.adj=b.adj AND b.adj IN ('none','raw','forward','backward','qfq','hfq')
+ WHERE b.bar_date=p.day AND b.close>0 AND isfinite(b.close))
+ SELECT i.code, CASE WHEN b.adj IN ('forward','none','raw') AND (b.close_raw IS NULL OR abs(b.close_raw-b.close)<0.005) THEN b.previous END
+ FROM facts b JOIN market_instrument i ON i.id=b.instrument_id
+ WHERE i.kind='stock' AND b.previous>0 AND isfinite(b.previous) AND isfinite(100*(b.close/b.previous-1))`, run.Day, run.Cutoff)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	anchors := map[string]datasource.BarRecord{}
+	for rows.Next() {
+		var code string
+		var previous *float64
+		if err := rows.Scan(&code, &previous); err != nil {
+			return err
+		}
+		if previous != nil {
+			anchors[code] = datasource.BarRecord{PrevClose: previous}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	bars, reasons, err := forwardPriceBarsWithReasons(ctx, store, run.Day, run.Cutoff, anchors, nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		run.Gaps = append(run.Gaps, "单派重跑前复权历史重载失败，请核对历史样本")
+		return nil
+	}
+	run.Daily.studyBars = bars
+	run.Daily.studyBreaks = reasons
+	return nil
+}

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duckdb/duckdb-go/v2"
@@ -41,7 +42,28 @@ type Result struct {
 
 var workerSlots = make(chan struct{}, 2)
 var errBudget = errors.New("BUDGET_EXCEEDED")
+var ErrBudget = errBudget
 var errUnavailable = errors.New("ISOLATION_UNAVAILABLE")
+
+var (
+	isolatedProbeOnce sync.Once
+	isolatedProbeErr  error
+)
+
+// IsolatedComputeAvailable reports whether the OS sandbox worker is enabled and
+// verified usable in this process. Environment/platform disables are checked
+// dynamically before running the once-per-process synthetic probe.
+func IsolatedComputeAvailable() bool {
+	if runtime.GOOS != "darwin" || os.Getenv("HISTOCK_DISABLE_ISOLATED") == "1" || workerRSS(os.Getpid()) == 0 {
+		return false
+	}
+	isolatedProbeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		isolatedProbeErr = ProbeWorker(ctx)
+	})
+	return isolatedProbeErr == nil
+}
 
 // Default-deny seatbelt profile. No application data, writable files, child
 // binaries, credentials, inherited environment or network. Other platforms
@@ -72,7 +94,10 @@ func calculateBounded(parent context.Context, in Calculation, timeout time.Durat
 	case workerSlots <- struct{}{}:
 		defer func() { <-workerSlots }()
 	case <-ctx.Done():
-		return Result{}, ctx.Err()
+		if parent.Err() != nil {
+			return Result{}, parent.Err()
+		}
+		return Result{}, errBudget
 	}
 	raw, err := json.Marshal(in)
 	if err != nil || len(raw) > maxInput {

@@ -254,7 +254,7 @@ func (s *valueBranchState) tools(store *storage.Store, run sectorRun, b sectorId
 	}
 	if len(kinds) > 0 {
 		params := marketObject(map[string]any{"kind": marketEnum(kinds...), "codes": marketArray(marketJSONType("string"))}, "kind", "codes")
-		tools = append(tools, llm.RegisteredTool{Version: valueReceiptVersion, Spec: llm.ToolSpec{Name: "query_fundamentals", Description: "短名单1–5家已核披露日财务面板或最近估值快照。仅按日，非实时报价。", Parameters: params}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		tools = append(tools, llm.RegisteredTool{Version: valueReceiptVersion, NativeSource: true, Spec: llm.ToolSpec{Name: "query_fundamentals", Description: "短名单1–5家已核披露日财务面板或最近估值快照。仅按日，非实时报价。", Parameters: params}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var a struct {
 				Kind  string
 				Codes []string

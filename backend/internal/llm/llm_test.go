@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -240,5 +241,131 @@ func TestCompactStaleToolMessages(t *testing.T) {
 	}
 	if msgs[5].Content != recentTool {
 		t.Fatalf("expected most recent tool response to stay verbatim")
+	}
+}
+
+func TestCompactStaleToolMessagesPreservesBoardMembersAndHandles(t *testing.T) {
+	rows := make([]map[string]any, 0, 40)
+	refs := make([]string, 0, 40)
+	for i := 0; i < 40; i++ {
+		code := "6000" + strings.Repeat("0", 2-len(strconv.Itoa(i))) + strconv.Itoa(i) + ".SH"
+		ref := "market_bar:" + code + ":2026-12-30"
+		refs = append(refs, ref)
+		rows = append(rows, map[string]any{
+			"code":        code,
+			"name":        "样本股" + strconv.Itoa(i),
+			"price":       10.5 + float64(i)*0.1,
+			"change_pct":  1.2,
+			"streak":      i % 2,
+			"ref":         ref,
+			"deep":        strings.Repeat("x", 450),
+			"source_time": "2026-12-30T15:00:00+08:00",
+		})
+	}
+	boardPayload, err := json.Marshal(map[string]any{
+		"board_code":    "884310.TI",
+		"as_of":         "2026-12-30T15:00:00+08:00",
+		"total":         40,
+		"rows":          rows,
+		"refs":          refs,
+		"native_tables": []map[string]any{{"handle": "tbl_board_001", "rows": 40}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyPayload, err := json.Marshal(map[string]any{
+		"bars":          strings.Repeat("h", 14000),
+		"native_tables": []map[string]any{{"handle": "tbl_hist_002", "rows": 120}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := []Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "prompt"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "1", Name: "read_board_members", Arguments: `{"board_code":"884310.TI"}`}}},
+		{Role: "tool", ToolCallID: "1", Content: string(boardPayload)},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "2", Name: "read_sector_history", Arguments: `{"codes":["600000.SH"]}`}}},
+		{Role: "tool", ToolCallID: "2", Content: string(historyPayload)},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "3", Name: "submit_sector_selection", Arguments: `{}`}}},
+		{Role: "tool", ToolCallID: "3", Content: `{"ok":true}`},
+	}
+
+	compactStaleToolMessages(msgs, 1)
+
+	if len(msgs[3].Content) >= len(boardPayload) || !strings.Contains(msgs[3].Content, `"compacted":true`) {
+		t.Fatalf("expected board payload compacted, before=%d after=%d", len(boardPayload), len(msgs[3].Content))
+	}
+	var compactedBoard struct {
+		BoardCode    string           `json:"board_code"`
+		Members      []map[string]any `json:"members"`
+		NativeTables []map[string]any `json:"native_tables"`
+	}
+	if err := json.Unmarshal([]byte(msgs[3].Content), &compactedBoard); err != nil {
+		t.Fatalf("unmarshal compacted board: %v", err)
+	}
+	if compactedBoard.BoardCode != "884310.TI" || len(compactedBoard.Members) != 40 || len(compactedBoard.NativeTables) != 1 || compactedBoard.NativeTables[0]["handle"] != "tbl_board_001" {
+		t.Fatalf("unexpected compacted board: code=%s members=%d native=%+v", compactedBoard.BoardCode, len(compactedBoard.Members), compactedBoard.NativeTables)
+	}
+	for i, m := range compactedBoard.Members {
+		if m["ref"] != refs[i] {
+			t.Fatalf("member %d lost ref: got %v want %s", i, m["ref"], refs[i])
+		}
+	}
+	if !strings.Contains(msgs[5].Content, `"compacted":true`) || !strings.Contains(msgs[5].Content, `"tbl_hist_002"`) {
+		t.Fatalf("expected history native_tables preserved, got %s", msgs[5].Content)
+	}
+}
+
+func TestAgentLoopOnToolTripFiresOnce(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 3 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"finish_reason": "tool_calls",
+					"message": map[string]any{
+						"tool_calls": []map[string]any{{
+							"id":       "tc_" + strconv.Itoa(int(n)),
+							"type":     "function",
+							"function": map[string]any{"name": "bad_tool", "arguments": `{}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": "done"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := &ModelConfig{APIProtocol: "openai", BaseURL: srv.URL, APIKey: "fixture", ModelKey: "test", MaxTokens: 256}
+	var tripped []string
+	var tripErr error
+	tools := []RegisteredTool{{
+		Spec: ToolSpec{Name: "bad_tool", Description: "always fails non-retryable", Parameters: map[string]any{"type": "object"}},
+		Handler: func(context.Context, json.RawMessage) (any, error) {
+			return nil, errors.New("EVIDENCE_READ_FAILED: boom")
+		},
+	}}
+	res, err := RunAgentLoopWithOptions(context.Background(), NewClient(5*time.Second), cfg, "sys", "go", tools, LoopOptions{
+		MaxSteps: 5,
+		OnToolTrip: func(name string, err error) {
+			tripped = append(tripped, name)
+			tripErr = err
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.FinalText != "done" || len(tripped) != 1 || tripped[0] != "bad_tool" || tripErr == nil || !strings.Contains(tripErr.Error(), "EVIDENCE_READ_FAILED") {
+		t.Fatalf("unexpected trip state: final=%q tripped=%v err=%v", res.FinalText, tripped, tripErr)
 	}
 }

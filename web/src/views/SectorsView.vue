@@ -106,6 +106,17 @@ const canWrite = ref(false); // 能力未查明一律按禁写
 /** 深链指定了运行号时，先按它定位；定位前不接受时点条上报的默认选择。 */
 const lockedRun = ref<string | null>(null);
 const retrying = ref(false);
+const retryingBranch = ref("");
+const canRetryBranch = computed(
+  () =>
+    canWrite.value &&
+    isEvidence2.value &&
+    !inProgress.value &&
+    !invalidScope.value &&
+    !simulation.value &&
+    !loading.value &&
+    ["success", "partial", "failed"].includes(detail.value?.run.status ?? ""),
+);
 
 const phaseLabels = PHASE_LABELS;
 const statusLabels = STATUS_LABELS;
@@ -318,6 +329,40 @@ async function loadPlan(day:string,seq:number){
   planBusy.value=false;
 }
 
+async function retryBranch(targetBranchId: string): Promise<void> {
+  notice.value = "";
+  if (retrying.value || retryingBranch.value) return;
+  if (!runId.value || !canRetryBranch.value) {
+    notice.value = !canWrite.value ? "只读实例：不能重跑本派" : "当前运行暂不支持按派重跑";
+    return;
+  }
+  const id = runId.value;
+  const seq = selectionSeq;
+  retryingBranch.value = targetBranchId;
+  const res = await apiClient.post<{ run_id: string; retried: boolean; attempt: number; branch_id?: string }>(
+    `/api/workbench/analysis/sector/runs/${id}/retry`,
+    { branch_id: targetBranchId },
+  );
+  retryingBranch.value = "";
+  if (id !== runId.value || seq !== selectionSeq) {
+    notice.value = res.ok
+      ? `已按运行 #${id} 受理重跑 ${targetBranchId}（第 ${res.data.attempt} 次），当前已切换到其它批次`
+      : `运行 #${id} 重跑 ${targetBranchId} 失败，未改动当前批次`;
+    return;
+  }
+  if (!res.ok) {
+    notice.value = res.code === "RUN_NOT_RETRYABLE" ? "当前运行暂不支持重跑本派（可能正在执行或协议不兼容）" : res.message;
+    return;
+  }
+  const label = detail.value?.branches.find((b) => b.branch_id === targetBranchId)?.agent_name ?? targetBranchId;
+  const accepted = `已受理重跑「${label}」（运行 #${res.data.run_id}，第 ${res.data.attempt} 次）：按原截止时点重新分析与计算，其他已完成派别保持不变`;
+  notice.value = accepted;
+  await loadDetail(id);
+  if (id !== runId.value || seq !== selectionSeq) return;
+  const nowState = detail.value?.run.status ?? "";
+  notice.value = `${accepted}；当前${ACTIVE.includes(nowState) ? "仍在执行" : `已到终态：${statusLabels[nowState] ?? nowState}`}`;
+}
+
 async function retryFailed(): Promise<void> {
   notice.value = "";
   if (retrying.value) return; // 防重复点击：同一时刻只允许一次受理
@@ -507,6 +552,9 @@ onUnmounted(() => {
             :applies="detail.for_date ?? ''"
             :produced="detail.run.target_date"
             :live="inProgress"
+            :can-retry-branch="canRetryBranch"
+            :retrying-branch="retryingBranch"
+            @retry-branch="retryBranch"
           />
           <template v-else>
           <SectorShortlist v-if="detail.review" :key="'review'+runId" :review="detail.review" :branches="detail.branches" :applies="detail.for_date??''" :run="runId" />
@@ -534,6 +582,16 @@ onUnmounted(() => {
                 <span class="pill" :class="branch.status === 'failed' ? 'bad' : branch.status === 'success' ? 'ok' : 'warn'">
                   {{ statusLabels[branch.status] ?? branch.status }}
                 </span>
+                <button
+                  v-if="canRetryBranch"
+                  type="button"
+                  class="btn small"
+                  :disabled="Boolean(retrying || retryingBranch)"
+                  :data-testid="`retry-branch-${branch.branch_id}`"
+                  @click="retryBranch(branch.branch_id)"
+                >
+                  {{ retryingBranch === branch.branch_id ? "提交中…" : "重跑本派" }}
+                </button>
               </div>
             </div>
             <div v-if="branchErrorInfo" class="branch-error-box" role="alert">

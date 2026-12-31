@@ -18,7 +18,7 @@ import (
 )
 
 func TestPlannedResearchOnlyExposesStageReads(t *testing.T) {
-	read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: "query_market"}, Version: "research.v1", FrozenProjection: true, Handler: func(context.Context, json.RawMessage) (any, error) {
+	read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: "query_market"}, Version: "research.v1", FrozenProjection: true, NativeSource: true, Handler: func(context.Context, json.RawMessage) (any, error) {
 		t.Fatal("registration executed a read")
 		return nil, nil
 	}}
@@ -68,7 +68,7 @@ func TestMain(m *testing.M) {
 }
 
 func nativeTestRead(calls *atomic.Int32) llm.RegisteredTool {
-	return llm.RegisteredTool{Version: "v1", Spec: llm.ToolSpec{Name: "read_market_bars", Parameters: map[string]any{"type": "object"}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: "v1", NativeSource: true, Spec: llm.ToolSpec{Name: "read_market_bars", Parameters: map[string]any{"type": "object"}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		calls.Add(1)
 		payload := map[string]any{"rows": []map[string]any{{"code": "600000.SH", "close": 10.5}, {"code": "600001.SH", "close": 21.0}}}
 		return payload, nil
@@ -191,6 +191,7 @@ func TestNativeResearchInheritsNoPrerequisitesOrImpersonations(t *testing.T) {
 		bad := read
 		bad.Spec.Name = name
 		bad.Version = "v1"
+		bad.NativeSource = false
 		opts := llm.LoopOptions{}
 		tools := withNativeResearch([]llm.RegisteredTool{bad}, at, &opts)
 		if len(tools) != 1 || opts.Invoke != nil {
@@ -200,6 +201,7 @@ func TestNativeResearchInheritsNoPrerequisitesOrImpersonations(t *testing.T) {
 	bad := read
 	bad.Version = "sector-finance.v1"
 	bad.Spec.Name = "query_fundamentals"
+	bad.NativeSource = false
 	if got := withNativeResearch([]llm.RegisteredTool{bad}, at, new(llm.LoopOptions)); len(got) != 1 {
 		t.Fatal("unapproved version exposed research tools")
 	}
@@ -260,7 +262,7 @@ func nativeResearchLoopCheck(t *testing.T, name, version string) {
 	var reads atomic.Int32
 	var submits atomic.Int32
 	at := time.Now().Add(-time.Minute)
-	read := llm.RegisteredTool{Version: "v1", Spec: llm.ToolSpec{Name: "read_market_bars", Parameters: map[string]any{"type": "object"}}, Handler: func(context.Context, json.RawMessage) (any, error) {
+	read := llm.RegisteredTool{Version: "v1", NativeSource: true, Spec: llm.ToolSpec{Name: "read_market_bars", Parameters: map[string]any{"type": "object"}}, Handler: func(context.Context, json.RawMessage) (any, error) {
 		reads.Add(1)
 		return nil, errors.New("cache fixture should not invoke source handler")
 	}}
@@ -398,6 +400,7 @@ func TestNativeResearchNoActiveSourceLeavesOriginalSlice(t *testing.T) {
 	tools := []llm.RegisteredTool{read}
 	unapproved := read
 	unapproved.Version = "unapproved"
+	unapproved.NativeSource = false
 	out := withNativeResearch([]llm.RegisteredTool{unapproved}, time.Now().Add(-time.Minute), &opts)
 	if len(out) != 1 || opts.Invoke != nil {
 		t.Fatal("unwhitelisted source changed registration")
@@ -459,5 +462,213 @@ func TestNativeDiscoveryCatalogContract(t *testing.T) {
 		if !strings.Contains(note, term) {
 			t.Fatalf("missing contract term %q", term)
 		}
+	}
+}
+
+func TestNativeSourceFlagConsistency(t *testing.T) {
+	store := maintenanceTestStore(t)
+	now := time.Now().Add(-time.Hour)
+	day := now.In(marketTZ).Format(time.DateOnly)
+	scope := llm.ToolScope{TradeDate: day, CutoffAt: now, AccountID: 1, AuthorizedCodes: []string{"600001.SH"}}
+	check := func(suite string, tools []llm.RegisteredTool, wantTrue, wantFalse []string) {
+		t.Helper()
+		seen := map[string]bool{}
+		for _, tool := range tools {
+			seen[tool.Spec.Name] = tool.NativeSource
+			if tool.NativeSource && !nativeSourceAllowed(tool) {
+				t.Errorf("%s: tool %s has NativeSource=true but nativeSourceAllowed returned false", suite, tool.Spec.Name)
+			}
+		}
+		for _, name := range wantTrue {
+			if !seen[name] {
+				t.Errorf("%s: expected %s NativeSource=true", suite, name)
+			}
+		}
+		for _, name := range wantFalse {
+			if seen[name] {
+				t.Errorf("%s: expected %s NativeSource=false", suite, name)
+			}
+		}
+	}
+	check("DomainTools", llm.DomainTools(store, scope),
+		[]string{"read_index_daily_bars", "read_market_breadth", "read_market_funds", "read_financials", "read_valuation", "read_sector_boards"},
+		[]string{"get_market_bars", "read_postclose_messages", "read_portfolio_positions"},
+	)
+	wx := &WatchExecutors{store: store}
+	check("watchTools", wx.watchTools(day, "600001.SH", now, []string{"market", "financial", "valuation", "board", "get_news"}),
+		[]string{"read_instrument_bars", "read_watch_intraday", "read_watch_valuation", "read_watch_financials", "read_watch_industry", "read_watch_panel", "query_disclosures", "query_commodity"},
+		[]string{"query_research_news"},
+	)
+	check("sectorReadTools", sectorReadTools(store, sectorRun{Day: day, Anchor: now, Cutoff: now}, nil),
+		[]string{"read_sector_boards", "read_board_members"}, nil,
+	)
+	check("researchSourceTools", researchSourceTools(store, day, now, now, []string{"financial", "market"}, func(string) bool { return true }),
+		[]string{"query_disclosures", "query_commodity"}, nil,
+	)
+	run := sectorRun{Day: day, Anchor: now, Cutoff: now, sectorFrozen: sectorFrozen{Daily: &sectorSnapshot{Stocks: map[string]sectorStock{"600001.SH": {Ref: "market_bar:600001.SH:" + day}}}}}
+	if fin, ok := sectorFinanceTool(store, run, sectorIdentity{Tools: []string{"financial", "valuation"}}, map[string]bool{}); !ok || !nativeSourceAllowed(fin) {
+		t.Fatalf("expected sector query_fundamentals native-allowed, ok=%v", ok)
+	}
+	facts := marketFacts{TradeDate: day, AsOf: now, Cutoff: now, Indices: []marketBar{{Code: "000001.SH", Freq: "day", Date: day, Close: 3000, At: now, Ref: "r1"}}}
+	check("marketNativeTables", marketNativeTables(facts), []string{"query_market"}, nil)
+	if exp := llm.ExperienceSearchTool(store); exp.NativeSource {
+		t.Fatal("ExperienceSearchTool must not be NativeSource")
+	}
+}
+
+func TestNativePromptAndToolNamesConsistent(t *testing.T) {
+	tools := nativeTools(&nativeState{})
+	for _, tool := range tools {
+		if !strings.Contains(nativeResearchPrompt, tool.Spec.Name) {
+			t.Fatalf("nativeResearchPrompt missing registered tool %q", tool.Spec.Name)
+		}
+	}
+	raw, err := os.ReadFile("market_analysis.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "query_native_table") {
+		t.Fatal("market_analysis.go still references retired tool name query_native_table")
+	}
+}
+
+func TestDiscardResearchPreservesUnrelatedProofs(t *testing.T) {
+	if !research.IsolatedComputeAvailable() {
+		t.Skip("isolated compute unavailable")
+	}
+	at := time.Now().Add(-time.Minute)
+	read := nativeTestRead(new(atomic.Int32))
+	opts := llm.LoopOptions{}
+	tools := withNativeResearch([]llm.RegisteredTool{read}, at, &opts)
+	out, err := opts.Invoke(t.Context(), read, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Tables []struct {
+			Handle string `json:"handle"`
+		} `json:"native_tables"`
+	}
+	if err := json.Unmarshal(nativeModelJSON(t, out), &envelope); err != nil || len(envelope.Tables) != 1 {
+		t.Fatalf("envelope=%s err=%v", out, err)
+	}
+	src := envelope.Tables[0].Handle
+	analyze := nativeTestTool(tools, "analyze_native")
+	verify := nativeTestTool(tools, "verify_research")
+	discard := nativeTestTool(tools, "discard_research")
+
+	resA, err := opts.Invoke(t.Context(), analyze, mustNativeJSON(map[string]any{
+		"inputs": []any{map[string]any{"name": "bars", "handle": src}}, "sql": "SELECT min(close) AS v FROM bars", "purpose": "A",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hA := resA.(map[string]any)["handle"].(string)
+	resB, err := opts.Invoke(t.Context(), analyze, mustNativeJSON(map[string]any{
+		"inputs": []any{map[string]any{"name": "bars", "handle": src}}, "sql": "SELECT max(close) AS v FROM bars", "purpose": "B",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hB := resB.(map[string]any)["handle"].(string)
+
+	if _, err := opts.Invoke(t.Context(), verify, mustNativeJSON(map[string]any{
+		"statement": "最低 {{1}}", "evidence": []any{map[string]any{"handle": hA, "row": 0, "col": "v", "value": "10.5"}},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	// Discard B without touching A's verified proof.
+	if _, err := opts.Invoke(t.Context(), discard, mustNativeJSON(map[string]any{"handle": hB, "reason": "unused"})); err != nil {
+		t.Fatal(err)
+	}
+	submit := llm.RegisteredTool{Version: "v1", Kind: llm.ToolKindSubmit, Spec: llm.ToolSpec{Name: "submit_test"}, Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
+		return "ok", nil
+	}}
+	// Confirm A's proof survived discarding B by checking verify's statement survives in nativeState via a fresh dependent check.
+	resC, err := opts.Invoke(t.Context(), analyze, mustNativeJSON(map[string]any{
+		"inputs": []any{map[string]any{"name": "a", "handle": hA}}, "sql": "SELECT v AS v2 FROM a", "purpose": "C",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = submit
+	hC := resC.(map[string]any)["handle"].(string)
+	if _, err := opts.Invoke(t.Context(), verify, mustNativeJSON(map[string]any{
+		"statement": "复用 {{1}}", "evidence": []any{map[string]any{"handle": hC, "row": 0, "col": "v2", "value": "10.5"}},
+	})); err != nil {
+		t.Fatal(err)
+	}
+	// Direct unit check on nativeState.proofs retention: discard hC keeps hA's proof, discard hA drops hA's proof.
+	sess, err := research.NewNativeSession(research.Scope{At: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inH, err := sess.AcceptJSON(t.Context(), "bars", json.RawMessage(`{"rows":[{"v":1}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outA, err := sess.Run(t.Context(), research.NativeQuery{Inputs: []research.NativeInput{{Name: "bars", Handle: inH[0]}}, SQL: "SELECT v FROM bars", Purpose: "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outB, err := sess.Run(t.Context(), research.NativeQuery{Inputs: []research.NativeInput{{Name: "bars", Handle: inH[0]}}, SQL: "SELECT v+1 AS v FROM bars", Purpose: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &nativeState{
+		session: sess,
+		outputs: map[string]nativeOutputRef{outA.Handle: {purpose: "A"}, outB.Handle: {purpose: "B"}},
+		proofs:  map[string][]research.VerifiedReference{"stmtA": {{Handle: outA.Handle}}, "stmtB": {{Handle: outB.Handle}}},
+		discard: map[string]bool{},
+	}
+	if err := st.discardOutput(t.Context(), outB.Handle); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.proofs["stmtA"]; !ok {
+		t.Fatal("discarding B unexpectedly cleared unrelated proof A")
+	}
+	if _, ok := st.proofs["stmtB"]; ok {
+		t.Fatal("discarding B kept proof B")
+	}
+	if err := st.protect(t.Context()); err != nil {
+		t.Fatalf("protect should pass when A remains verified and B is discarded: %v", err)
+	}
+}
+
+func TestNativeResearchDisabledWhenIsolationUnavailable(t *testing.T) {
+	t.Setenv("HISTOCK_DISABLE_ISOLATED", "1")
+	read := nativeTestRead(new(atomic.Int32))
+	read.FrozenProjection = true
+	opts := llm.LoopOptions{}
+	if got := withNativeResearch([]llm.RegisteredTool{read}, time.Now().Add(-time.Minute), &opts); len(got) != 1 || opts.Invoke != nil {
+		t.Fatalf("expected native tools skipped when disabled, got len=%d invoke=%v", len(got), opts.Invoke != nil)
+	}
+	pOpts := llm.LoopOptions{}
+	tools, compute := plannedResearch(nil, []llm.RegisteredTool{read}, time.Now().Add(-time.Minute), &pOpts)
+	if compute || len(tools) != 1 || len(pOpts.PlanResearchTools) != 1 {
+		t.Fatalf("expected plannedResearch compute=false when disabled, compute=%v tools=%d plan=%v", compute, len(tools), pOpts.PlanResearchTools)
+	}
+}
+
+func TestCaptureModelExplicitGapOnOversizeOrBudget(t *testing.T) {
+	if !research.IsolatedComputeAvailable() {
+		t.Skip("isolated compute unavailable")
+	}
+	at := time.Now().Add(-time.Minute)
+	huge := map[string]any{"rows": []map[string]any{{"note": strings.Repeat("x", 260<<10)}}}
+	read := llm.RegisteredTool{Version: "v1", NativeSource: true, Spec: llm.ToolSpec{Name: "read_financials"}, Handler: func(context.Context, json.RawMessage) (any, error) {
+		return huge, nil
+	}}
+	opts := llm.LoopOptions{}
+	_ = withNativeResearch([]llm.RegisteredTool{read}, at, &opts)
+	out, err := opts.Invoke(t.Context(), read, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, mutated := huge["native_capture_gap"]; mutated {
+		t.Fatal("source map mutated")
+	}
+	if !strings.Contains(string(nativeModelJSON(t, out)), "native_capture_gap") {
+		t.Fatalf("expected native_capture_gap on oversize payload, got %s", string(nativeModelJSON(t, out))[:min(200, len(nativeModelJSON(t, out)))])
 	}
 }

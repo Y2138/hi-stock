@@ -41,7 +41,7 @@ func (r sectorDiscoveryRow) field(name string) (float64, bool) {
 }
 
 func (run sectorRun) discoveryAllowed() bool {
-	if run.Replay || run.Attempt != 1 || !run.requiresSectorPlan() || run.Live != nil {
+	if run.Replay || (run.Attempt != 1 && run.RetryBranch == "") || !run.requiresSectorPlan() || run.Live != nil {
 		return false
 	}
 	at := run.Anchor.In(marketTZ)
@@ -111,7 +111,7 @@ func (run sectorRun) stockFirstTool(branchCtx context.Context, opts *llm.LoopOpt
 		}
 		return table, nil
 	}
-	return llm.RegisteredTool{Version: "sector-discovery.v3", Kind: llm.ToolKindEvidence, FrozenProjection: true, Spec: spec, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: "sector-discovery.v3", Kind: llm.ToolKindEvidence, FrozenProjection: true, NativeSource: true, Spec: spec, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var req struct {
 			Universe bool `json:"universe"`
 		}

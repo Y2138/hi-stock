@@ -134,7 +134,12 @@ func WorkbenchTrigger(s *scheduler.Scheduler, watch WorkbenchWatch) func(context
 			if e != nil || id <= 0 {
 				return nil, httpserver.BadRequest("运行编号无效")
 			}
-			result, err = s.Retry(ctx, code, id)
+			if action == "analysis.retry" {
+				branchID, _ := params["branch_id"].(string)
+				result, err = s.RetryBranch(ctx, code, id, strings.TrimSpace(branchID))
+			} else {
+				result, err = s.Retry(ctx, code, id)
+			}
 			if errors.Is(err, scheduler.ErrRunNotRetryable) || errors.Is(err, sql.ErrNoRows) {
 				return nil, &httpserver.APIError{HTTPStatus: 409, Code: "RUN_NOT_RETRYABLE", Message: "原运行状态或协议不支持证据回放"}
 			}

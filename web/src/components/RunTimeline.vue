@@ -20,7 +20,7 @@ function branchLabel(id:string) {
   return props.agentNames[id.replace(/^agent:/,'')] ?? (id || '运行级（无分支）');
 }
 const toolLabels:Record<string,string> = {
-  read_market_bars:'指数历史日线', query_native_table:'隔离SQL计算', read_native_result:'读取计算结果', verify_research:'复核计算数值',
+  read_market_bars:'指数历史日线', analyze_native:'隔离SQL计算', discard_research:'舍弃计算结果', query_native_table:'隔离SQL计算', read_native_result:'读取计算结果', verify_research:'复核计算数值',
   query_research:'历史研判对照', read_board_members:'板块成分行情', read_sector_history:'个股前复权历史', read_sector_peers:'板块同行样本',
   discover_sector_stocks:'全市场线索发现', read_review_quotes:'主审候选行情表', query_fundamentals:'财务与估值', query_research_news:'公告与资讯',
   search_experiences:'经验检索', submit_market_commentary:'提交盘面解读', submit_market_conclusion:'提交指数结论', submit_market_recap:'提交盘后复盘',

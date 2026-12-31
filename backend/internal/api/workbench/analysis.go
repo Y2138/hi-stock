@@ -150,6 +150,41 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 	if run == nil {
 		return 0, nil, httpserver.NotFound(fmt.Sprintf("运行 %d 不属于 %s", runID, domain))
 	}
+	var body struct {
+		BranchID string `json:"branch_id"`
+	}
+	if err := httpserver.ReadJSON(r, &body); err != nil {
+		return 0, nil, err
+	}
+	branchID := strings.TrimSpace(body.BranchID)
+	if branchID != "" {
+		if domain != "sector" {
+			return 0, nil, httpserver.BadRequest("仅板块分析支持按分支重跑")
+		}
+		if run.PipelineProtocol != evidenceSchema {
+			return 0, nil, &httpserver.APIError{
+				HTTPStatus: http.StatusConflict, Code: "LEGACY_RUN",
+				Message: "旧协议运行不支持按分支重跑", Extra: map[string]any{"run_id": strconvFormat(runID)},
+			}
+		}
+		found := false
+		for _, item := range asSlice(run.RunSnapshot["agents"]) {
+			if asString(asMap(item)["branch_id"]) == branchID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0, nil, httpserver.BadRequest("指定的派别不在本次运行冻结名单中")
+		}
+		if run.Status != "success" && run.Status != "partial" && run.Status != "failed" {
+			return 0, nil, &httpserver.APIError{
+				HTTPStatus: http.StatusConflict, Code: "RUN_NOT_RETRYABLE",
+				Message: fmt.Sprintf("运行当前状态是 %s，暂不可重跑分支", run.Status),
+				Extra:   map[string]any{"run_id": strconvFormat(runID), "status": run.Status},
+			}
+		}
+	}
 	// The scheduler can recognize current Go snapshots from cron claims made
 	// before the protocol was recorded. Legacy migrated analyses remain read-only.
 	if run.PipelineProtocol == "" && !(domain == "market" && run.TriggerKind == "cron" && w.trigger != nil && run.SnapshotID != nil) {
@@ -164,7 +199,7 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 			Message: "这次运行没有冻结快照，不能按分支重试",
 		}
 	}
-	if run.Status != "partial" && run.Status != "failed" {
+	if branchID == "" && run.Status != "partial" && run.Status != "failed" {
 		return 0, nil, &httpserver.APIError{
 			HTTPStatus: http.StatusConflict, Code: "RUN_NOT_RETRYABLE",
 			Message: fmt.Sprintf("运行当前状态是 %s，只有部分成功或失败才能重试分支", run.Status),
@@ -187,6 +222,9 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 		}
 	}
 	params := map[string]any{"domain": domain, "run_id": strconvFormat(runID), "scope_key": run.ScopeKey, "job_code": run.Code}
+	if branchID != "" {
+		params["branch_id"] = branchID
+	}
 	if result, called, err := w.callTrigger(r.Context(), "analysis.retry", params); err != nil {
 		return 0, nil, err
 	} else if called {
@@ -198,17 +236,47 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 		return 0, nil, &httpserver.APIError{HTTPStatus: http.StatusConflict, Code: "LEGACY_RUN", Message: "旧协议运行不支持证据回放"}
 	}
 	now := nowISO(w.now())
-	res, err := w.store.OLTP.Writer.ExecContext(r.Context(), `UPDATE job_run SET
-		status = 'queued', attempt_count = COALESCE(attempt_count, 0) + 1,
-		retry_requested_attempt = COALESCE(attempt_count, 0) + 1,
-		next_retry_at = NULL, started_at = NULL, finished_at = NULL, pipeline_resume_stage = NULL,
-		evidence_replay_only = CASE WHEN pipeline_protocol = ? THEN 1 ELSE 0 END
-		WHERE id = ? AND status = ? AND COALESCE(attempt_count, 0) = ?`,
-		evidenceSchema, run.ID, run.Status, run.AttemptCount)
+	var affected int64
+	if branchID != "" {
+		err = w.store.OLTP.WithTx(r.Context(), func(tx *sql.Tx) error {
+			res, execErr := tx.ExecContext(r.Context(), `UPDATE job_run SET
+				status = 'queued', attempt_count = COALESCE(attempt_count, 0) + 1,
+				retry_requested_attempt = COALESCE(attempt_count, 0) + 1,
+				next_retry_at = NULL, started_at = NULL, finished_at = NULL, pipeline_resume_stage = NULL,
+				evidence_replay_only = 0
+				WHERE id = ? AND status = ? AND COALESCE(attempt_count, 0) = ?`,
+				run.ID, run.Status, run.AttemptCount)
+			if execErr != nil {
+				return execErr
+			}
+			affected, execErr = res.RowsAffected()
+			if execErr != nil || affected == 0 {
+				return execErr
+			}
+			_, execErr = tx.ExecContext(r.Context(), `UPDATE task_submission
+				SET schema_version = ?
+				WHERE run_id = ? AND task_code = 'workbench_sector_analysis' AND branch_id = ?
+				  AND schema_version = 'v1'
+				  AND stage IN ('sector_boards', 'sector_candidates', 'sector_shortlist', 'sector_complete')`,
+				fmt.Sprintf("superseded.v1.a%d", run.AttemptCount), run.ID, branchID)
+			return execErr
+		})
+	} else {
+		res, execErr := w.store.OLTP.Writer.ExecContext(r.Context(), `UPDATE job_run SET
+			status = 'queued', attempt_count = COALESCE(attempt_count, 0) + 1,
+			retry_requested_attempt = COALESCE(attempt_count, 0) + 1,
+			next_retry_at = NULL, started_at = NULL, finished_at = NULL, pipeline_resume_stage = NULL,
+			evidence_replay_only = CASE WHEN pipeline_protocol = ? THEN 1 ELSE 0 END
+			WHERE id = ? AND status = ? AND COALESCE(attempt_count, 0) = ?`,
+			evidenceSchema, run.ID, run.Status, run.AttemptCount)
+		err = execErr
+		if err == nil {
+			affected, _ = res.RowsAffected()
+		}
+	}
 	if err != nil {
 		return 0, nil, err
 	}
-	affected, _ := res.RowsAffected()
 	if affected == 0 {
 		return 0, nil, &httpserver.APIError{
 			HTTPStatus: http.StatusConflict, Code: "RETRY_IN_PROGRESS",
@@ -216,11 +284,15 @@ func (w *Workbench) analysisRetry(_ http.ResponseWriter, r *http.Request) (int, 
 			Extra:   map[string]any{"active_run_id": strconvFormat(runID)},
 		}
 	}
-	return http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"run_id": strconvFormat(runID), "status": "queued",
 		"retried": true, "attempt": run.AttemptCount + 1,
 		"updated_at": now,
-	}, nil
+	}
+	if branchID != "" {
+		resp["branch_id"] = branchID
+	}
+	return http.StatusAccepted, resp, nil
 }
 
 type analysisIndexRow struct {
@@ -849,6 +921,9 @@ func (w *Workbench) readAnalysisSectorBranches(
 				submissionID = strconvFormat(asInt(submission["id"]))
 				versionNo = asInt(submission["version_no"])
 			}
+			if asString(submission["stage"]) == "sector_boards" && evidenceOnly {
+				boards = nil
+			}
 			for _, boardValue := range asSlice(content["boards"]) {
 				board := asMap(boardValue)
 				boards = append(boards, map[string]any{
@@ -880,12 +955,14 @@ func (w *Workbench) readAnalysisSectorBranches(
 		}
 		status := "unknown"
 		completed := false
+		var branchErr any
 		if preview {
 			status, completed = "success", true
 		} else if artifact := findArtifact(run.Artifacts, branchArtifactKind); artifact != nil {
 			if slot := asMap(asMap(artifact["slots"])[versionID]); slot != nil {
 				status = asString(slot["status"])
 				completed = status == "success"
+				branchErr = nilIfEmpty(asString(slot["error"]))
 			}
 		}
 		if evidenceOnly {
@@ -945,7 +1022,7 @@ func (w *Workbench) readAnalysisSectorBranches(
 		branches = append(branches, map[string]any{
 			"branch_id": branchID, "agent_id": asString(agent["agent_id"]),
 			"agent_name": nilIfEmpty(agentNames[asString(agent["agent_id"])]), "version_no": asInt(agent["version_no"]),
-			"status": status, "error": nil, "completed": completed,
+			"status": status, "error": branchErr, "completed": completed,
 			"empty_reason": emptyReason, "read_only": evidenceOnly,
 			"shortlist": shortlistVal,
 			"opinions":  defaultEmptySlice(opinions),
@@ -973,7 +1050,7 @@ func (w *Workbench) readTaskSubmissions(ctx context.Context, runID int64, agent 
 			AND stage IN ('sector_boards','sector_candidates','sector_shortlist','sector_complete') ORDER BY id`
 		args = append(args, asInt(agent["agent_id"]), asInt(agent["agent_version_id"]), asInt(agent["model_id"]))
 	} else {
-		query += ` ORDER BY version_no, id`
+		query += ` AND COALESCE(schema_version, '') NOT LIKE 'superseded.%' ORDER BY version_no, id`
 	}
 	rows, err := w.store.OLTP.Reader.QueryContext(ctx, query, args...)
 	if err != nil {

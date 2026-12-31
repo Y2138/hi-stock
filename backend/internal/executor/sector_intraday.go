@@ -200,7 +200,7 @@ func (run sectorRun) frozenMemberTool(state *sectorState) llm.RegisteredTool {
 		fields["codes"] = sectorFocusSpec()
 		desc += "也可单独传 codes 精确核实本板1至10只股票，按请求顺序返回，不与 offset 同用。"
 	}
-	return llm.RegisteredTool{FrozenProjection: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "每页30只。", Parameters: marketObject(fields, "board_code")}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{FrozenProjection: true, NativeSource: true, Version: version, Spec: llm.ToolSpec{Name: "read_board_members", Description: "仅展开已提交板块的冻结" + desc + "每页30只。", Parameters: marketObject(fields, "board_code")}, Handler: func(_ context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
 			Board  string   `json:"board_code"`
 			Offset int      `json:"offset"`

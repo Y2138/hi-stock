@@ -185,6 +185,12 @@ export function formatEvidenceList(refs: string[], boardNameOf?: (code: string) 
 export function friendlyBranchError(raw: string | null): { headline: string; technical: string } | null {
   if (!raw || !raw.trim()) return null;
   const text = raw.trim();
+  if (/EMPTY_COMPLETION_BLOCKED|BRANCH_TECH_BLOCKED/i.test(text)) {
+    return {
+      headline: "该流派因工具熔断、上下文压缩或校验受阻被拦截，未按空名单完成（其余已完成流派不受影响，可点击「重跑本派」或「续未完成分支」单独补跑）。",
+      technical: text,
+    };
+  }
   if (/max_steps|sector_complete|stage=complete/i.test(text)) {
     return {
       headline: "该流派在限定推理步数内未提交最终完成结论，本分支结果未生效（其余已完成流派不受影响，可点击「只重试失败分支」单独补跑）。",

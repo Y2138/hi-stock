@@ -385,12 +385,27 @@ func (s *Scheduler) isTradingDay(ctx context.Context, ymd string) bool {
 
 // Retry resumes an existing failed run with its persisted inputs and evidence only.
 func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[string]any, error) {
+	return s.RetryBranch(ctx, code, runID, "")
+}
+
+// RetryBranch resumes an existing failed/partial run, or when branchID is set
+// for a 2.0 sector run, archives only that branch's prior receipts and reruns it
+// against the same frozen snapshot (including already-completed runs).
+func (s *Scheduler) RetryBranch(ctx context.Context, code string, runID int64, branchID string) (map[string]any, error) {
 	if code == ValueResearchJobCode {
 		return nil, ErrRunNotRetryable
 	}
+	branchID = strings.TrimSpace(branchID)
+	if branchID != "" && code != "workbench_sector_analysis" {
+		return nil, ErrRunNotRetryable
+	}
+	statusCond := "r.status IN ('failed','partial')"
+	if branchID != "" {
+		statusCond = "r.status IN ('failed','partial','success')"
+	}
 	var raw, day, kind, scope, phase, protocol string
 	var account, formal, attempt int64
-	err := s.store.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(r.run_snapshot,''),r.target_date,COALESCE(r.trigger_kind,'manual'),COALESCE(r.scope_key,''),COALESCE(r.session_phase,''),COALESCE(r.pipeline_protocol,''),COALESCE(r.account_id,0),COALESCE(r.formal,0),COALESCE(r.attempt_count,0) FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=? AND r.status IN ('failed','partial')`, runID, code).Scan(&raw, &day, &kind, &scope, &phase, &protocol, &account, &formal, &attempt)
+	err := s.store.OLTP.Reader.QueryRowContext(ctx, `SELECT COALESCE(r.run_snapshot,''),r.target_date,COALESCE(r.trigger_kind,'manual'),COALESCE(r.scope_key,''),COALESCE(r.session_phase,''),COALESCE(r.pipeline_protocol,''),COALESCE(r.account_id,0),COALESCE(r.formal,0),COALESCE(r.attempt_count,0) FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=? AND `+statusCond, runID, code).Scan(&raw, &day, &kind, &scope, &phase, &protocol, &account, &formal, &attempt)
 	if err != nil {
 		return nil, err
 	}
@@ -436,9 +451,29 @@ func (s *Scheduler) Retry(ctx context.Context, code string, runID int64) (map[st
 	} else if protocol != EvidenceProtocol {
 		return nil, ErrRunNotRetryable
 	}
+	if branchID != "" {
+		var branches []struct {
+			ID string `json:"branch_id"`
+		}
+		agents, _ := json.Marshal(input["agents"])
+		if json.Unmarshal(agents, &branches) != nil {
+			return nil, ErrRunNotRetryable
+		}
+		found := false
+		for _, b := range branches {
+			if b.ID == branchID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, ErrRunNotRetryable
+		}
+		input["retry_branch_id"] = branchID
+	}
 	input["target_date"], input["trigger_kind"], input["scope_key"] = day, kind, scope
 	input["session_phase"], input["pipeline_protocol"], input["side_effect_policy"] = phase, protocol, "none"
-	input["account_id"], input["formal"], input["async"], input["replay_only"] = account, formal != 0, true, true
+	input["account_id"], input["formal"], input["async"], input["replay_only"] = account, formal != 0, true, branchID == ""
 	return s.trigger(ctx, code, input, runID, int(attempt)+1)
 }
 
@@ -1092,10 +1127,17 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	// Persist the run even if the caller gives up waiting (an async trigger whose
 	// context ends must not leave a half-written run behind).
 	persistCtx := context.WithoutCancel(ctx)
+	retryBranch := stringField(input, "retry_branch_id")
 	var runID int64
 	err := s.store.OLTP.WithTx(context.WithoutCancel(persistCtx), func(tx *sql.Tx) error {
 		if retryID > 0 {
-			res, err := tx.ExecContext(persistCtx, `UPDATE job_run SET status=?,attempt_count=?,retry_requested_attempt=?,started_at=?,finished_at=NULL,next_retry_at=NULL,log=NULL,evidence_replay_only=1,pipeline_protocol=?,side_effect_policy='none',session_phase=NULLIF(?,'') WHERE id=? AND job_id=? AND status IN ('failed','partial') AND attempt_count=?`, initialStatus, attempt, attempt, nowISO, protocol, phase, retryID, jobID, attempt-1)
+			statusCond := "status IN ('failed','partial')"
+			replayFlag := 1
+			if retryBranch != "" {
+				statusCond = "status IN ('failed','partial','success')"
+				replayFlag = 0
+			}
+			res, err := tx.ExecContext(persistCtx, `UPDATE job_run SET status=?,attempt_count=?,retry_requested_attempt=?,started_at=?,finished_at=NULL,next_retry_at=NULL,log=NULL,evidence_replay_only=?,pipeline_protocol=?,side_effect_policy='none',session_phase=NULLIF(?,'') WHERE id=? AND job_id=? AND `+statusCond+` AND attempt_count=?`, initialStatus, attempt, attempt, nowISO, replayFlag, protocol, phase, retryID, jobID, attempt-1)
 			if err != nil {
 				return err
 			}
@@ -1105,6 +1147,16 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 			}
 			if n != 1 {
 				return ErrRunNotRetryable
+			}
+			if retryBranch != "" {
+				if _, err := tx.ExecContext(persistCtx, `UPDATE task_submission
+					SET schema_version = ?
+					WHERE run_id = ? AND task_code = 'workbench_sector_analysis' AND branch_id = ?
+					  AND schema_version = 'v1'
+					  AND stage IN ('sector_boards', 'sector_candidates', 'sector_shortlist', 'sector_complete')`,
+					fmt.Sprintf("superseded.v1.a%d", attempt-1), retryID, retryBranch); err != nil {
+					return err
+				}
 			}
 			runID = retryID
 			return nil
@@ -1224,7 +1276,7 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 	}
 
 	resp := func(status string, reused bool) map[string]any {
-		return map[string]any{
+		out := map[string]any{
 			"id":          runID,
 			"run_id":      runID,
 			"reused":      reused,
@@ -1234,6 +1286,10 @@ func (s *Scheduler) startAgentRun(ctx context.Context, code string, jobID int64,
 			"target_date": targetDate,
 			"attempt":     attempt,
 		}
+		if retryBranch != "" {
+			out["branch_id"] = retryBranch
+		}
+		return out
 	}
 
 	if pending && retryID == 0 {

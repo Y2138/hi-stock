@@ -11,9 +11,11 @@ import (
 )
 
 func marketProjection(f marketFacts) llm.RegisteredTool {
-	return marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动摘要。board 必填 code（板块完整代码或中文关键词），查本次冻结行业和概念涨跌、组内排名及成交额（元），最多12条。", []string{"history", "intervals", "breadth", "rotation", "board"}, func(kind, code string) researchAnswer {
+	t := marketResearchTool(f, "query_market", "history 比较此前最多五个日线样本首尾；intervals 比较当日已完成半小时与上一交易日同期成交额。两者可选指数 code。breadth 和 rotation 分别查市场广度和板块轮动摘要。board 必填 code（板块完整代码或中文关键词），查本次冻结行业和概念涨跌、组内排名及成交额（元），最多12条。", []string{"history", "intervals", "breadth", "rotation", "board"}, func(kind, code string) researchAnswer {
 		return projectMarket(f, kind, code)
 	})
+	t.NativeSource = true
+	return t
 }
 
 func projectMarket(f marketFacts, kind, code string) researchAnswer {

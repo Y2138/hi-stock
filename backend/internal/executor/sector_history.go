@@ -17,7 +17,7 @@ func (run sectorRun) sectorHistoryTool(state *sectorState, visible map[string]bo
 	spec := llm.ToolSpec{Name: "read_sector_history", Description: "此前最多250个开市日的连续前复权行情，不含事实日。codes 仅限本轮已通过 read_board_members 展开并收到报价的1至4只股票（未展开会拒收）；days 默认30；through 可省略，若填写必须严格早于事实日（不可填事实日当天）。volume_shares 缺失不推作零，按 bar_date 对齐，counts 是各股实际行数。", Parameters: marketObject(map[string]any{
 		"codes": map[string]any{"type": "array", "items": marketJSONType("string"), "minItems": 1, "maxItems": 4, "uniqueItems": true}, "days": nativeInt(1, 250), "through": marketJSONType("string"),
 	}, "codes")}
-	return llm.RegisteredTool{Spec: spec, Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Spec: spec, Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, NativeSource: true, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var req struct {
 			Codes   []string `json:"codes"`
 			Days    int      `json:"days"`

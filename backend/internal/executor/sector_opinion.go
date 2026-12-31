@@ -45,12 +45,15 @@ func validateSectorOpinions(run sectorRun, state sectorState, visible map[string
 		candidates[candidate.Code] = true
 	}
 	seen := make(map[string]bool, len(opinions))
-	for _, opinion := range opinions {
+	for i := range opinions {
+		opinion := &opinions[i]
 		code, boardCode := strings.TrimSpace(opinion.Code), strings.TrimSpace(opinion.BoardCode)
 		ref := strings.TrimSpace(opinion.Ref)
 		if code == "" || boardCode == "" || code != opinion.Code || boardCode != opinion.BoardCode || ref != opinion.Ref {
 			return errors.New("异议须填写股票代码和板块代码")
 		}
+		ref = strings.TrimPrefix(ref, boardCode+"/")
+		opinion.Ref = ref
 		if seen[code] {
 			return fmt.Errorf("异议股票 %s 重复", code)
 		}
@@ -79,7 +82,7 @@ func validateSectorOpinions(run sectorRun, state sectorState, visible map[string
 			return errors.New("请先展开所属板块，核对实际返回的同股证据")
 		}
 		if ref != stock.Ref {
-			return fmt.Errorf("异议证据必须为同股快照原始引用 %s", stock.Ref)
+			return fmt.Errorf("异议股票 %s 的 evidence_ref=%q 无效，异议证据必须为同股快照原始引用 %s", code, ref, stock.Ref)
 		}
 		reason := strings.TrimSpace(opinion.Reason)
 		if reason == "" {

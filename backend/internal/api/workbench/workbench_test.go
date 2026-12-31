@@ -634,6 +634,76 @@ func TestSectorDetailUsesLatestCumulativeCandidates(t *testing.T) {
 	}
 }
 
+func TestSectorRetryBranchAndSupersededReceipts(t *testing.T) {
+	h := newHarness(t)
+	w := &Workbench{store: h.store}
+	ctx := context.Background()
+	id, _, err := w.insertRun(ctx, insertRunInput{
+		JobCode: "workbench_sector_analysis", JobName: "板块分析与筛选", JobType: "analysis",
+		TargetDate: "2026-12-30", TriggerKind: "cron", Status: "success", AttemptCount: 2,
+		SessionPhase: "postclose", ScopeKey: "global", PipelineProtocol: evidenceSchema,
+		RunSnapshot: map[string]any{"agents": []any{
+			map[string]any{"branch_id": "agent:1", "agent_id": 1, "agent_version_id": 10, "model_id": 9},
+			map[string]any{"branch_id": "agent:2", "agent_id": 2, "agent_version_id": 20, "model_id": 9},
+		}},
+		Artifacts: []any{map[string]any{"kind": branchArtifactKind, "slots": map[string]any{
+			"10": map[string]any{"status": "success"},
+			"20": map[string]any{"status": "failed", "error": "EMPTY_COMPLETION_BLOCKED: tripped"},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,agent_id,agent_version_id,model_id,content,received_at) VALUES (` + strconvFormat(id) + `,'workbench_sector_analysis','agent:1','sector_complete','v1',1,1,10,9,'{}','2026-12-30T09:00:00Z')`,
+		`INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,agent_id,agent_version_id,model_id,content,received_at) VALUES (` + strconvFormat(id) + `,'workbench_sector_analysis','agent:2','sector_boards','v1',1,2,20,9,'{"boards":[{"board_code":"B"}]}','2026-12-30T09:00:00Z')`,
+		`INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,agent_id,agent_version_id,model_id,content,received_at) VALUES (` + strconvFormat(id) + `,'workbench_sector_analysis','agent:2','sector_complete','superseded.v1.a1',1,2,20,9,'{"empty_reason":"stale"}','2026-12-30T08:00:00Z')`,
+	} {
+		if _, err := h.store.OLTP.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Verify readAnalysisSectorBranches hides superseded rows and surfaces slot error.
+	run, err := w.loadRunByID(ctx, id, []string{"workbench_sector_analysis"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches, _ := w.readAnalysisSectorBranches(ctx, run, false)
+	if len(branches) != 2 || branches[1]["error"] != "EMPTY_COMPLETION_BLOCKED: tripped" || branches[1]["empty_reason"] != nil {
+		t.Fatalf("unexpected branches view: %+v", branches)
+	}
+	// Reject unknown branch_id and non-sector domain.
+	if status, _, _ := h.do(t, http.MethodPost, "/api/workbench/analysis/sector/runs/"+strconvFormat(id)+"/retry", map[string]any{"branch_id": "agent:99"}); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown branch, got %d", status)
+	}
+	marketID, _, err := w.insertRun(ctx, insertRunInput{
+		JobCode: "market_postclose_expectation", JobName: "大盘预期", JobType: "analysis",
+		TargetDate: "2026-12-30", TriggerKind: "cron", Status: "failed",
+		PipelineProtocol: evidenceSchema,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, _, _ := h.do(t, http.MethodPost, "/api/workbench/analysis/market/runs/"+strconvFormat(marketID)+"/retry", map[string]any{"branch_id": "agent:2"}); status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for market branch retry, got %d", status)
+	}
+	// Retry valid branch_id on a success sector run (fallback non-trigger path).
+	res := h.post(t, "/api/workbench/analysis/sector/runs/"+strconvFormat(id)+"/retry", map[string]any{"branch_id": "agent:2"}, http.StatusAccepted)
+	if mapValue(t, res, "branch_id") != "agent:2" || mapValue(t, res, "retried") != true {
+		t.Fatalf("unexpected retry response: %#v", res)
+	}
+	var a1v1, a2v1, a2sup int
+	if err := h.store.OLTP.Reader.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM task_submission WHERE run_id=? AND branch_id='agent:1' AND schema_version='v1'),
+		(SELECT count(*) FROM task_submission WHERE run_id=? AND branch_id='agent:2' AND schema_version='v1'),
+		(SELECT count(*) FROM task_submission WHERE run_id=? AND branch_id='agent:2' AND schema_version='superseded.v1.a2')`, id, id, id).Scan(&a1v1, &a2v1, &a2sup); err != nil {
+		t.Fatal(err)
+	}
+	if a1v1 != 1 || a2v1 != 0 || a2sup != 1 {
+		t.Fatalf("unexpected archival counts: a1v1=%d a2v1=%d a2sup=%d", a1v1, a2v1, a2sup)
+	}
+}
+
 func TestWatchRefreshAfterCommittedAddition(t *testing.T) {
 	h := newHarness(t)
 	h.mux = http.NewServeMux()

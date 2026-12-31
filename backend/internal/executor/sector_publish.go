@@ -200,7 +200,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 		if err := appendSectorEvidenceGaps(ctx, tx, run.ID, &gaps); err != nil {
 			return err
 		}
-		if alreadyFormal {
+		if alreadyFormal && run.RetryBranch == "" {
 			// Repeated publish/replay cannot overwrite the original receipts or formal result.
 			return nil
 		}
@@ -235,6 +235,9 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 			report.Reset()
 			report.WriteString(summary.String() + "\n\n" + body)
 		}
+		if alreadyFormal && run.RetryBranch != "" && failed == 0 && !reviewFailed {
+			formal = true
+		}
 		if failed != 0 {
 			formal = false
 			formalReason = "分支未全部完成：不是完整结论"
@@ -247,7 +250,7 @@ func publishSectorRun(ctx context.Context, store *storage.Store, run sectorRun, 
 			return nil
 		}
 		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM task_submission WHERE run_id=?`, run.ID).Scan(&count); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM task_submission WHERE run_id=? AND COALESCE(schema_version,'') NOT LIKE 'superseded.%'`, run.ID).Scan(&count); err != nil {
 			return err
 		}
 		// Exact legacy result contract; richer presentation goes in headline/artifacts.

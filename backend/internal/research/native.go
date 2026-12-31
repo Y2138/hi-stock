@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	maxNativePayload   = 32 << 20
-	maxNativeInputRows = 120000
-	maxNativeReadRows  = 100
-	maxNativeSQLBytes  = 8192
-	maxNativeArgs      = 32
+	maxNativePayload    = 32 << 20
+	maxNativeInputRows  = 120000
+	maxNativeReadRows   = 100
+	maxNativeSQLBytes   = 8192
+	maxNativeArgs       = 32
+	nativeSessionBudget = 45 * time.Second
 )
 
 type nativeRunner func(context.Context, Calculation, time.Duration) (Result, error)
@@ -123,7 +124,7 @@ func NewNativeSession(scope Scope) (*NativeSession, error) {
 	if err := validateNativeScope(scope); err != nil {
 		return nil, err
 	}
-	return &NativeSession{scope: scope, at: scope.At.UTC(), records: map[string]*nativeRecord{}, invalid: map[string]bool{}, remaining: workerLimit, run: func(ctx context.Context, in Calculation, limit time.Duration) (Result, error) {
+	return &NativeSession{scope: scope, at: scope.At.UTC(), records: map[string]*nativeRecord{}, invalid: map[string]bool{}, remaining: nativeSessionBudget, run: func(ctx context.Context, in Calculation, limit time.Duration) (Result, error) {
 		return calculateBounded(ctx, in, limit, maxResident)
 	}}, nil
 }
@@ -361,24 +362,35 @@ func (s *NativeSession) Read(handle string, offset, limit int) (NativeEvidence, 
 // accessible in memory only to let the bridge reject stale receipts; they
 // cannot enter a new calculation, preview, or successful verification.
 func (s *NativeSession) Discard(handle string) error {
+	_, err := s.DiscardAffected(handle)
+	return err
+}
+
+// DiscardAffected revokes a handle and every result depending on it, returning
+// all affected handles so callers can drop only dependent verification proofs.
+func (s *NativeSession) DiscardAffected(handle string) ([]string, error) {
 	if s == nil {
-		return errors.New("INVALID_SCOPE")
+		return nil, errors.New("INVALID_SCOPE")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !validNativeHandle(handle) {
-		return errors.New("UNKNOWN_HANDLE")
+		return nil, errors.New("UNKNOWN_HANDLE")
 	}
 	_, ok := s.records[handle]
 	s.invalid[handle] = true
+	affected := []string{handle}
 	if ok {
 		for _, r := range s.records {
 			if r.evidence.Handle == handle || slices.Contains(r.parents, handle) {
 				r.discarded = true
+				if !slices.Contains(affected, r.evidence.Handle) {
+					affected = append(affected, r.evidence.Handle)
+				}
 			}
 		}
 	}
-	return nil
+	return affected, nil
 }
 
 var errNativeReference = errors.New("CITATION_MISMATCH")
@@ -386,7 +398,26 @@ var errNativeReference = errors.New("CITATION_MISMATCH")
 // Verify binds each placeholder to a real, non-null number from a usable
 // receipt, then replays every computed dependency using the remaining useful
 // time budget. A discarded ancestor or tampered table makes this fail closed.
-var nativeCodeToken = regexp.MustCompile(`\b\d{6}\.(?:SH|SZ|BJ|TI)\b`)
+var (
+	nativeCodeToken      = regexp.MustCompile(`\b\d{6}\.(?:SH|SZ|BJ|TI)\b`)
+	nativeIndicatorToken = regexp.MustCompile(`(?i)\b(?:MA|EMA|SMA|BOLL|RSI|KDJ|ATR|VOL)\d{1,3}\b|\b(?:Q[1-4]|H[12])\b|\b(?:10|20|30)cm\b|\bT\+[01]\b`)
+	nativeWindowToken    = regexp.MustCompile(`(?:^|[^\d.])(?:3|5|10|15|20|30|60|120|250)(?:个)?(?:日|天|周|交易日|分钟)`)
+	nativeDigitSpan      = regexp.MustCompile(`\d+(?:[-/.:]\d+)*`)
+)
+
+func stripNativeAllowedLabels(text string) string {
+	clean := marker.ReplaceAllString(text, "")
+	clean = nativeCodeToken.ReplaceAllString(clean, " ")
+	clean = nativeIndicatorToken.ReplaceAllString(clean, " ")
+	for {
+		next := nativeWindowToken.ReplaceAllString(clean, " ")
+		if next == clean {
+			break
+		}
+		clean = next
+	}
+	return clean
+}
 
 func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (VerifiedEvidence, error) {
 	if s == nil {
@@ -404,9 +435,13 @@ func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (Verified
 		return VerifiedEvidence{}, fmt.Errorf("%w: 占位符 {{n}} 前后不能拼接负号或小数点，正负号取自原单元格", errNativeReference)
 	}
 	text := claim.Statement
-	clean := nativeCodeToken.ReplaceAllString(marker.ReplaceAllString(text, ""), "")
-	if strings.ContainsAny(clean, "{}") || strings.IndexFunc(clean, unicode.IsDigit) >= 0 {
-		return VerifiedEvidence{}, fmt.Errorf("%w: statement 中除标准证券/板块代码（如 000063.SZ）外不能出现未用 {{n}} 绑定的数字或日期", errNativeReference)
+	clean := stripNativeAllowedLabels(text)
+	if strings.ContainsAny(clean, "{}") {
+		return VerifiedEvidence{}, fmt.Errorf("%w: statement 中存在非法花括号占位符，仅允许 {{1}}..{{N}}", errNativeReference)
+	}
+	if strings.IndexFunc(clean, unicode.IsDigit) >= 0 {
+		bad := nativeDigitSpan.FindString(clean)
+		return VerifiedEvidence{}, fmt.Errorf("%w: statement 中存在未用 {{n}} 绑定的数字或日期 %q（除证券/板块代码及 MA20/5日/Q3 等指标窗口名外，所有统计数值与具体日期均须用 {{n}} 绑定或改为文字描述）", errNativeReference, bad)
 	}
 	used := map[int]bool{}
 	for _, m := range marker.FindAllStringSubmatch(text, -1) {
@@ -439,8 +474,17 @@ func (s *NativeSession) Verify(ctx context.Context, claim NativeClaim) (Verified
 		if !number || len(ref.Value) == 0 || len(ref.Value) > 64 {
 			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 列 %q 第 %d 行不是有效数值", errNativeReference, i, ref.Col, ref.Row)
 		}
-		if !s.verifyChain(ctx, ref.Handle, verified, &verifiedCount) {
-			return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 重放校验未通过", errNativeReference, i, ref.Handle)
+		if err := s.verifyChain(ctx, ref.Handle, verified, &verifiedCount); err != nil {
+			switch {
+			case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+				return VerifiedEvidence{}, err
+			case errors.Is(err, errBudget):
+				return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 复核超出计算预算或次数上限，请减少计算或舍弃未用结果", errBudget, i, ref.Handle)
+			case errors.Is(err, errUnavailable):
+				return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 隔离计算环境不可用，无法完成复核", errUnavailable, i, ref.Handle)
+			default:
+				return VerifiedEvidence{}, fmt.Errorf("%w: evidence[%d] 句柄 %q 重放校验未通过", errNativeReference, i, ref.Handle)
+			}
 		}
 		a, ok := new(big.Rat).SetString(actual)
 		if !ok {
@@ -554,56 +598,83 @@ func parseNativeDecimal(s string) (*big.Rat, bool) {
 	return new(big.Rat).SetString(s)
 }
 
-func (s *NativeSession) verifyChain(ctx context.Context, handle string, verified map[string]bool, count *int) bool {
+func (s *NativeSession) verifyChain(ctx context.Context, handle string, verified map[string]bool, count *int) error {
 	r, ok := s.records[handle]
 	if !ok || r.discarded || r.evidence.Handle != handle || !validNativeTable(*r.evidence.Table) {
-		return false
+		return errNativeReference
 	}
 	if r.query == nil {
 		// Native JSON tables are authorization inputs, not replayable claims.
-		return r.evidence.Replayed == 0 && len(r.parents) == 0 && len(r.sources) == 0
+		if r.evidence.Replayed == 0 && len(r.parents) == 0 && len(r.sources) == 0 {
+			return nil
+		}
+		return errNativeReference
 	}
 	if verified[handle] {
-		return true
+		return nil
 	}
 	if *count >= 12 {
-		return false
+		return errBudget
 	}
 	for _, parent := range r.parents {
-		if !s.verifyChain(ctx, parent, verified, count) {
-			return false
+		if err := s.verifyChain(ctx, parent, verified, count); err != nil {
+			return err
 		}
 	}
-	if err := ctx.Err(); err != nil || s.remaining <= 0 {
-		return false
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.remaining <= 0 {
+		return errBudget
 	}
 	if len(r.sources) < 1 || len(r.sources) > 4 || len(r.parents) > 32 || len(r.query.Inputs) != len(r.sources) || !validNativeQuery(*r.query) {
-		return false
+		return errNativeReference
 	}
 	in := Calculation{SQL: r.query.SQL, Params: cloneParams(r.query.Params), Inputs: map[string]Table{}, RequireData: true}
 	for _, a := range r.query.Inputs {
 		h, ok := r.sources[a.Name]
 		src, exists := s.records[h]
 		if !ok || !exists || src.discarded || src.evidence.Table == nil || !validNativeTable(*src.evidence.Table) {
-			return false
+			return errNativeReference
 		}
 		in.Inputs[a.Name] = cloneNativeTable(*src.evidence.Table)
 	}
 	if !validNativeTable(*r.evidence.Table) || r.evidence.Rows != len(r.evidence.Table.Rows) || !slices.Equal(r.evidence.Columns, r.evidence.Table.Columns) || r.evidence.AsOf != s.at.Format(time.RFC3339Nano) || !slices.Equal(r.evidence.SourceIDs, r.parents) {
-		return false
+		return errNativeReference
 	}
 	start := time.Now()
 	defer func() { s.remaining -= time.Since(start) }()
 	out, err := s.run(ctx, in, min(s.remaining, workerLimit))
-	if err != nil || ctx.Err() != nil || out.Error != "" || !validNativeTable(out.Table) || !reflectNativeEqual(r.evidence.Table, &out.Table) {
-		return false
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errBudget) {
+			return errBudget
+		}
+		if errors.Is(err, errUnavailable) {
+			return errUnavailable
+		}
+		return errNativeReference
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if out.Error == errBudget.Error() {
+		return errBudget
+	}
+	if out.Error == errUnavailable.Error() {
+		return errUnavailable
+	}
+	if out.Error != "" || !validNativeTable(out.Table) || !reflectNativeEqual(r.evidence.Table, &out.Table) {
+		return errNativeReference
 	}
 	if out.Engine != r.engine {
-		return false
+		return errNativeReference
 	}
 	verified[handle] = true
 	*count++
-	return true
+	return nil
 }
 
 func validNativeQuery(q NativeQuery) bool {

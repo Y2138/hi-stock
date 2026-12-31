@@ -61,7 +61,7 @@ func sourceEvidence(rows []map[string]any, kind, source, note string, gaps []str
 func researchSourceTools(s *storage.Store, day string, anchor, cutoff time.Time, grants []string, allowed func(string) bool) []llm.RegisteredTool {
 	var tools []llm.RegisteredTool
 	if slices.Contains(grants, "financial") {
-		tools = append(tools, llm.RegisteredTool{Version: "disclosures.v2", Spec: llm.ToolSpec{Name: "query_disclosures", Description: "先按 code 查目录，kind 可选 operating 经营简报、report 定期报告、correction 更正。text_ready 时用同一 code、id 和 keyword（如销量、成本）或 page 查原文。按页引用，标题不是正文。", Parameters: marketObject(map[string]any{"code": marketJSONType("string"), "kind": marketEnum("report", "operating", "correction", "other"), "id": marketJSONType("integer"), "keyword": marketJSONType("string"), "page": marketJSONType("integer")}, "code")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		tools = append(tools, llm.RegisteredTool{Version: "disclosures.v2", NativeSource: true, Spec: llm.ToolSpec{Name: "query_disclosures", Description: "先按 code 查目录，kind 可选 operating 经营简报、report 定期报告、correction 更正。text_ready 时用同一 code、id 和 keyword（如销量、成本）或 page 查原文。按页引用，标题不是正文。", Parameters: marketObject(map[string]any{"code": marketJSONType("string"), "kind": marketEnum("report", "operating", "correction", "other"), "id": marketJSONType("integer"), "keyword": marketJSONType("string"), "page": marketJSONType("integer")}, "code")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var a struct {
 				Code    string `json:"code"`
 				Kind    string `json:"kind"`
@@ -105,7 +105,7 @@ func researchSourceTools(s *storage.Store, day string, anchor, cutoff time.Time,
 		}})
 	}
 	if slices.Contains(grants, "market") || slices.Contains(grants, "get_commodity_macro") {
-		tools = append(tools, llm.RegisteredTool{Version: "commodity.v1", Spec: llm.ToolSpec{Name: "query_commodity", Description: "本地主连近6个已收盘日线，symbol 用品种代码，如 LH 生猪、CU 铜、AL 铝、AU 金、LC 碳酸锂、RB 螺纹钢、I 铁矿石、J 焦炭。不是现货或公司售价。", Parameters: marketObject(map[string]any{"symbol": marketJSONType("string")}, "symbol")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		tools = append(tools, llm.RegisteredTool{Version: "commodity.v1", NativeSource: true, Spec: llm.ToolSpec{Name: "query_commodity", Description: "本地主连近6个已收盘日线，symbol 用品种代码，如 LH 生猪、CU 铜、AL 铝、AU 金、LC 碳酸锂、RB 螺纹钢、I 铁矿石、J 焦炭。不是现货或公司售价。", Parameters: marketObject(map[string]any{"symbol": marketJSONType("string")}, "symbol")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var a struct {
 				Symbol string `json:"symbol"`
 			}

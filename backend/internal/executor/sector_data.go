@@ -99,7 +99,7 @@ func sectorReadTools(store *storage.Store, run sectorRun, state *sectorState) []
 		return []llm.RegisteredTool{run.frozenMemberTool(state)}
 	}
 	return []llm.RegisteredTool{
-		{Version: "v1", Spec: llm.ToolSpec{Name: "read_sector_boards", Description: "读取本次锚点行业/概念指数日线，按涨跌幅排序；使用 offset 翻页。", Parameters: sectorSchema(`{"type":"object","properties":{"kind":{"type":"string","enum":["industry","concept"]},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}`)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		{Version: "v1", NativeSource: true, Spec: llm.ToolSpec{Name: "read_sector_boards", Description: "读取本次锚点行业/概念指数日线，按涨跌幅排序；使用 offset 翻页。", Parameters: sectorSchema(`{"type":"object","properties":{"kind":{"type":"string","enum":["industry","concept"]},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}`)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var arg struct {
 				Kind   string `json:"kind"`
 				Offset int    `json:"offset"`
@@ -116,7 +116,7 @@ func sectorReadTools(store *storage.Store, run sectorRun, state *sectorState) []
 			}
 			return readSectorBars(ctx, store, run, ids, names, "", arg.Offset)
 		}},
-		{Version: "v1", Spec: llm.ToolSpec{Name: "read_board_members", Description: "读取冻结板块的 A 股成分与对应日线；按涨跌幅排序，offset 翻页。", Parameters: sectorSchema(`{"type":"object","properties":{"board_code":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["board_code"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		{Version: "v1", NativeSource: true, Spec: llm.ToolSpec{Name: "read_board_members", Description: "读取冻结板块的 A 股成分与对应日线；按涨跌幅排序，offset 翻页。", Parameters: sectorSchema(`{"type":"object","properties":{"board_code":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["board_code"],"additionalProperties":false}`)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var arg struct {
 				Board  string `json:"board_code"`
 				Offset int    `json:"offset"`

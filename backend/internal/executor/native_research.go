@@ -71,44 +71,12 @@ func citedNativeStatements(ctx context.Context, texts ...string) []string {
 	return matched
 }
 
-// Only reviewed, turn-scoped source adapters are captured after the original
-// invocation and its policy checks succeed. Memory, notifications, account
-// or portfolio facts, write actions, projections, and submissions never enter.
-var nativeSources = map[string]struct{}{
-	"read_review_quotes@sector-review.v1":        {},
-	"discover_sector_stocks@sector-discovery.v3": {},
-	"read_sector_peers@sector-peers.v1":          {},
-	"read_sector_history@sector-history.v1":      {},
-	"read_instrument_bars@v1":                    {}, "read_market_bars@v1": {},
-	"read_index_daily_bars@v1": {}, "read_index_history@v1": {}, "read_index_intraday@v1": {},
-	"read_market_breadth@v1": {}, "read_market_funds@v1": {}, "read_sector_digest@v1": {},
-	"read_sector_boards@v1": {}, "read_sector_rows@v1": {}, "read_sector_detail@v1": {},
-	"read_board_members@v1": {}, "read_sector_members@v1": {},
-	"read_financials@v1": {}, "read_valuation@v1": {},
-	"query_fundamentals@sector-finance.v2": {}, "query_fundamentals@value.v2": {},
-	"query_disclosures@disclosures.v2": {}, "query_commodity@commodity.v1": {},
-	"read_watch_intraday@v1": {}, "read_watch_valuation@v1": {},
-	"read_watch_financials@v1": {}, "read_watch_industry@v1": {},
-	"read_watch_panel@read_watch_panel@v1":           {},
-	"read_instrument_bars@read_instrument_bars@v1":   {},
-	"read_watch_intraday@read_watch_intraday@v1":     {},
-	"read_watch_valuation@read_watch_valuation@v1":   {},
-	"read_watch_financials@read_watch_financials@v1": {},
-	"read_watch_industry@read_watch_industry@v1":     {},
-	"read_board_members@sector-daily.v2":             {}, "read_board_members@sector-daily.v3": {},
-	"read_board_members@sector-daily.v4":    {},
-	"read_board_members@sector-intraday.v1": {}, "read_board_members@sector-intraday.v2": {},
-	"read_entry_research@entry-research.v1":  {},
-	"read_market_bars@market.frozen-bars.v2": {},
-	"query_market@research.v1":               {},
-}
-
+// Only reviewed, turn-scoped source adapters flagged with NativeSource are
+// captured after the original invocation and its policy checks succeed. Memory,
+// notifications, account or portfolio facts, write actions, projections, and
+// submissions never enter.
 func nativeSourceAllowed(t llm.RegisteredTool) bool {
-	if (t.Kind != "" && t.Kind != llm.ToolKindEvidence) || t.Handler == nil || t.Version == "" {
-		return false
-	}
-	_, ok := nativeSources[t.Spec.Name+"@"+t.Version]
-	return ok
+	return t.NativeSource && (t.Kind == "" || t.Kind == llm.ToolKindEvidence) && t.Handler != nil && t.Version != "" && !nativeActionName(t.Spec.Name) && !isNativeSubmission(t)
 }
 
 func nativeActionName(name string) bool {
@@ -169,9 +137,22 @@ func (s *nativeState) discardOutput(ctx context.Context, handle string) error {
 	if _, ok := s.outputs[handle]; !ok {
 		return errors.New("NATIVE_DISCARD_INVALID: 只可舍弃本轮计算结果")
 	}
-	s.discard[handle] = true
-	clear(s.proofs)
-	return s.session.Discard(handle)
+	revoked, err := s.session.DiscardAffected(handle)
+	if err != nil {
+		return err
+	}
+	for _, h := range revoked {
+		s.discard[h] = true
+	}
+	for stmt, proof := range s.proofs {
+		for _, ev := range proof {
+			if slices.Contains(revoked, ev.Handle) {
+				delete(s.proofs, stmt)
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (s *nativeState) protect(ctx context.Context) error {
@@ -272,14 +253,14 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 			s.mu.Unlock()
 			return nativePublicEvidence(out, 0, 6)
 		}},
-		{Kind: llm.ToolKindAction, Version: "native-result.v1", Spec: llm.ToolSpec{Name: "read_native_result", Description: "分页读本轮授权源表或计算输出（0 起始 offset，最多 24 行）；handle 留空可列本轮可用源表目录。", Parameters: nativeResearchSchema(map[string]any{"handle": nativeStr(), "offset": nativeInt(0, 299999), "limit": nativeInt(1, 24)})}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		{Kind: llm.ToolKindAction, Version: "native-result.v1", Spec: llm.ToolSpec{Name: "read_native_result", Description: "分页读本轮授权源表或计算输出（0 起始 offset，最多 40 行，默认 20 行）；handle 留空可列本轮可用源表目录。", Parameters: nativeResearchSchema(map[string]any{"handle": nativeStr(), "offset": nativeInt(0, 299999), "limit": nativeInt(1, 40)})}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var a struct {
 				Handle string `json:"handle"`
 				Offset int    `json:"offset"`
 				Limit  int    `json:"limit"`
 			}
-			a.Limit = 12
-			if decodeNativeJSON(raw, &a) != nil || a.Offset < 0 || a.Limit < 1 || a.Limit > 24 {
+			a.Limit = 20
+			if decodeNativeJSON(raw, &a) != nil || a.Offset < 0 || a.Limit < 1 || a.Limit > 40 {
 				return nil, errors.New("NATIVE_READ_INVALID")
 			}
 			if err := ctx.Err(); err != nil {
@@ -319,7 +300,7 @@ func nativeTools(s *nativeState) []llm.RegisteredTool {
 			}
 			return page, err
 		}},
-		{Kind: llm.ToolKindAction, Version: "native-verify.v1", Spec: llm.ToolSpec{Name: "verify_research", Description: "复核数值结论：statement 中除标准证券/板块代码（如 000063.SZ）外的所有数字与日期必须用 {{1}} 等占位符绑定，不可写裸数字；evidence 逐条给实际计算输出的 handle、0起始row、col、精确原数值。若不需要引用该计算表，可调用 discard_research 舍弃后再提交。", Parameters: nativeResearchSchema(map[string]any{"statement": nativeStr(), "evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "items": nativeResearchSchema(map[string]any{"handle": nativeStr(), "row": nativeInt(0, 299999), "col": nativeStr(), "value": nativeStr()}, "handle", "row", "col", "value")}}, "statement", "evidence")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		{Kind: llm.ToolKindAction, Version: "native-verify.v1", Spec: llm.ToolSpec{Name: "verify_research", Description: "复核数值结论：statement 中除标准证券/板块代码（如 000063.SZ）及常见指标窗口名（如 MA20、5日、Q3）外的所有统计数值与具体日期均须用 {{1}} 等占位符绑定，不可写裸数字；evidence 逐条给实际计算输出的 handle、0起始row、col、精确原数值。若不需要引用该计算表，可调用 discard_research 舍弃后再提交。", Parameters: nativeResearchSchema(map[string]any{"statement": nativeStr(), "evidence": map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "items": nativeResearchSchema(map[string]any{"handle": nativeStr(), "row": nativeInt(0, 299999), "col": nativeStr(), "value": nativeStr()}, "handle", "row", "col", "value")}}, "statement", "evidence")}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -389,7 +370,7 @@ func withNativeResearch(tools []llm.RegisteredTool, asOf time.Time, opts *llm.Lo
 			allowed = append(allowed, t)
 		}
 	}
-	if len(allowed) == 0 {
+	if len(allowed) == 0 || !research.IsolatedComputeAvailable() {
 		return result
 	}
 	// Only evidence handlers defined by the host (with any existing policy /
@@ -452,7 +433,7 @@ func withNativeResearch(tools []llm.RegisteredTool, asOf time.Time, opts *llm.Lo
 			// original map (which may be a cache-owned object) or trust a
 			// model/source-supplied native_tables field. Typed EvidenceResult
 			// and json.RawMessage envelopes are handled by this same copy.
-			if modelOut, ok := pinned.captureModel(ctx, t.Spec.Name, out); ok {
+			if modelOut, reason := pinned.captureModel(ctx, t.Spec.Name, out); reason == "" && modelOut != nil {
 				out = modelOut
 			} else if _, full := out.(discoveryTable); full {
 				return nil, errors.New("授权个股表未能完整载入，请改为分页探索，不得将分页视作全部样本")
@@ -463,6 +444,8 @@ func withNativeResearch(tools []llm.RegisteredTool, asOf time.Time, opts *llm.Lo
 				if json.Unmarshal(mustNativeJSON(out), &sample) != nil || len(sample.Rows) > 6 {
 					return nil, errors.New("历史样本未能完整载入，请缩小时间范围或减少标的")
 				}
+			} else if reason != "" {
+				out = appendNativeCaptureGap(out, reason)
 			}
 			break
 		}
@@ -498,18 +481,21 @@ func isNativeSubmission(t llm.RegisteredTool) bool {
 // any typed/map value. Neither is mutated. A typed map is recursively schema
 // checked by encoding/json, so handlers and caches retain their original data.
 // We do not send the preview rows here; read_native_result controls that budget.
-func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (any, bool) {
+func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (any, string) {
 	full, universe := out.(discoveryTable)
 	if universe {
 		out = map[string]any{"total": full.meta.Total, "universe": true}
 	}
 	raw, err := json.Marshal(out)
-	if err != nil || out == nil || len(raw) > 256<<10 {
-		return nil, false
+	if err != nil || out == nil {
+		return nil, ""
+	}
+	if len(raw) > 256<<10 {
+		return nil, "结果超过 256 KiB 上限，未载入隔离计算表；请缩小查询范围或分页后计算。"
 	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil || object == nil {
-		return nil, false
+		return nil, ""
 	}
 	if universe {
 		raw = full.rows
@@ -527,15 +513,21 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 		}
 	}
 	handles, err := s.session.AcceptJSON(ctx, tool, raw)
-	if err != nil || len(handles) == 0 {
-		return nil, false
+	if err != nil {
+		if errors.Is(err, research.ErrBudget) || strings.Contains(err.Error(), "BUDGET_EXCEEDED") {
+			return nil, "隔离计算输入超出预算上限（BUDGET_EXCEEDED），本结果未能生成计算句柄；请缩小范围或直接基于原字段分析。"
+		}
+		return nil, ""
+	}
+	if len(handles) == 0 {
+		return nil, ""
 	}
 	tables := make([]map[string]any, 0, len(handles))
 	windows := studyWindows(tool, raw)
 	for _, h := range handles {
 		e, readErr := s.session.Read(h, 0, 1)
 		if readErr != nil {
-			return nil, false
+			return nil, "计算表元数据读取失败，本结果未生成计算句柄。"
 		}
 		entry := map[string]any{"handle": h, "source": tool, "columns": e.Columns, "rows": e.Rows, "calculation_cutoff": e.AsOf}
 		if (tool == "read_market_bars" || tool == "read_sector_history") && object["requested_per_code"] != nil {
@@ -610,7 +602,7 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 	}
 	s.mu.Unlock()
 	if len(tables) == 0 {
-		return nil, false
+		return nil, ""
 	}
 	// Replacing only the top-level discovery field in the COPY, never retaining
 	// any prior discovery field that the source might hold. Other keys remain
@@ -618,9 +610,26 @@ func (s *nativeState) captureModel(ctx context.Context, tool string, out any) (a
 	object["native_tables"] = json.RawMessage(mustNativeJSON(tables))
 	modelOut, err := json.Marshal(object)
 	if err != nil {
-		return nil, false
+		return nil, "计算表元数据序列化失败，本结果未生成计算句柄。"
 	}
-	return json.RawMessage(modelOut), true
+	return json.RawMessage(modelOut), ""
+}
+
+func appendNativeCaptureGap(out any, reason string) any {
+	raw, err := json.Marshal(out)
+	if err != nil || len(raw) > 256<<10 {
+		return map[string]any{"native_capture_gap": reason}
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil || object == nil {
+		return out
+	}
+	object["native_capture_gap"] = json.RawMessage(mustNativeJSON(reason))
+	copied, err := json.Marshal(object)
+	if err != nil {
+		return out
+	}
+	return json.RawMessage(copied)
 }
 
 func mustNativeJSON(v any) []byte {

@@ -90,7 +90,8 @@ func DomainTools(store *storage.Store, scope ToolScope) []RegisteredTool {
 		if props == nil {
 			props = map[string]any{}
 		}
-		tools = append(tools, RegisteredTool{Version: name + "@v1", Spec: ToolSpec{Name: name, Description: desc, Parameters: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+		nativeSource := name != "get_market_bars" && name != "read_postclose_messages" && name != "read_portfolio_positions"
+		tools = append(tools, RegisteredTool{Version: name + "@v1", NativeSource: nativeSource, Spec: ToolSpec{Name: name, Description: desc, Parameters: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var a domainArgs
 			d := json.NewDecoder(strings.NewReader(string(raw)))
 			d.DisallowUnknownFields()

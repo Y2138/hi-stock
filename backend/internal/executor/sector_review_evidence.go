@@ -62,7 +62,7 @@ func sectorReviewEvidence(run sectorRun, codes []string) (llm.RegisteredTool, bo
 		return llm.RegisteredTool{}, false
 	}
 	const version = "sector-review.v1"
-	return llm.RegisteredTool{Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, Spec: llm.ToolSpec{Name: "read_review_quotes", Description: "仅将本轮已提名股票的冻结行情投影为计算表。price 为" + price + "，按 volume_unit 区分成交量单位；压力和前高不可混用，缺项不补零。", Parameters: marketObject(map[string]any{}, []string{}...)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, NativeSource: true, Spec: llm.ToolSpec{Name: "read_review_quotes", Description: "仅将本轮已提名股票的冻结行情投影为计算表。price 为" + price + "，按 volume_unit 区分成交量单位；压力和前高不可混用，缺项不补零。", Parameters: marketObject(map[string]any{}, []string{}...)}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

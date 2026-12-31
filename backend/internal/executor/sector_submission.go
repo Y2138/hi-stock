@@ -129,7 +129,7 @@ const sectorCandidateRule = "同一标的只选一个板块。先比较全部候
 
 const sectorSubmitSchema = `{
  "type":"object","required":["stage"],"additionalProperties":false,"properties":{
- "stage":{"type":"string","enum":["boards","candidates","complete"]},"empty_reason":{"type":"string"},
+ "stage":{"type":"string","enum":["boards","candidates","complete","blocked"]},"empty_reason":{"type":"string"},
  "boards":{"type":"array","items":{"type":"object","required":["board_code","reason","evidence_refs"],"properties":{"board_code":{"type":"string"},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}}}}},
  "candidates":{"type":"array","minItems":1,"items":{"type":"object","required":["code","board_code","reason","evidence_refs","indicators","entry"],"properties":{"code":{"type":"string"},"board_code":{"type":"string"},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}},"indicators":{"type":"array","items":{"type":"object","required":["name","value","observed_at","evidence_ref"],"properties":{"name":{"type":"string"},"value":{"type":"string"},"unit":{"type":["string","null"]},"observed_at":{"type":"string"},"evidence_ref":{"type":"string"}}}},"entry":{"type":"object","required":["target_date","status","condition","invalidation"],"properties":{"target_date":{"type":"string"},"status":{"type":"string","enum":["到位","待触发"]},"price_zone":{"type":["string","null"]},"condition":{"type":"string"},"invalidation":{"type":"string"},"stop_price":{"type":"number","exclusiveMinimum":0},"target_price":{"type":"number","exclusiveMinimum":0},"target_basis":{"type":"string","enum":["前高"]}}}}}}
  }}`
@@ -340,7 +340,16 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 				return reject("BOARD_NOT_SELECTED")
 			}
 			if run.Boards[c.BoardCode].Members[c.Code] <= 0 {
-				return reject("BOARD_MEMBERSHIP_MISMATCH")
+				var matched []string
+				for _, b := range state.Boards {
+					if run.Boards[b.BoardCode].Members[c.Code] > 0 {
+						matched = append(matched, b.BoardCode)
+					}
+				}
+				if len(matched) > 0 {
+					return reject(fmt.Sprintf("BOARD_MEMBERSHIP_MISMATCH: 股票 %s 不属于板块 %s，该股属于已选板块 %s", c.Code, c.BoardCode, strings.Join(matched, "/")))
+				}
+				return reject(fmt.Sprintf("BOARD_MEMBERSHIP_MISMATCH: 股票 %s 不是板块 %s 的成分股，请仅提交该板块已展开成分", c.Code, c.BoardCode))
 			}
 			if slices.ContainsFunc(merged, func(p sectorCandidate) bool { return p.Code == c.Code }) {
 				return reject("CANDIDATE_ALREADY_RECEIVED: 本批全部拒绝，同一标的不可跨板块或跨批次重复提交。")
@@ -455,6 +464,9 @@ func (limits sectorLimits) validateStage(run sectorRun, state sectorState, req s
 		if (req.EmptyReason != nil) != (len(state.Candidates) == 0) || req.EmptyReason != nil && strings.TrimSpace(*req.EmptyReason) == "" {
 			return reject("EMPTY_REASON_INVALID")
 		}
+		if len(state.Candidates) == 0 && req.EmptyReason != nil && emptyReasonDescribesTechnicalBlock(*req.EmptyReason) {
+			return reject("EMPTY_COMPLETION_BLOCKED: empty_reason 描述的是工具熔断、上下文压缩、校验失败或步数受阻而非市场无机会；请修正后提交 candidates，受阻无法恢复时不提交空名单完成")
+		}
 		next.Completed = true
 		next.EmptyReason = req.EmptyReason
 		value["empty_reason"] = req.EmptyReason
@@ -490,4 +502,63 @@ func sectorSchema(raw string) map[string]any {
 		panic(err)
 	}
 	return schema
+}
+
+var sectorTechnicalEmptyMarkers = []string{
+	"tool_circuit_open",
+	"board_membership_mismatch",
+	"submission_rejected",
+	"native_followup_required",
+	"熔断",
+	"已被压缩",
+	"上下文压缩",
+	"压缩丢失",
+	"归属校验不匹配",
+	"校验不匹配被拒",
+}
+
+func emptyReasonDescribesTechnicalBlock(reason string) bool {
+	lower := strings.ToLower(reason)
+	for _, marker := range sectorTechnicalEmptyMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSectorDataGapError(err error, replay bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, llm.NoQualifiedData) ||
+		errors.Is(err, llm.NoTextMatch) ||
+		errors.Is(err, llm.UnverifiedReport) ||
+		errors.Is(err, llm.OutsideScope) {
+		return true
+	}
+	return replay && strings.HasPrefix(err.Error(), "EVIDENCE_NOT_FOUND")
+}
+
+type sectorBranchGuard struct {
+	trippedTools         []string
+	techCandidateRejects int
+	lastCandidateReject  string
+	techEmptyAttempted   bool
+}
+
+func (g *sectorBranchGuard) blockEmptyComplete(reason *string) string {
+	if reason != nil && emptyReasonDescribesTechnicalBlock(*reason) {
+		g.techEmptyAttempted = true
+	}
+	if len(g.trippedTools) > 0 {
+		return fmt.Sprintf("EMPTY_COMPLETION_BLOCKED: 本分支工具已熔断（%s），不能提交空名单充当正常完成；请基于已核证据提交 candidates，若无法恢复请调用 stage=blocked 退出以便重试", strings.Join(g.trippedTools, ", "))
+	}
+	if g.techCandidateRejects >= 2 {
+		return fmt.Sprintf("EMPTY_COMPLETION_BLOCKED: 本分支候选提交已连续多次因校验或技术错误被拒（%s），不能改为提交空名单充当正常完成；请修正后重新提交 candidates，若无法恢复请调用 stage=blocked 退出以便重试", g.lastCandidateReject)
+	}
+	if g.techEmptyAttempted {
+		return "EMPTY_COMPLETION_BLOCKED: empty_reason 描述的是工具熔断、上下文压缩或归属校验受阻而非市场无机会；请修正后提交 candidates，若无法恢复请调用 stage=blocked 退出以便重试"
+	}
+	return ""
 }

@@ -26,7 +26,7 @@ func sectorFinanceTool(store *storage.Store, run sectorRun, branch sectorIdentit
 	}
 	params := sectorSchema(`{"type":"object","properties":{"kind":{"type":"string"},"codes":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":5,"uniqueItems":true}},"required":["kind","codes"],"additionalProperties":false}`)
 	params["properties"].(map[string]any)["kind"] = marketEnum(kinds...)
-	return llm.RegisteredTool{Version: "sector-finance.v2", Spec: llm.ToolSpec{Name: "query_fundamentals", Description: "只读已展开的重点股票，financial_panel 对照三年年报与最新同期，financials 或 valuation 取最近一期。日期精度，非实时，缺数不推断。", Parameters: params}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: "sector-finance.v2", NativeSource: true, Spec: llm.ToolSpec{Name: "query_fundamentals", Description: "只读已展开的重点股票，financial_panel 对照三年年报与最新同期，financials 或 valuation 取最近一期。日期精度，非实时，缺数不推断。", Parameters: params}, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var args struct {
 			Kind  string   `json:"kind"`
 			Codes []string `json:"codes"`

@@ -156,4 +156,29 @@ func TestFormalSectorAutoAdoption(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("retry_branch_preserves_formal_and_excludes_superseded", func(t *testing.T) {
+		r := newRun(90)
+		populate(90, true)
+		// Archive agent:1's old receipts and add a fresh v1 receipt.
+		exec(`UPDATE task_submission SET schema_version='superseded.v1.a1' WHERE run_id=90 AND branch_id=?`, agents[1].Branch)
+		submit(90, agents[1], "sector_complete", `{"empty_reason":"fresh"}`)
+		if _, err := publishSectorRun(ctx, store, r, nil); err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE job_run SET attempt_count=2,evidence_replay_only=1 WHERE id=90`)
+		r.Attempt, r.Replay, r.RetryBranch = 2, true, agents[1].Branch
+		if _, err := publishSectorRun(ctx, store, r, nil); err != nil {
+			t.Fatal(err)
+		}
+		var formal bool
+		var subs int
+		if err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT i.formal<>0, json_extract(r.branches_json,'$.submissions') FROM analysis_run_index i JOIN sector_analysis_result r USING(run_id) WHERE i.run_id=90`).Scan(&formal, &subs); err != nil {
+			t.Fatal(err)
+		}
+		// Only active v1 rows count (2 for agent:0 + 1 for agent:1 = 3, excluding 2 superseded rows).
+		if !formal || subs != 3 {
+			t.Fatalf("expected formal=true and submissions=3, got formal=%v subs=%d", formal, subs)
+		}
+	})
 }

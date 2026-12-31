@@ -32,6 +32,9 @@ type RegisteredTool struct {
 	// FrozenProjection is only for pure reads of the run's immutable input.
 	// It must never access mutable data or an external service during replay.
 	FrozenProjection bool
+	// NativeSource marks read-only tabular evidence tools whose authorized
+	// responses may be captured into the isolated calculation session.
+	NativeSource bool
 }
 
 type StepTrace struct {
@@ -68,6 +71,7 @@ type LoopOptions struct {
 	ModelOutputLimit   int // Optional per-turn output cap below the configured model limit.
 	OnModelTurn        func(step int, elapsed time.Duration, usage Usage, err error)
 	OnToolCall         func(step int, call ToolCall, elapsed time.Duration, resultBytes int, err error)
+	OnToolTrip         func(toolName string, err error)
 	RequiredSubmission string
 	SubmissionComplete func() bool               // Optional completion predicate for multi-stage submissions.
 	PlanSubmission     func() (ToolSpec, string) // Next incomplete stage and its scoped prompt.
@@ -307,7 +311,12 @@ func RunAgentLoopWithOptions(ctx context.Context, client *Client, cfg *ModelConf
 				if tc.Name != required {
 					consecutiveFail[tc.Name]++
 					if (!env.Retryable && consecutiveFail[tc.Name] >= 2) || consecutiveFail[tc.Name] >= 4 {
-						tripped[tc.Name] = true
+						if !tripped[tc.Name] {
+							tripped[tc.Name] = true
+							if opts.OnToolTrip != nil {
+								opts.OnToolTrip(tc.Name, callErr)
+							}
+						}
 					}
 				}
 				out = env
@@ -463,19 +472,132 @@ func compactStaleToolMessages(messages []Message, keepRecentTurns int) {
 		if messages[i].Role != "tool" || len(messages[i].Content) <= 2000 {
 			continue
 		}
-		orig := len(messages[i].Content)
-		preview := messages[i].Content
-		if len(preview) > 400 {
-			preview = preview[:400]
+		messages[i].Content = compactToolOutput(messages[i].Content)
+	}
+}
+
+func compactToolOutput(content string) string {
+	if len(content) <= 2000 {
+		return content
+	}
+	orig := len(content)
+	var obj map[string]any
+	if json.Unmarshal([]byte(content), &obj) == nil && obj != nil {
+		if boardCode, ok := obj["board_code"].(string); ok && strings.TrimSpace(boardCode) != "" {
+			rawRows, hasRows := obj["rows"].([]any)
+			rawRefs, hasRefs := obj["refs"].([]any)
+			if hasRows || hasRefs {
+				stub := map[string]any{
+					"compacted":      true,
+					"original_bytes": orig,
+					"board_code":     boardCode,
+					"note":           "older board members compacted; preserved board ownership, prices and refs for submission",
+				}
+				if v, ok := obj["as_of"]; ok {
+					stub["as_of"] = v
+				}
+				if v, ok := obj["total"]; ok {
+					stub["total"] = v
+				}
+				if v, ok := obj["native_tables"]; ok {
+					stub["native_tables"] = v
+				}
+				topRefs := make([]string, 0, len(rawRefs))
+				for _, rr := range rawRefs {
+					if s, ok := rr.(string); ok {
+						topRefs = append(topRefs, s)
+					} else {
+						topRefs = append(topRefs, "")
+					}
+				}
+				if len(rawRows) > 0 {
+					members := make([]map[string]any, 0, len(rawRows))
+					for idx, item := range rawRows {
+						row, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						m := map[string]any{}
+						for _, k := range []string{"code", "name", "change_pct"} {
+							if v, exists := row[k]; exists && v != nil {
+								m[k] = v
+							}
+						}
+						if v, exists := row["price"]; exists && v != nil {
+							m["price"] = v
+						} else if v, exists := row["close"]; exists && v != nil {
+							m["close"] = v
+						}
+						if v, exists := row["streak"]; exists && v != nil {
+							switch n := v.(type) {
+							case float64:
+								if n != 0 {
+									m["streak"] = n
+								}
+							case int:
+								if n != 0 {
+									m["streak"] = n
+								}
+							}
+						}
+						if ref, ok := row["ref"].(string); ok && ref != "" {
+							m["ref"] = ref
+						} else if idx < len(topRefs) && topRefs[idx] != "" {
+							m["ref"] = topRefs[idx]
+						}
+						if len(m) > 0 {
+							members = append(members, m)
+						}
+					}
+					if len(members) > 0 {
+						stub["members"] = members
+					} else if hasRefs {
+						stub["refs"] = obj["refs"]
+					}
+				} else if hasRefs {
+					stub["refs"] = obj["refs"]
+				}
+				if encoded, err := json.Marshal(stub); err == nil && len(encoded) < orig {
+					return string(encoded)
+				}
+			}
 		}
-		stub, err := json.Marshal(map[string]any{
-			"compacted":      true,
-			"original_bytes": orig,
-			"note":           "older tool output compacted to reduce context size; facts already seen in prior turn",
-			"preview":        preview,
-		})
-		if err == nil {
-			messages[i].Content = string(stub)
+		_, hasNative := obj["native_tables"]
+		_, hasHandle := obj["handle"]
+		if hasNative || hasHandle {
+			preview := content
+			if len(preview) > 400 {
+				preview = preview[:400]
+			}
+			stub := map[string]any{
+				"compacted":      true,
+				"original_bytes": orig,
+				"note":           "older tool output compacted to reduce context size; preserved native table handles",
+				"preview":        preview,
+			}
+			if hasNative {
+				stub["native_tables"] = obj["native_tables"]
+			}
+			if hasHandle {
+				stub["handle"] = obj["handle"]
+			}
+			if encoded, err := json.Marshal(stub); err == nil && len(encoded) < orig {
+				return string(encoded)
+			}
 		}
 	}
+	preview := content
+	if len(preview) > 400 {
+		preview = preview[:400]
+	}
+	stub, err := json.Marshal(map[string]any{
+		"compacted":      true,
+		"original_bytes": orig,
+		"note":           "older tool output compacted to reduce context size; facts already seen in prior turn",
+		"preview":        preview,
+	})
+	if err != nil {
+		return content
+	}
+	return string(stub)
 }

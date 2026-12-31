@@ -10,7 +10,7 @@ import (
 func (run sectorRun) peerTool() llm.RegisteredTool {
 	const version = "sector-peers.v1"
 	spec := llm.ToolSpec{Name: "read_sector_peers", Description: "按 board_code 比较一个授权板块的盘后同行。member_count 为本板有效成员总数，covered 为有合格行情的成员数。无正式成分引用；成交量按 volume_unit 分组。", Parameters: marketObject(map[string]any{"board_code": marketJSONType("string")}, "board_code")}
-	return llm.RegisteredTool{Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, Spec: spec, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+	return llm.RegisteredTool{Version: version, Kind: llm.ToolKindEvidence, FrozenProjection: true, NativeSource: true, Spec: spec, Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var req struct {
 			Board string `json:"board_code"`
 		}

@@ -51,6 +51,7 @@ type sectorRun struct {
 	Attempt                            int
 	Formal, Replay                     bool
 	Day, Phase, Policy, Scope, Trigger string
+	RetryBranch                        string
 	Anchor, Cutoff                     time.Time
 	sectorFrozen
 }
@@ -58,7 +59,8 @@ type sectorRun struct {
 func NewSectorAnalysisHandler(store *storage.Store) scheduler.JobHandler {
 	return func(ctx context.Context, id int64, input map[string]any) (string, error) {
 		simulation, _ := input["simulation"].(bool)
-		run, err := loadSectorRunWithMode(ctx, store, id, simulation)
+		retryBranch, _ := input["retry_branch_id"].(string)
+		run, err := loadSectorRunWithMode(ctx, store, id, simulation, retryBranch)
 		if err != nil {
 			return "", err
 		}
@@ -96,11 +98,11 @@ func NewSectorAnalysisHandler(store *storage.Store) scheduler.JobHandler {
 }
 
 func loadSectorRun(ctx context.Context, store *storage.Store, id int64) (sectorRun, error) {
-	return loadSectorRunWithMode(ctx, store, id, false)
+	return loadSectorRunWithMode(ctx, store, id, false, "")
 }
 
-func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, simulation bool) (sectorRun, error) {
-	run := sectorRun{ID: id}
+func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, simulation bool, retryBranch string) (sectorRun, error) {
+	run := sectorRun{ID: id, RetryBranch: strings.TrimSpace(retryBranch)}
 	var snapshotRaw, config, stamp, anchor, cutoff, status string
 	var force bool
 	err := store.OLTP.Reader.QueryRowContext(ctx, `SELECT r.target_date,COALESCE(r.session_phase,'postclose'),COALESCE(r.side_effect_policy,'none'),COALESCE(r.scope_key,'global'),COALESCE(r.trigger_kind,''),COALESCE(r.formal,0)<>0,COALESCE(r.evidence_replay_only,0)<>0,r.attempt_count,r.status,COALESCE(r.analysis_at,r.created_at,''),COALESCE(r.evidence_anchor_at,''),COALESCE(r.evidence_cutoff_at,''),COALESCE(r.run_snapshot,'{}'),COALESCE(d.config,'{}'),COALESCE(r.force_refresh,0)<>0 FROM job_run r JOIN job_definition d ON d.id=r.job_id WHERE r.id=? AND d.code=?`, id, sectorTask).Scan(&run.Day, &run.Phase, &run.Policy, &run.Scope, &run.Trigger, &run.Formal, &run.Replay, &run.Attempt, &status, &stamp, &anchor, &cutoff, &snapshotRaw, &config, &force)
@@ -140,9 +142,21 @@ func loadSectorRunWithMode(ctx context.Context, store *storage.Store, id int64, 
 		if err != nil {
 			return run, err
 		}
-		run.Replay = run.Replay || run.Attempt > 1
+		if run.RetryBranch != "" && !run.Replay {
+			run.Replay = false
+		} else {
+			run.Replay = run.Replay || run.Attempt > 1
+		}
 		if run.Daily != nil || run.Live != nil && run.Live.Context != nil {
-			return run, run.validateSectorSummary()
+			if err := run.validateSectorSummary(); err != nil {
+				return run, err
+			}
+			if !run.Replay && run.RetryBranch != "" && run.Daily != nil && len(run.Daily.studyBars) == 0 {
+				if err := run.reloadSectorStudyBars(ctx, store); err != nil {
+					return run, err
+				}
+			}
+			return run, nil
 		}
 		if run.Phase == "intraday" && (run.Live == nil || !run.Live.AsOf.Equal(run.Anchor) || run.Anchor.In(marketTZ).Format(time.DateOnly) != run.Day || run.Anchor.After(run.Cutoff) || len(run.Live.Stocks) == 0 || len(run.Live.Eligible) == 0 || run.Live.Summary == "") {
 			return run, errors.New("SECTOR_FROZEN_SCOPE_MISSING：原运行没有可回放的盘中行情，请重新发起")
@@ -393,7 +407,7 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 	}
 	// Discovery may start with stocks or boards. Only the accepted boards
 	// authorize detailed member evidence for the next stage.
-	remaining := max(20, 2*branch.limits().Boards+10)
+	remaining := max(20, 2*branch.limits().Boards+2*branch.limits().Stocks+4)
 	if run.requiresSectorPlan() && state.Boards == nil {
 		spec := branch.submissionSpec(run)
 		props := spec.Parameters["properties"].(map[string]any)
@@ -437,7 +451,9 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		prompt = run.memberStagePrompt(branch, state)
 	}
 	if run.branchSelfShortlist() {
-		prompt += fmt.Sprintf("\n【本派两步选股流程】当前为初选阶段，请先按本派逻辑充分调研并提交初选候选（最多 %d 只，不凑数）；提交完所有想对比的初选股后，调用 stage=complete 进入下一步「派内横向对比精选（0–%d 只）」。若无合适标的，直接提交 stage=complete 与 empty_reason 结束。", branch.limits().Stocks, branchShortlistLimit)
+		prompt += fmt.Sprintf("\n【本派两步选股流程】当前为初选阶段，请先按本派逻辑充分调研并提交初选候选（最多 %d 只，不凑数）；提交完所有想对比的初选股后，调用 stage=complete 进入下一步「派内横向对比精选（0–%d 只）」。仅当确认市场确实无符合本派交易条件的标的时，才可提交 stage=complete 与 empty_reason；若因工具熔断、上下文压缩或校验受阻无法继续，请直接提交 stage=blocked 与 empty_reason 标记失败以便重试，严禁提交空名单完成。", branch.limits().Stocks, branchShortlistLimit)
+	} else {
+		prompt += "\n仅当确认市场确实无符合本派交易条件的标的时，才可提交 stage=complete 与 empty_reason；若因工具熔断、上下文压缩或校验受阻无法继续，请直接提交 stage=blocked 与 empty_reason 标记失败以便重试，严禁提交空名单完成。"
 	}
 	// Keep multi-batch selection until full or the model asks to finish. On
 	// a malformed finish, retry only the receipt, never the accepted picks.
@@ -453,60 +469,102 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 					spec := branch.submissionSpec(run)
 					props := spec.Parameters["properties"].(map[string]any)
 					delete(props, "boards")
-					props["stage"] = marketEnum("candidates", "complete")
-					spec.Description = "只交本批 candidates；初选结束或空选时传 stage=complete（空选另传 empty_reason）。" + branch.limits().rule()
+					props["stage"] = marketEnum("candidates", "complete", "blocked")
+					spec.Description = "只交本批 candidates；初选结束或空选时传 stage=complete（空选另传 empty_reason）；因技术受阻无法恢复时传 stage=blocked（另传 empty_reason）。" + branch.limits().rule()
 					tools[i].Spec = spec
 				}
 			}
 		}
 		selectionCtx, stopSelection := context.WithCancel(ctx)
-		opts := llm.LoopOptions{MaxSteps: remaining - 2, ForceRequiredTool: true, RequiredSubmission: sectorSubmit, SubmissionComplete: func() bool { return state.Completed || finishOnly() }, BeforeModel: func(ctx context.Context) (func(), error) {
-			for ref := range pending {
-				visible[ref] = true
-			}
-			clear(pending)
-			return llm.ModelSlot(ctx, store, 2)
-		}, Invoke: func(ctx context.Context, tool llm.RegisteredTool, args json.RawMessage) (any, error) {
-			if run.branchSelfShortlist() && tool.Spec.Name == sectorSubmit && len(state.Candidates) > 0 && state.Shortlist == nil {
-				var req struct {
-					Stage string `json:"stage"`
+		var guard sectorBranchGuard
+		emptyBlockedCount := 0
+		stoppedByGuard := false
+		opts := llm.LoopOptions{
+			MaxSteps: remaining - 2, ForceRequiredTool: true, RequiredSubmission: sectorSubmit,
+			SubmissionComplete: func() bool { return state.Completed || finishOnly() },
+			OnToolTrip: func(toolName string, err error) {
+				if !isSectorDataGapError(err, run.Replay) && !slices.Contains(guard.trippedTools, toolName) {
+					guard.trippedTools = append(guard.trippedTools, toolName)
 				}
-				if json.Unmarshal(args, &req) == nil && req.Stage == "complete" {
-					screenDone = true
-					stopSelection()
-					return fmt.Sprintf("初选已收集 %d 只标的，进入本派横向对比精选阶段。", len(state.Candidates)), nil
+			},
+			BeforeModel: func(ctx context.Context) (func(), error) {
+				for ref := range pending {
+					visible[ref] = true
 				}
-			}
-			result, err := evidence(ctx, tool, args)
-			if err != nil {
-				lastError = err.Error()
-				if tool.Spec.Name == sectorSubmit && len(state.Candidates) > 0 && strings.HasPrefix(lastError, "SUBMISSION_REJECTED: SECTOR_STAGE_PAYLOAD:") {
+				clear(pending)
+				return llm.ModelSlot(ctx, store, 2)
+			},
+			Invoke: func(ctx context.Context, tool llm.RegisteredTool, args json.RawMessage) (any, error) {
+				if run.branchSelfShortlist() && tool.Spec.Name == sectorSubmit && len(state.Candidates) > 0 && state.Shortlist == nil {
 					var req struct {
 						Stage string `json:"stage"`
 					}
-					repair = json.Unmarshal(args, &req) == nil && req.Stage == "complete"
-					if repair {
+					if json.Unmarshal(args, &req) == nil && req.Stage == "complete" {
+						screenDone = true
 						stopSelection()
+						return fmt.Sprintf("初选已收集 %d 只标的，进入本派横向对比精选阶段。", len(state.Candidates)), nil
 					}
 				}
-				return nil, err
-			}
-			if tool.Spec.Name != sectorSubmit {
-				var out struct {
-					Refs      []string `json:"refs"`
-					BoardCode string   `json:"board_code"`
+				var submitReq struct {
+					Stage       string  `json:"stage"`
+					EmptyReason *string `json:"empty_reason"`
 				}
-				if raw, ok := result.(json.RawMessage); ok && json.Unmarshal(raw, &out) == nil {
-					for _, ref := range out.Refs {
-						pending[ref] = true
-						if out.BoardCode != "" {
-							pending[out.BoardCode+"/"+ref] = true
+				checkEmpty := tool.Spec.Name == sectorSubmit && len(state.Candidates) == 0 && json.Unmarshal(args, &submitReq) == nil
+				if checkEmpty && submitReq.Stage == "blocked" {
+					reason := "未提供受阻原因"
+					if submitReq.EmptyReason != nil && strings.TrimSpace(*submitReq.EmptyReason) != "" {
+						reason = strings.TrimSpace(*submitReq.EmptyReason)
+					}
+					lastError = "BRANCH_TECH_BLOCKED: " + reason
+					stoppedByGuard = true
+					stopSelection()
+					return nil, errors.New(lastError)
+				}
+				if checkEmpty && submitReq.Stage == "complete" {
+					if msg := guard.blockEmptyComplete(submitReq.EmptyReason); msg != "" {
+						emptyBlockedCount++
+						lastError = msg
+						if len(guard.trippedTools) > 0 || emptyBlockedCount >= 2 {
+							stoppedByGuard = true
+							stopSelection()
+						}
+						return nil, errors.New(msg)
+					}
+				}
+				result, err := evidence(ctx, tool, args)
+				if err != nil {
+					lastError = err.Error()
+					if checkEmpty && submitReq.Stage == "candidates" && !strings.Contains(lastError, "板数") {
+						guard.techCandidateRejects++
+						guard.lastCandidateReject = lastError
+					}
+					if tool.Spec.Name == sectorSubmit && len(state.Candidates) > 0 && strings.HasPrefix(lastError, "SUBMISSION_REJECTED: SECTOR_STAGE_PAYLOAD:") {
+						var req struct {
+							Stage string `json:"stage"`
+						}
+						repair = json.Unmarshal(args, &req) == nil && req.Stage == "complete"
+						if repair {
+							stopSelection()
+						}
+					}
+					return nil, err
+				}
+				if tool.Spec.Name != sectorSubmit {
+					var out struct {
+						Refs      []string `json:"refs"`
+						BoardCode string   `json:"board_code"`
+					}
+					if raw, ok := result.(json.RawMessage); ok && json.Unmarshal(raw, &out) == nil {
+						for _, ref := range out.Refs {
+							pending[ref] = true
+							if out.BoardCode != "" {
+								pending[out.BoardCode+"/"+ref] = true
+							}
 						}
 					}
 				}
-			}
-			return result, nil
-		}}
+				return result, nil
+			}}
 		if !run.Replay && run.snapshot() != nil {
 			if run.discoveryAllowed() && len(run.Daily.studyBars) > 0 && slices.Contains(branch.Tools, "market") {
 				tools = append(tools, run.sectorHistoryTool(&state, visible))
@@ -532,6 +590,9 @@ func executeSectorBranch(ctx context.Context, store *storage.Store, run sectorRu
 		}
 		if result != nil {
 			remaining -= len(result.Steps)
+		}
+		if stoppedByGuard {
+			return lastError
 		}
 		if err != nil && !repair && !screenDone {
 			return lastError + "; " + err.Error()

@@ -43,6 +43,29 @@ func TestSectorOpinionRequiresDeliveredMemberAndCannotNominate(t *testing.T) {
 	if validateSectorOpinions(run, state, visible, req.Opinions) == nil {
 		t.Fatal("conflicting opinion and nomination from one branch")
 	}
+
+	// Prefixed boardCode/ref is normalized cleanly; wrong ref echoes actual and expected values.
+	state.Candidates = nil
+	prefixed := []sectorOpinion{{Code: "X", BoardCode: "B", Decision: "oppose", Reason: "放量未能突破", Ref: "B/quote-X"}}
+	if err := validateSectorOpinions(run, state, visible, prefixed); err != nil || prefixed[0].Ref != "quote-X" {
+		t.Fatalf("expected prefixed ref normalized, got ref=%q err=%v", prefixed[0].Ref, err)
+	}
+	wrongRef := []sectorOpinion{{Code: "X", BoardCode: "B", Decision: "oppose", Reason: "放量未能突破", Ref: "wrong-ref"}}
+	if err := validateSectorOpinions(run, state, visible, wrongRef); err == nil || !strings.Contains(err.Error(), "wrong-ref") || !strings.Contains(err.Error(), "quote-X") {
+		t.Fatalf("expected diagnostic ref error, got %v", err)
+	}
+
+	// BOARD_MEMBERSHIP_MISMATCH names matching selected board(s).
+	run.Boards["C"] = sectorBoard{Members: map[string]int64{"Y": 2}}
+	state.Boards = []sectorBoardPick{{BoardCode: "B"}, {BoardCode: "C"}}
+	var cand sectorCandidate
+	if err := json.Unmarshal([]byte(`{"code":"Y","board_code":"B","reason":"test","evidence_refs":["quote-Y"],"indicators":[{"name":"收盘价","value":"10","unit":"元","observed_at":"2026-12-30T15:00:00+08:00","evidence_ref":"quote-Y"}],"entry":{"target_date":"2026-12-31","status":"待触发","condition":"c","invalidation":"i"}}`), &cand); err != nil {
+		t.Fatal(err)
+	}
+	mismatchReq := sectorStageRequest{Stage: "candidates", Candidates: []sectorCandidate{cand}}
+	if _, _, err := validateSectorStage(run, state, mismatchReq, visible); err == nil || !strings.Contains(err.Error(), "BOARD_MEMBERSHIP_MISMATCH") || !strings.Contains(err.Error(), "C") {
+		t.Fatalf("expected BOARD_MEMBERSHIP_MISMATCH with matching board C, got %v", err)
+	}
 }
 
 func TestSectorPipelineEvidenceReceiptsAndReplay(t *testing.T) {
@@ -337,6 +360,234 @@ func TestSectorEmptyCompletionRequiresReason(t *testing.T) {
 	if _, next, err := validateSectorStage(run, state, sectorStageRequest{Stage: "complete", EmptyReason: &why}, nil); err != nil || !next.Completed {
 		t.Fatalf("valid empty completion rejected: %v", err)
 	}
+	// Unmistakable technical failure narratives (such as #419 agent:5) must be blocked.
+	techReasons := []string{
+		"候选提交因个股与板块归属校验不匹配被拒（本板成分展开输出已被压缩）",
+		"触发 TOOL_CIRCUIT_OPEN 后熔断，无法继续验证",
+		"BOARD_MEMBERSHIP_MISMATCH 导致无法提交",
+	}
+	for _, r := range techReasons {
+		reason := r
+		if _, _, err := validateSectorStage(run, state, sectorStageRequest{Stage: "complete", EmptyReason: &reason}, nil); err == nil || !strings.Contains(err.Error(), "EMPTY_COMPLETION_BLOCKED") {
+			t.Fatalf("expected EMPTY_COMPLETION_BLOCKED for %q, got %v", r, err)
+		}
+	}
+	// Legitimate market empty reasons (even mentioning tool names or NO_QUALIFIED_DATA) remain valid.
+	for _, clean := range []string{
+		"电池化学品板块高开低走，无缩量回踩且上方套牢盘较重；盘后消息工具返回 NO_QUALIFIED_DATA，暂无可核催化，今日不符合筹码短线介入标准，故空选。",
+		"已通过 read_board_members 核对成分，并用 verify_research 确认回调幅度未达标，今日无合格候选。",
+	} {
+		reason := clean
+		if _, next, err := validateSectorStage(run, state, sectorStageRequest{Stage: "complete", EmptyReason: &reason}, nil); err != nil || !next.Completed {
+			t.Fatalf("legitimate empty reason rejected for %q: %v", clean, err)
+		}
+	}
+}
+
+func TestSectorRetryBranchDiscoveryAllowed(t *testing.T) {
+	at := time.Date(2026, 12, 30, 15, 0, 0, 0, marketTZ)
+	base := sectorRun{
+		Attempt: 3, Replay: false, RetryBranch: "agent:5", Phase: "postclose", Day: "2026-12-30", Anchor: at, Cutoff: at,
+		sectorFrozen: sectorFrozen{Daily: &sectorSnapshot{AsOf: at, CapturedAt: at, ResearchVersion: "entry.v2"}},
+	}
+	if !base.discoveryAllowed() {
+		t.Fatal("expected single-branch non-replay rerun to allow discovery")
+	}
+	replay := base
+	replay.Replay = true
+	if replay.discoveryAllowed() {
+		t.Fatal("expected replay run to disallow discovery")
+	}
+	normalRetry := base
+	normalRetry.RetryBranch = ""
+	if normalRetry.discoveryAllowed() {
+		t.Fatal("expected attempt>1 without RetryBranch to disallow discovery")
+	}
+}
+
+func TestSectorBranchGuardBlocksFakeEmpty(t *testing.T) {
+	setupFixture := func(t *testing.T, handler http.HandlerFunc) (*storage.Store, sectorRun, sectorIdentity, *httptest.Server) {
+		t.Helper()
+		ctx := t.Context()
+		store := maintenanceTestStore(t)
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		for _, q := range []string{
+			`INSERT INTO job_run(id,status,attempt_count,evidence_scope_key,evidence_anchor_at,evidence_cutoff_at) VALUES(914,'running',1,'global','2026-12-30T07:00:00Z','2026-12-30T07:30:00Z')`,
+			`INSERT INTO llm_provider(id,provider_key,api_protocol,base_url,api_key,enabled) VALUES(81,'fixture','openai-completions','` + srv.URL + `','fixture-only',1)`,
+			`INSERT INTO llm_model(id,provider_id,model_key,enabled) VALUES(82,81,'fixture-sector',1)`,
+			`INSERT INTO task_submission(run_id,task_code,branch_id,stage,schema_version,version_no,agent_id,agent_version_id,model_id,content) VALUES
+			(914,'workbench_sector_analysis','agent:5','sector_boards','v1',1,5,50,82,'{"boards":[{"board_code":"B","reason":"ok","evidence_refs":["sector:B:2026-12-30"]}]}')`,
+		} {
+			if _, err := store.OLTP.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		anchor := time.Date(2026, 12, 30, 7, 0, 0, 0, time.UTC)
+		cutoff := time.Date(2026, 12, 30, 7, 30, 0, 0, time.UTC)
+		run := sectorRun{
+			ID: 914, Attempt: 1, Scope: "global", Policy: "none", Day: "2026-12-30", Anchor: anchor, Cutoff: cutoff,
+			sectorFrozen: sectorFrozen{
+				ForDate: "2026-12-31",
+				Boards:  map[string]sectorBoard{"B": {Members: map[string]int64{"600001.SH": 1}}},
+				Daily: &sectorSnapshot{
+					AsOf: anchor, CapturedAt: cutoff, Eligible: map[string]bool{"B": true},
+					Stocks: map[string]sectorStock{"600001.SH": {Code: "600001.SH", Name: "示例股", Price: 10, Ref: "market_bar:600001.SH:2026-12-30"}},
+				},
+			},
+		}
+		branch := sectorIdentity{Branch: "agent:5", Agent: 5, Version: 50, Model: 82, BoardLimit: 1, StockLimit: 2, Tools: []string{"board", "market", "financial", "news", sectorSubmit}}
+		return store, run, branch, srv
+	}
+
+	writeToolCall := func(w http.ResponseWriter, id, name, args string) {
+		fmt.Fprintf(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":%q,"type":"function","function":{"name":%q,"arguments":%q}}]}}]}`, id, name, args)
+	}
+
+	// Case A: non-data-gap tool trips circuit breaker; even whitewashed empty complete is blocked.
+	t.Run("circuit_breaker_blocks_empty", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch {
+			case n <= 4:
+				// Repeated malformed native query trips analyze_native (non-data-gap tool).
+				writeToolCall(w, fmt.Sprintf("c%d", n), "analyze_native", `{"inputs":[],"sql":"SELECT 1","purpose":"bad"}`)
+			case n == 5:
+				writeToolCall(w, "c5", sectorSubmit, `{"stage":"complete","empty_reason":"verify_research 连续失败熔断，本轮不提名"}`)
+			default:
+				writeToolCall(w, fmt.Sprintf("c%d", n), sectorSubmit, `{"stage":"complete","empty_reason":"今日市场整体偏弱，暂无符合标准的股票"}`)
+			}
+		})
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Completed || !strings.Contains(issue, "EMPTY_COMPLETION_BLOCKED") || calls.Load() > 6 {
+			t.Fatalf("expected fake-empty completion blocked and stopped early, completed=%v calls=%d issue=%q", s.Completed, calls.Load(), issue)
+		}
+		var n int
+		if err := store.OLTP.Reader.QueryRow(`SELECT count(*) FROM task_submission WHERE run_id=914 AND stage='sector_complete'`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("expected 0 sector_complete rows, got %d err=%v", n, err)
+		}
+	})
+
+	// Case B1: a single candidate rejection still allows clean empty completion;
+	// 2+ technical rejections block empty completion and stop early.
+	t.Run("single_candidate_reject_allows_clean_empty", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if n == 1 {
+				writeToolCall(w, "c1", sectorSubmit, `{"stage":"candidates","candidates":[{"code":"600999.SH","board_code":"B","reason":"wrong board","evidence_refs":["market_bar:600999.SH:2026-12-30"],"indicators":[{"name":"收盘价","value":"10","observed_at":"2026-12-30T15:00:00+08:00","evidence_ref":"market_bar:600999.SH:2026-12-30"}],"entry":{"target_date":"2026-12-31","status":"待触发","condition":"c","invalidation":"i"}}]}`)
+				return
+			}
+			writeToolCall(w, fmt.Sprintf("c%d", n), sectorSubmit, `{"stage":"complete","empty_reason":"今日市场整体偏弱，暂无符合标准的股票"}`)
+		})
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if issue != "" || !s.Completed {
+			t.Fatalf("expected clean empty allowed after single rejection, issue=%q completed=%v", issue, s.Completed)
+		}
+	})
+
+	t.Run("repeated_candidate_reject_blocks_empty_and_stops_early", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch n {
+			case 1, 2:
+				writeToolCall(w, fmt.Sprintf("c%d", n), sectorSubmit, `{"stage":"candidates","candidates":[{"code":"600999.SH","board_code":"B","reason":"wrong board","evidence_refs":["market_bar:600999.SH:2026-12-30"],"indicators":[{"name":"收盘价","value":"10","observed_at":"2026-12-30T15:00:00+08:00","evidence_ref":"market_bar:600999.SH:2026-12-30"}],"entry":{"target_date":"2026-12-31","status":"待触发","condition":"c","invalidation":"i"}}]}`)
+			default:
+				writeToolCall(w, fmt.Sprintf("c%d", n), sectorSubmit, `{"stage":"complete","empty_reason":"今日市场整体偏弱，暂无符合标准的股票"}`)
+			}
+		})
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Completed || !strings.Contains(issue, "EMPTY_COMPLETION_BLOCKED") || calls.Load() > 5 {
+			t.Fatalf("expected repeated reject blocked & stopped early, completed=%v calls=%d issue=%q", s.Completed, calls.Load(), issue)
+		}
+	})
+
+	t.Run("explicit_blocked_stage_exits_immediately", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			writeToolCall(w, "c1", sectorSubmit, `{"stage":"blocked","empty_reason":"隔离计算不可用，无法核实成交中枢"}`)
+		})
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Completed || !strings.HasPrefix(issue, "BRANCH_TECH_BLOCKED:") || calls.Load() != 1 {
+			t.Fatalf("expected immediate BRANCH_TECH_BLOCKED exit, completed=%v calls=%d issue=%q", s.Completed, calls.Load(), issue)
+		}
+		var n int
+		if err := store.OLTP.Reader.QueryRow(`SELECT count(*) FROM task_submission WHERE run_id=914 AND stage='sector_complete'`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("expected 0 sector_complete rows, got %d err=%v", n, err)
+		}
+	})
+
+	// Case B2: candidate fails once, then agent fixes and submits valid candidate -> succeeds!
+	t.Run("candidate_reject_then_recover_succeeds", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch n {
+			case 1:
+				writeToolCall(w, "c1", "read_board_members", `{"board_code":"B"}`)
+			case 2:
+				writeToolCall(w, "c2", sectorSubmit, `{"stage":"candidates","candidates":[{"code":"600999.SH","board_code":"B","reason":"wrong board","evidence_refs":["market_bar:600999.SH:2026-12-30"],"indicators":[{"name":"收盘价","value":"10","observed_at":"2026-12-30T15:00:00+08:00","evidence_ref":"market_bar:600999.SH:2026-12-30"}],"entry":{"target_date":"2026-12-31","status":"待触发","condition":"c","invalidation":"i"}}]}`)
+			case 3:
+				writeToolCall(w, "c3", sectorSubmit, `{"stage":"candidates","candidates":[{"code":"600001.SH","board_code":"B","reason":"ok","evidence_refs":["market_bar:600001.SH:2026-12-30"],"indicators":[{"name":"收盘价","value":"10","observed_at":"2026-12-30T15:00:00+08:00","evidence_ref":"market_bar:600001.SH:2026-12-30"}],"entry":{"target_date":"2026-12-31","status":"待触发","condition":"c","invalidation":"i"}}]}`)
+			case 4:
+				writeToolCall(w, "c4", sectorSubmit, `{"stage":"complete"}`)
+			default:
+				writeToolCall(w, fmt.Sprintf("c%d", n), branchShortlistTool, `{"items":[{"code":"600001.SH","rank":1,"reason":"ok","risk":"drop","condition":"hold"}],"shortfall":"仅1只"}`)
+			}
+		})
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if issue != "" || !s.Completed || len(s.Candidates) != 1 || s.Candidates[0].Code != "600001.SH" {
+			t.Fatalf("expected recovery success, issue=%q completed=%v cands=%+v", issue, s.Completed, s.Candidates)
+		}
+	})
+
+	// Case C: optional news tool trips on NO_QUALIFIED_DATA -> clean empty completion allowed.
+	t.Run("data_gap_trip_allows_clean_empty", func(t *testing.T) {
+		var calls atomic.Int32
+		store, run, branch, _ := setupFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch {
+			case n == 1:
+				writeToolCall(w, "c1", "read_board_members", `{"board_code":"B"}`)
+			case n <= 5:
+				writeToolCall(w, fmt.Sprintf("c%d", n), "query_research_news", `{"code":"600001.SH"}`)
+			default:
+				writeToolCall(w, fmt.Sprintf("c%d", n), sectorSubmit, `{"stage":"complete","empty_reason":"盘后消息工具返回 NO_QUALIFIED_DATA，且板块量价分化不符合介入标准，故空选"}`)
+			}
+		})
+		branch.Tools = append(branch.Tools, "get_news")
+		issue := executeSectorBranch(t.Context(), store, run, branch)
+		s, err := loadSectorState(t.Context(), store, run.ID, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if issue != "" || !s.Completed {
+			t.Fatalf("expected clean empty completion allowed after NO_QUALIFIED_DATA trip, issue=%q completed=%v", issue, s.Completed)
+		}
+	})
 }
 
 func TestSectorCountersValidation(t *testing.T) {

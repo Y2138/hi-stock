@@ -86,7 +86,7 @@ func TestSectorNativeMemberProjectionIncludesRadar(t *testing.T) {
 	}
 	opts := llm.LoopOptions{}
 	read := llm.RegisteredTool{
-		Version: "sector-daily.v3", Spec: llm.ToolSpec{Name: "read_board_members"},
+		Version: "sector-daily.v3", NativeSource: true, Spec: llm.ToolSpec{Name: "read_board_members"},
 		Handler: func(context.Context, json.RawMessage) (any, error) { return original, nil },
 	}
 	tools := withNativeResearch([]llm.RegisteredTool{read}, at, &opts)

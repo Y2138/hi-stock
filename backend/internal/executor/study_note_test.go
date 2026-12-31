@@ -19,7 +19,7 @@ func TestHistoryPageExposesOnlyReadReferences(t *testing.T) {
 		refs = append(refs, ref)
 		rows = append(rows, map[string]string{"code": "A", "bar_date": fmt.Sprintf("2026-12-%02d", 20-i), "ref": ref})
 	}
-	read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: "read_market_bars"}, Version: "market.frozen-bars.v2", Kind: llm.ToolKindEvidence, Handler: func(context.Context, json.RawMessage) (any, error) {
+	read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: "read_market_bars"}, Version: "market.frozen-bars.v2", Kind: llm.ToolKindEvidence, NativeSource: true, Handler: func(context.Context, json.RawMessage) (any, error) {
 		return map[string]any{"requested_per_code": 9, "refs": refs, "rows": rows}, nil
 	}}
 	opts := llm.LoopOptions{}
@@ -53,7 +53,7 @@ func TestStudyContinuityUsesExchangeSessions(t *testing.T) {
 func TestStudyUsesOnlyDeliveredWindow(t *testing.T) {
 	for _, source := range []struct{ name, version, basis string }{{"read_market_bars", "market.frozen-bars.v2", "指数未复权日线"}, {"read_sector_history", "sector-history.v1", "个股前复权日线"}} {
 		t.Run(source.name, func(t *testing.T) {
-			read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: source.name}, Version: source.version, Kind: llm.ToolKindEvidence, Handler: func(context.Context, json.RawMessage) (any, error) {
+			read := llm.RegisteredTool{Spec: llm.ToolSpec{Name: source.name}, Version: source.version, Kind: llm.ToolKindEvidence, NativeSource: true, Handler: func(context.Context, json.RawMessage) (any, error) {
 				return json.RawMessage(`{"requested_per_code":3,"rows":[{"code":"A","bar_date":"2026-12-22"},{"code":"A","bar_date":"2026-12-18"},{"code":"B","bar_date":"2026-12-16"}]}`), nil
 			}}
 			submit := llm.RegisteredTool{Spec: llm.ToolSpec{Name: "submit_fixture"}, Version: "v1", Kind: llm.ToolKindSubmit, Handler: func(ctx context.Context, args json.RawMessage) (any, error) {
