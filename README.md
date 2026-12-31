@@ -1,174 +1,151 @@
-# hi-stock · 本地 A 股研究工作台
+<div align="center">
 
-> 本分支的 [2.0 系统 PRD](docs/product/README.md) 描述下一阶段设计，不代表已经实现。要使用当前功能，请从下文开始；原产品与运维资料见[基线归档](docs/archive/baseline-5c652c8/README.md)。
+# hi-stock
 
-hi-stock 把市场数据、多个研究 Agent 的判断和后续行情放在同一条时间线上。用它回答三个问题：**今天的市场发生了什么变化？下一交易日哪些标的值得等？之前的判断在哪些条件下失效了？** 它辅助研究和复核，不连接券商自动下单。
+**本地优先的 A 股多 Agent 投资研究工作台**
 
-[本机工作台](http://127.0.0.1:8899/) · [快速启动](#本机启动) · [部署与运维](#部署与运维) · [产品文档](docs/README.md) · [维护规范](AGENTS.md)
+把市场事实、多派系独立研究、隔离计算校验与事后复盘放进同一条时间线，辅助决策与复核（不连接券商自动下单）。
 
-> 本文描述仓库当前可运行的实现。模型、提示词版本、任务绑定、订阅及研究历史属于本机实例，克隆代码不会取得这些数据。服务没有登录鉴权，只能在本机使用；启用远端模型或通知后，对应研究材料会经配置的渠道处理。
+![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?style=flat-square&logo=go&logoColor=white)
+![Vue 3](https://img.shields.io/badge/Vue-3-4FC08D?style=flat-square&logo=vue.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white)
+![DuckDB + SQLite](https://img.shields.io/badge/Storage-DuckDB_%2B_SQLite_WAL-FFF000?style=flat-square)
+![Local-First](https://img.shields.io/badge/Mode-Local--First-222222?style=flat-square)
 
-## 一次研究如何完成
+[核心特性](#核心特性) · [功能全景](#功能全景) · [系统架构](#系统架构) · [快速开始](#快速开始) · [部署与运维](#部署与运维) · [项目结构与开发](#项目结构与开发) · [相关文档](#相关文档)
 
-| 场景 | 从哪里开始 | 重点看什么 |
+</div>
+
+hi-stock 围绕三个核心问题组织每天的研究：**今天的市场发生了什么变化？下一交易日哪些标的值得等？之前的判断在哪些条件下失效了？**
+
+## 核心特性
+
+- **单二进制、零外部数据库**：后端为 Go 单二进制，内置 DuckDB（列存行情与市场事实）+ SQLite WAL（配置与业务记录）+ Zstd 块存储（内容寻址大块载荷），托管 Vue 3 前端静态资源，无需安装或运维 PostgreSQL。
+- **时点冻结、杜绝未来函数**：行情时间、入库时间与披露时间严格区分；历史回放与研究复核只读取截止时刻之前可见的数据切片，不用后续数据回填昨日结论。
+- **多派系独立研究**：板块分析支持趋势、筹码、情绪三派独立取证、各自精选 0–2 只并产出介入区间、止损、强压力与反证（允许空选）；支持按原截止时点针对单派重新分析（非纯回放），保留历史归档。
+- **沙箱隔离计算与数值复核**：在支持系统沙箱的 macOS 上，Agent 可在隔离 DuckDB 进程中执行动态 SQL 分析与引用复核（单次上限 8 秒、单分支累计 45 秒、最多 12 次计算、512 MiB 采样 RSS 保护，可通过 `HISTOCK_DISABLE_ISOLATED=1` 关闭）；其他平台自动降级为跳过动态计算工具、保留常规业务工具。
+- **盘中价位追踪与周期研究**：首页驾驶舱聚合四指数分时、市场广度、量能节奏与盘中价位徽章（已入区间 / 越区不追 / 低于区间 / 破止损位）；周期研究结合公开产业数据采集、缺口智能补采、商品主连与期限结构输出量化指标。
+- **本地优先与隐私边界**：API Key 与模型凭据仅保存在本机 `oltp.db`，接口只返回配置状态；服务无内建登录鉴权，默认强制绑定 `127.0.0.1`。
+
+## 功能全景
+
+工作台按三条导航分区组织（明暗双主题切换，遵循 [DESIGN.md](DESIGN.md)）：
+
+### 研究工作区
+
+| 页面 | 路由 | 主要用途 |
 | --- | --- | --- |
-| 盘中与盘后总览 | [首页驾驶舱](http://127.0.0.1:8899/) | 聚合四指数分时、市场全景广度与量能节奏、涨跌停/炸板、板块强弱、重点机会（三派精选）、我的自选、重点消息与商品主连；支持按日期回看历史驾驶舱。 |
-| 今天怎么看 | [大盘结论](http://127.0.0.1:8899/expectation) | 区分盘后预期、盘前调整、盘中剩余时段和盘后复盘。重点指数分别给情景、路径、B 点触发与失效条件，盘中可对照同一时段历史分布。 |
-| 明天等什么 | [板块分析](http://127.0.0.1:8899/sectors) | 趋势、筹码、情绪三派独立研究并横向自对比，各派精选 0–2 只并产出介入区间、止损、强压力与反证（取消跨派主审，不设关注池或每日新增额度）；允许空选。 |
-| 研究企业、自选与周期 | [价值研究](http://127.0.0.1:8899/value)、[自选研究](http://127.0.0.1:8899/watch)、[周期研究](http://127.0.0.1:8899/topics) | 从同业财务、公告、商品价格与期限结构理解 A 股公司的收入、成本、利润和反证。自选列表为当前个人跟踪范围（不维护持仓或关注池）；缺数据不等于没有变化。 |
-| 看市场数据 | [市场结构](http://127.0.0.1:8899/structure)、[期货](http://127.0.0.1:8899/futures)、[市场消息](http://127.0.0.1:8899/news) | 查看行业与概念轮动、涨跌停结构、主力期货与仓单、盘前消息偏向及来源核验状态。 |
-| 查结论来历与控制面 | [执行记录](http://127.0.0.1:8899/task-runs) · [定时任务](http://127.0.0.1:8899/tasks) · [实时任务](http://127.0.0.1:8899/realtime-tasks) · [经验管理](http://127.0.0.1:8899/experiences) · [设置 · Agent](http://127.0.0.1:8899/manage) | 用运行号核对行情时点、适用日、模型、分支回执和数据缺口；管理调度、Agent 绑定及待核/已生效经验。 |
+| 首页驾驶舱 | `/` | 聚合四指数分时、市场广度与量能节奏、涨跌停/炸板、板块强弱、三派精选、我的自选、重点消息与商品主连；支持按日期回看。 |
+| 大盘结论 | `/expectation` | 区分盘后预期、盘前调整、盘中剩余时段与盘后复盘；输出情景、路径、触发与失效条件，支持盘中同槽位分布对照。 |
+| 板块分析 | `/sectors` | 趋势、筹码、情绪三派独立研究并横向对比，产出介入区间、止损与强压力；支持单派按原截止重跑与回执核对。 |
+| 价值研究 | `/value` | 围绕同业财务、定期报告、经营假设与反证做长期研究，支持记录下一披露窗口。 |
+| 自选研究 | `/watch` | 围绕个人自选列表跟踪基本面、公告与价位变化；缺数据显式标注，不当作无变化。 |
+| 周期研究 | `/topics` | 覆盖 12 个周期行业，结合固定产业数据采集、缺口智能补采、商品主连与期限结构跟踪供需与利润传导。 |
 
-例如，盘后先在首页驾驶舱和板块分析查看次日观察区与失效条件；次日盘中结合驾驶舱的实时广度、成交额节奏与盘中价位徽章（已入区间/越区不追/低于区间/破止损位）核对变化。如果高开已越过上沿，不能把昨日计划价当成今日可成交价。盘后复盘只用原判断发布之后的可观察行情。
+### 市场数据
 
-> 持仓/账户、关注池（`/pool`）、买点检查（`/entry`）及旧计划策略模块已下线，对应历史表残留数据在启动迁移 #241 中已清空（表结构仅保留用于历史只读兼容）。
+| 页面 | 路由 | 主要用途 |
+| --- | --- | --- |
+| 市场结构 | `/structure` | 查看行业与概念轮动、涨跌停梯队与市场宽度变化。 |
+| 期货 | `/futures` | 跟踪主力期货合约、品种走势与仓单变化。 |
+| 市场消息 | `/news` | 汇总盘前与盘中消息、影响偏向与来源核验状态。 |
 
-## 系统边界
+### 控制面
 
-- **数据**：行情和基础资料按数据源采集。日线、分时、快照的覆盖并不相同；交易日、行情时间、系统获得数据的时间和报告发布时间各有含义。历史模式与冻结回放不得拿今天的资料补昨天的结论。
-- **执行**：Go 服务负责调度、冻结事实与配置、授权工具、校验回执及发布。模型可按任务补证；相似日、回踩召回、周期硬算和强压力等已有专用计算。当前没有向任务模型开放任意 SQL 或主机脚本执行。盘后复盘、经验提炼仍有独立任务。
-- **生效**：手动试跑、原号续跑和正式定时批次不是一回事。手动试跑不替代正式定时发布，也不发送正式通知。飞书与邮件按订阅投递，任务成功和发送成功分别查验。
-- **模型**：在[模型设置](http://127.0.0.1:8899/manage?tab=settings)配置供应商、协议和凭据，再到 [Agent 管理](http://127.0.0.1:8899/manage)检查每个角色的版本、工具和模型。更换默认模型不会改写已有绑定。连通成功不代表长上下文、工具调用和结构化提交都可靠，先跑一份小任务。
+| 页面 | 路由 | 主要用途 |
+| --- | --- | --- |
+| 定时任务 | `/tasks` | 管理行情同步、目录日历与定时分析任务，区分手动试跑与正式定时批次。 |
+| 实时任务 | `/realtime-tasks` | 查看与控制盘中实时采集与高频跟踪任务。 |
+| 执行记录 | `/task-runs` | 按运行号追溯行情时点、适用日、模型、工具回执、耗时与数据缺口。 |
+| 经验管理 | `/experiences` | 维护待核、生效与已撤回的研究经验。 |
+| 设置 · Agent | `/manage` | 配置 LLM 供应商与默认模型、行情数据源与通知凭据，管理各角色版本、工具权限与模型绑定。 |
 
-## 目录结构
+> 说明：早期的持仓/账户、关注池（`/pool`）与买点检查（`/entry`）模块已下线，当前版本只围绕自选列表与首页驾驶舱开展研究。
 
-| 路径 | 职责 |
-| --- | --- |
-| `backend/cmd/server/` | Go 主服务入口（HTTP API、SPA 静态托管、内置 Cron 调度与 `-check` 预检） |
-| `backend/cmd/migrate-pg/` | 历史 PostgreSQL → DuckDB / SQLite / Zstd 一次性离线迁移工具 |
-| `backend/cmd/verify-parity/` | 接口回归与延迟对照验证工具 |
-| `backend/internal/storage/` | DuckDB 存市场事实，SQLite WAL 存配置与业务记录，Zstd 存内容寻址的大块载荷 |
-| `backend/internal/executor/` | 大盘、板块、价值、周期、自选与复盘等领域任务，管理冻结输入、证据与发布 |
-| `backend/internal/indicators/` | 向量化技术指标（MA / MACD / RSI14）与五维股性现算引擎 |
-| `backend/internal/api/` | `market`、`workbench`、`ops` 全部领域 HTTP 路由 |
-| `backend/internal/datasource/` | 扶摇 / 金十行情与消息采集 |
-| `backend/internal/llm/` | 精简 Agent Tool Loop 与 OpenAI / Anthropic 兼容客户端 |
-| `backend/internal/scheduler/` | 定时任务排程、单飞执行与飞书 / 邮件通知 |
-| `web/` | Vue 3 + Vite + TypeScript 工作台前端（开发构建到 `web/dist/`，正式发布到 `backend/public/app/`） |
-| `scripts/` | 8899 预检、构建、热切换与监视脚本（`workbench-8899.sh`） |
-| `docs/` | 产品需求、策略口径与运维说明 |
-| `specs/` | Specz 工程账本与设计评审 |
+## 系统架构
 
-运行时唯一事实源是 `backend/data/`。外部维护工具从[本机只读接口](docs/agent-data-guide.md)核查，不直接打开正在使用的数据库。业务变更经领域服务完成。
+```mermaid
+flowchart TB
+  subgraph Client["浏览器 / 本地只读客户端"]
+    UI["Vue 3 + TypeScript SPA<br/>(ECharts 6 · Reka UI · Tailwind 4)"]
+    Guide["本机 Agent 只读查询<br/>(/api/workbench · /api/agent)"]
+  end
 
-## 本机启动
+  subgraph Server["hi-stock-server (Go 1.26 单二进制 · 127.0.0.1:8899)"]
+    API["HTTP API & 静态托管"]
+    Sched["内置调度器 & 通知<br/>(飞书 / 邮件)"]
+    Exec["领域执行器<br/>(大盘 · 板块 · 价值 · 自选 · 周期 · 复盘)"]
+    Loop["LLM Agent Tool Loop<br/>(OpenAI / Anthropic 兼容协议)"]
+    Ind["技术指标与周期计算引擎"]
+    Sandbox["隔离 SQL 计算沙箱<br/>(macOS · 8s/次 · 45s/派 · 512 MiB)"]
+  end
 
-需要 Go 1.26+（含 C 编译器，因 `duckdb-go` 使用 CGO）和 Node.js 22+（用于构建前端）。无需安装或运行 PostgreSQL。所有命令在仓库根目录执行：
+  subgraph Store["运行时数据目录 backend/data/"]
+    Duck["market.duckdb<br/>(行情 · 板块 · 期货 · 财务 · 估值)"]
+    SQLite["oltp.db (SQLite WAL)<br/>(任务 · Agent · 凭据 · 研究记录)"]
+    Blobs["blobs/ (Zstd)<br/>(内容寻址大块载荷)"]
+  end
+
+  Ext["外部数据源 & 模型网关<br/>(扶摇 / 金十 / 自定义 LLM)"]
+
+  UI --> API
+  Guide --> API
+  API --> Exec
+  API --> Store
+  Sched --> Exec
+  Exec --> Loop
+  Exec --> Ind
+  Loop --> Sandbox
+  Exec --> Store
+  Exec --> Ext
+  Loop --> Ext
+```
+
+## 快速开始
+
+### 环境要求
+
+- Go 1.26+ 与 C 编译器（`duckdb-go` 依赖 CGO；macOS 需 Xcode Command Line Tools，Linux 需 `gcc` 或 `clang`）
+- Node.js 22+ 与 npm（用于构建前端静态资源）
+- 无需安装或运行 PostgreSQL
+
+### 本机启动
 
 ```bash
+git clone https://github.com/Y2138/hi-stock.git
+cd hi-stock
 npm ci
 npm start
 ```
 
-访问[工作台](http://127.0.0.1:8899/)。首次在空数据目录启动时会自动初始化 `backend/data/` 下的 `market.duckdb`、`oltp.db` 和 `blobs/`。模型与行情凭据在工作台设置页维护并保存在 `oltp.db` 中。首次建库不等于同步市场数据，见下面的初始化步骤。
+打开 `http://127.0.0.1:8899/`：
+
+1. 首次在空数据目录启动时，服务会自动初始化 `backend/data/` 下的 `market.duckdb`、`oltp.db` 与 `blobs/`。
+2. 前往「设置 · Agent」（`/manage`）配置 LLM 供应商/默认模型以及扶摇行情 API Key。凭据仅写入本机 `oltp.db`，不进入仓库配置。
+3. 克隆代码不包含模型配置、提示词版本、任务绑定或历史研究数据；建库不等于已同步行情，请继续执行下面的初始化步骤。
 
 ### 新机器初始化与中断续跑
 
-无需复制他人的数据目录、账号或密钥。首次启动使用不存在或完全空的目录；若只有单库文件、残留 WAL 或不明内容，先核实路径和备份，**不要删除原库重试**。`-check` 保持只读。以下命令在仓库根目录串行运行，只连接本机 8899，不会开启全量调度。
+首次启动使用不存在或完全空的目录；如果目录中已有单库文件、残留 WAL 或不明内容，请先核实路径与备份，不要直接删除原库重试。`-check` 始终保持只读。
+
+以下命令在仓库根目录串行运行，只连接本机 8899，不会开启全量定时调度：
 
 ```bash
-npm run data:init                     # 默认只读：检查凭据状态、目录、行情、财报进度
-# 在设置页配置自己的扶摇凭据后：
-npm run data:init -- catalog          # 缺任务时注册基础定义；目录或日历为空时触发并等待同步
-# 设置本机业务默认模型后：
-npm run data:init -- agents           # 创建缺少的预置身份，检查可用性和任务绑定，不代替人工启用
-npm run data:init -- history 1        # 先跑一批，最多5只，每只最多16期
-npm run data:init -- history 10       # 核实配额后续跑10批；一次最多100批，Ctrl+C 后先查进度
-npm run data:init -- reports 2026-10-19 # 替换为目标自然日，仅定期报告目录，非全部公告
-npm run data:init -- daily 2026-10-19   # 该日未匹配的定期报告最多5只，按需重复
+npm run data:init                       # 默认只读：检查凭据状态、目录、行情与财报进度
+# 在设置页配置扶摇凭据后：
+npm run data:init -- catalog            # 注册基础任务；目录或交易日历为空时触发并等待同步
+# 在设置页配置默认模型后：
+npm run data:init -- agents             # 创建缺少的预置 Agent 身份，检查可用性与任务绑定
+npm run data:init -- history 1          # 财报历史初始化：先跑 1 批（最多 5 只，每只最多 16 期）
+npm run data:init -- history 10         # 核实配额后续跑 10 批（单次上限 100 批，可 Ctrl+C 中断续跑）
+npm run data:init -- reports 2026-10-19 # 同步指定自然日的定期报告目录（非全部公告）
+npm run data:init -- daily 2026-10-19   # 补齐该日未匹配的定期报告（每次最多 5 只，可重复执行）
 ```
 
-`history_after` 来自服务端初始化回执，不是终端文件；定向修复不会推进游标。限流、授权或整股请求失败时暂停且不越过失败批；单期缺项可能推进游标，按回执 `gaps` 定向修复。`remaining_to_scan=0` 仅表示本次目录顺序已扫完，不代表新股已有16期或以后新增的低代码股票已补齐。对比 `stocks_with_16_periods` 和缺口回执。命令不代替行情、板块成分或模型配置：在工作台任务页按需运行「板块成分」及最近已收盘交易日的「股票/指数/板块日线与 30 分钟线」，核查数据覆盖后再启用所需调度和配置 Agent。无需用本机数据库作为 Git 资产。
-
-`agents` 复用工作台预置入口。新建便宜与预期派、企业质量派、A 股价值派时同时写入各自的 1.2.2 板块研究流程；用预置键匹配，不依赖另一台机器的 ID。现有身份不强制迁移，不覆盖自定义任务正文。若曾在没有模型时创建身份，请在 Agent 页检查模型版本。`present` 表示已创建，`ready` 表示可运行，`bound` 表示已绑定对应任务（未拆分时查板块，拆分后价值派查独立价值研究）。此命令不会自动拆分或复制其他机器的个人配置、经验、模型凭据或历史报告。
-
-## 开发验证
-
-首次验收建议按「设置凭据 → 目录和交易日历 → 行情与板块成分 → 检查 Agent 绑定 → 手动分析 → 查看回执」进行。若没有候选，先区分确实空选、行情不足、分支失败和主审未完成。模型网关在本机时，定时任务运行期间也要保证网关在线。
-
-```bash
-npm run backend:test     # Go 全量单元测试（-race）
-npm run typecheck        # 前端 vue-tsc 类型检查
-npm run web:build        # 前端验收构建（输出到 web/dist/，不覆盖线上静态目录）
-npm test                 # 前端 Vitest 单元测试
-```
-
-测试与业务代码同目录维护（Go 为 `*_test.go`，前端为 `*.test.ts`）。真实业务验收统一通过 `http://127.0.0.1:8899/` 正常入口及 `backend/data/` 执行。
-
-### 2.0 研究基线（M0，仅本机诊断）
-
-`POST /api/ops/research/audit?through=运行号&limit=10` 从指定原号向前检查至多 10 次影子委托，按本地冻结证据复算结论段数值，不请求模型。失败、旧版未绑定、资料不可用、超预算和复算失败均保留在分母中。`verified_numeric` 不等于整份报告合格。
-
-`GET /api/ops/research/industry/{行业代码}?at=带时区的截止时间` 仅从本地保留批次重建最近可核行业成分。`last_observed` 不是对采集后至查询时间之间无变动的保证；缺身份、批次冲突或人数不符时不返回成员，不拿今天名单填补历史。
-
-本机[交接检查点预览](http://127.0.0.1:8899/api/ops/research/checkpoint)包含全部任务定义（含管理页隐藏项）、阻塞依赖、版本引用及待核清单。向同一路径 POST `{"digest":"预览返回的指纹"}` 可在无在途任务、核验已追平、指纹一致时追加记录；GET 带 `?digest=` 回看旧版并比对当前状态。只作审计，不保存密钥或经验正文，不是可恢复全库的备份，不改变正式发布权。
-
-独立影子研究每轮调用前均检查启用角色、版本、实际路由和最近一次诊断，至少达到 `research` 级别。未测、过期、只有基础阅读能力、配置变化或执行中评测版本改变时停止，不转发给其他模型。`shadow_allowed` 仅代表模型具备试验能力，不授予正式发布权；诊断到期后使用原配置重新执行含 `challenge` 的完整评测，历史报告仍可只读回看。
-
-`baseline` 的 `by_task` 保留任务全量概览，`by_arm` 另按任务、时段、正式/非正式或影子派别分组，含失败、部分成功、缺计量与耗时 P95。盘中 `comparisons` 的 `original_usage`、`shadow_usage` 分列原报告与独立重判用量。任一调用缺失的计量项不汇总成完整值，未计价不等于免费。两侧输出范围不同，不据此推算整份报告的节省比例。
-
-`-check` 和准入检查中的 `isolated_compute` 来自真实隔离进程的合成表计算，不打开第二个生产 DuckDB。影子研究和多步模型诊断会在调用模型前先做该检查；失败时不切换到生产连接。子进程设 DuckDB 256 MiB、Go 软目标 160 MiB，父进程每 10 ms 采样常驻内存，超过 512 MiB 或连续无法计量时终止本次计算。此为采样保护，不是内核硬限额。禁用动态计算时不影响原业务工具。
-
-切换前查看[只读准入检查](http://127.0.0.1:8899/api/ops/research/readiness)。按当前启用角色的最新模型版本检查诊断记录、题集、路由配置时刻和有效期；列出核验水位、在途任务、未入账数量、影子业务写入异常、缺清单及旧排程。`distinct_dates` 是当前分组的适用日数，不得跨分组相加当独立样本。此接口不调用模型，不切换发布者。未实现正式交接和盲评验收前固定拒绝切换，诊断通过不能代替正式授权。
-
-在 8899 的 `/api/ops/research` 下使用以下维护接口。它们不注册为任务工具，不开放模型 SQL，不改变排程、正式发布权限或经验。
-
-- `GET /catalog`：逻辑数据集、可比性及最近 60 个已知开市日的日线与 30 分钟线覆盖。可传 `at`（带时区的 RFC3339，`+` 编码为 `%2B`），同时限定行情与入库时点。仅统计当前仍保留的版本，不是原快照；`complete_days` 是完整标的日数，不能把不同渠道或复权组相加当去重标的数。
-- `GET /baseline?through=295&limit=30`：按运行号上界取分析任务，可按 `code` 限定，最多 100 次。显示冻结引用、回执版本、按模型的调用账及按任务的实际耗时 P95（含失败，有耗时才计入）。上界不冻结在途记录及当前待审数；`metrics` 为空表示缺调用账，非零成本结论。费用未报告为 null，缺计量时 Token 仅为已知部分。并行调用耗时不可当墙钟时间。
-- `GET /suite`：合成题集。`POST /score` 离线评分，不落库、不调用模型；输入格式见 [EvalRequest](backend/internal/research/eval.go)，同题集对照只认可匹配指纹，来源自报。
-- `POST /evaluations`：明确传入 `model_id`（数字）和当前 `suite_hash`，将固定合成题发给已启用的指定模型，**会产生模型用量**。三轮各一次批量提交，不重试、不降级，供应商出错即停止。`GET /evaluations/{id}` 读取存档题集、调用耗时、用量、评分及失败定位，不保存模型原文。按批计时，不推算单题延迟；30 天为诊断复测提示，不能据此自动获得发布资格。
-
-在评测请求中另传 `challenge: true`，基础评测通过后增加三轮多步诊断（最多再调用 9 次）。用合成表实际执行模型生成的 SQL，模拟量纲更正，再以独立上下文核对引用和总额。`reading`、`research`、`review` 仅表示本题集达到的能力，不表示通过正式发布准入，更不代表不同模型独立验证。未通过基础题为 `unqualified`。
-
-### 趋势影子研究（M1）
-
-已具备行情与板块权限的三派可通过 `query_board_bars` 按完整行业或概念代码获取最近可核成分的前复权日线。仅用于固定名单事后观察，不代表各历史日真实成分，不登记未来预测。名单缺失时不会自动扩大到全市场；同资料追问仍只使用原始切片。
-
-可用 `HISTOCK_DISABLE_MARKET_SHADOW=1`、`HISTOCK_DISABLE_TREND_SHADOW=1`、`HISTOCK_DISABLE_CHIP_SHADOW=1`、`HISTOCK_DISABLE_RELAY_SHADOW=1` 分别暂停大盘（含盘中独立重判）、趋势、筹码、接力的新影子委托。随服务启动生效，移除对应变量或设为 `0` 恢复；非空无效值按暂停处理。历史阅读、纯计算复算和其他方向不受单项暂停影响。总开关 `HISTOCK_DISABLE_ISOLATED=1` 同时禁用复算。通过准入检查的 `shadow_modes` 查看方向开关；该值不代替模型资格与隔离运行检查。
-
-新影子报告的结论段用具体结果行列绑定数值，服务核对并替换占位符。点「复算引用数值」会用原切片重新执行所引用的计算及其依赖，不调用模型。仅核对数值和计算链，不自动证明文字解释、单位、因果或交易判断正确；旧记录不补造引用。
-
-在可复用的历史委托中选择「用同一批资料追问」，输入另一问题后提交，会重新调用原角色当前已核的同版本模型，生成新号。仅加载原始冻结输入，旧结论、旧计算结果和新行情不进入模型；不得跨角色、跨版本、嵌套追问或登记新预测。原号与新号的资料截止相同，但这不等于独立模型盲评。旧大盘正式判断的[交接盘点](http://127.0.0.1:8899/api/ops/research/handover)按运行号、对象和适用日核对，旧版缺失的时点不由文本补造。
-
-通过板块触发入口的 `chip_shadow`、`relay_shadow` 也可以分别委托筹码短线和情绪接力影子研究。每次只运行该派原绑定身份，结果与趋势派及正式研究隔离。短线派只从可见量价研究交易分歧，不代表真实持仓分布；接力派可查看最近 1–20 个开市日已入库的涨跌停和炸板事件，开板次数缺失不补零。两者均只读隔离，不登记趋势预测。
-
-收盘后在当日通过 `POST /api/workbench/analysis/sector/trigger` 传 `{"mode":"trend_shadow","question":"近期普跌后的修复日，抗跌股跟随情况如何？"}`。仅用原绑定趋势派及其模型，产生真实调用和运行号，不走正式板块发布、通知或经验写入。结论是只读研究观察。可通过 `GET /api/ops/research/shadow/{运行号}` 查计算清单，向 `POST /api/ops/research/shadow/{运行号}/replay/{计算句柄}` 发空请求，按冻结输入重算单步并核对引擎版本与结果哈希；不是用最新行情重跑研究。
-
-首期仅支持具备系统沙箱的 macOS，其他环境保留原工具。`HISTOCK_DISABLE_ISOLATED=1` 启动时禁用隔离计算。模型只能访问已授权日线、30 分钟线和本轮中间表。每轮取数和计算共 12 次、累计 45 秒、单步 8 秒，单次预览不超过 30 行。无完整版本或时序不明不支持历史盲测；不把影子结果视为已通过正式准入。
-
-### 事件核验（M2 观察模式）
-
-[正式大盘预测质量](http://127.0.0.1:8899/api/ops/research/quality)从交接盘点核对后的判断计算。相同适用日、时段、指数只认首个原号，不能挑重跑高分；按角色版本和模型分别列出上涨概率 Brier 误差（越小越好）、方向准确率、平均绝对误差、区间覆盖率和平均宽度。各指数和盘前盘后不是独立交易日，成熟日数另列。缺资料与待核不填零，不纳入均值。
-
-本机[盘中重判对照](http://127.0.0.1:8899/api/ops/research/comparisons)列出所有盘中重判尝试，比较原时点收盘预测和重判的绝对误差。`improvement_pp` 为原误差减去重判误差，负值代表变差。只标记当日首次、收盘前完成且有可验证结果的非历史对照为 `eligible`；该标记不授予正式发布权。同截止不一定同信息量，不能代替独立盲评。
-
-在[周期研究](http://127.0.0.1:8899/topics)打开标的详情，可对照前一可见研究日的结论、推荐度与模型版本。缺历史价格就标不可核，不用最新行情代替。历史已归档的板块观察区核验（`entry_range`）仅针对关注池下线前的旧记录保留回放逻辑，新运行不再产生入池记录。自选研究只有当前获财务授权且有同股证据的分支可登记未来报告窗口；重试不新增承诺、不读取最新经验。
-
-大盘盘中版本展开对账后，可点「独立重判上证」。这会调用 1 位现有 Agent 并生成独立影子运行。服务选择同日相邻、角色版本和模型相同、前一次已完成的两个时点，只提供前一次预测和两次可比指数行情；不提供后一次答案、当前库查询或后续收盘数据。收盘后属于历史重判，不替代当时预测，也不计入学习成绩。
-
-在[大盘结论](http://127.0.0.1:8899/expectation)选择有冻结记录的盘中运行，展开「盘中判断回看」可按指数比较前次及本次的收盘点预测，并查看发布后的完整 30 分钟段、下探和收盘区间。时间按北京时间，段内高低先后未知；价位经过不表示交易条件成立。回看按原运行号读取，不启动模型、不改变历史评分。影子委托仅在执行记录和只读维护接口回看，不混入正式大盘、板块时间线。
-
-价值研究的财务授权分支可对 `watch` 公司登记下一季度末定期报告的披露观察窗口，必须有同股核心证据和明确的未来期限。仅在分支完成后保存，不从复核日期或历史正文推测。可通过维护接口 `GET /api/ops/research/outcomes` 按观察截止日查看；「已见首发」只表示定期报告目录可核，不代表经营假设成立。手动试跑保持只读，不修改正式结果。
-
-本机 `GET /api/ops/research/outcomes` 显示核验进度和最近判断；可传 `run_id` 查看某次研究的承诺与修订，`revisions` 从新到旧。服务启动及收到任务终态事件时核对已发布的结构化大盘预测和趋势影子中明确登记的条件判断，不读取历史散文推断预测，不调用模型或发送通知。仅有完整冻结基准、发布时间早于适用日开盘的正式盘前和盘后预测参与大盘核对。同日同指数不同版本不是独立样本。
-
-大盘方向和区间同时成立为 `supported`，同时失误为 `refuted`，仅一项成立为 `mixed`。趋势影子可声明下一开市日指数涨幅严格超过阈值时个股跑赢或跑输；未触发 `not_triggered`、未到期 `pending`、缺数 `unknown` 均不计命中。数据修订追加版本，不重写原报告。`HISTOCK_DISABLE_OBSERVE=1` 启动时暂停后台核验，恢复后重扫。当前不改变正式选股或经验权重，不替代旧复盘排程。
-
-### 案例与对照验证（M2 影子模式）
-
-具有记忆权限的大盘盘后影子委托调用 `find_cases` 时，仅在同指数、同角色版本、同模型、已完成双窗验证且条件匹配时附带 `validated_reference` 数值参考。原判断截止后才晋级的经验、已撤回或已漂移的版本、核验积压时均不提供。`HISTOCK_DISABLE_LESSON_HINTS=1` 可单独暂停此参考，不影响案例与原报告回看。不会改正式预测或正式记忆。
-
-维护时可查 `GET /api/ops/research/case-links?run_id=运行号` 或 `?claim_id=原判断编号`。仅从已完成的影子报告索引实际案例取舍。`current` 表示所引用核验版仍是当前版，`revised` 表示已有后续修订，`unavailable` 表示来源无法核实；引用次数不是准确率。
-
-经验试验可通过 `GET /api/ops/research/trials` 查看（状态与原因保留版本记录），首次启用时只登记当时可核的状态。试验来源发生修订时自动暂停，原数值恢复也不会自行启用；撤回试验保留历史，本版本不再恢复，不改正式判断或原有经验库。
-
-大盘影子可以从同指数至少两个已核日期（含反例）提出一条可撤回的校准假设：在原上涨概率、点预测或区间宽度落入指定区间时，对未来概率进行不超过 15 个百分点的影子调整。服务按原角色和模型版本校验，冻结来源与试验窗口。每个作用域只登记首个方法，重复提案不会替换旧方法。只有后续满足条件且开盘前锁定的配对进入统计；来源修订会暂停试验。假设正文仅作记录，不作为程序执行，也不改变正式报告。
-
-大盘影子使用 `POST /api/workbench/analysis/market/trigger`，请求示例 `{"mode":"market_shadow","question":"上证综指近期日线和历史反例是否足以修正盘后预期？"}`。仅当日收盘后、原大盘绑定角色具备行情与大盘提交资格时可执行。只查不复权指数行情，不能访问趋势个股切片。模型可以自主选择 `find_cases`；如有可核案例，须逐一说明采用、拒绝或暂缓的理由和影响。原号影子清单保留选集、当时可见的核验版本和取舍。不改正式预测，不作为新预测计分，仍按原模型计量。
-
-- `GET /api/ops/research/cases/{claim_id}` 按同指数、同阶段、早于原截止的预测查找相似案例。仅用预测点位涨幅、上涨概率、区间宽度锁定最近邻，每适用日只选首版，再查核验结果。可传 `at` 回放当时已登记的结果；`not_visible` 不代表预测错误。只比较预测特征，不表示市场走势一定相似，跨模型版本另标。
-- `GET /api/ops/research/trials` 查看独立验证。首期用方向概率错误提出一项固定假设：向 50% 收缩一半。按指数、阶段、模型及角色版本隔离，计划锁定后次日开始两个连续 35 自然日窗口，后一窗留出。每个目标日最多一对，开盘后不补登。至少 20 个独立事件，两窗 Brier 损失均降低、方向误判率不增加且配对改善的近似 95% 区间下界大于零，才标统计验证通过。历史错误仅作来源，来源修订暂停引用。验证结果不直接改变正式预测。
-- `GET /api/ops/research/disclosure?code=002714.SZ&period=2026-09-30&start=2026-10-01T00:00:00Z&end=2026-10-31` 只读回顾定期报告目录，可传 `at` 限制可见资料。更正不代替首发，目录不证明正文，缺记录不能断言未披露。查询不会登记预测。
+- 断点游标由服务端初始化回执持久化维护，定向修复不会推进游标。遇到限流、授权异常或整股失败时脚本会暂停，不越过失败批；单期缺项按回执 `gaps` 定向补齐。
+- `remaining_to_scan=0` 仅代表当前目录顺序扫完，不代表新股已有完整 16 期财报；请结合 `stocks_with_16_periods` 与缺口回执判断覆盖率。
+- `agents` 只补建缺少的预置身份，不覆盖自定义任务正文或个人绑定；模型连通后请先手动试跑小任务，确认长上下文、工具调用和结构化提交正常。
+- 该脚本不替代行情和板块成分同步：请在「定时任务」（`/tasks`）按需运行「板块成分」及最近已收盘交易日的日线与 30 分钟线，再开启需要的调度。
 
 ## 部署与运维
 
@@ -176,52 +153,93 @@ npm test                 # 前端 Vitest 单元测试
 
 | 命令 | 用途 |
 | --- | --- |
-| `npm start` | 全量编译前后端、预检并平滑重启 8899；**若有在途任务（`running`/`prechecking`）默认阻止重启**，避免误杀 |
-| `npm run reload:web` | **仅热更新前端静态产物**（不重启 Go 进程，零停机、不中断在途任务） |
-| `npm run reload:wait` | 全量编译后，等待所有在途任务自然结束再自动重启 8899 |
-| `npm run reload:force` | 强制中断在途任务并立即重启 8899（仅紧急排查时使用） |
+| `npm start` | 编译前后端、执行 `-check` 预检并平滑重启 8899；检测到在途任务（`running`/`prechecking`）时默认阻止重启 |
+| `npm run reload:web` | 仅热更新前端静态产物（零停机、不中断在途任务） |
+| `npm run reload:wait` | 编译后等待所有在途任务自然结束，再自动重启 8899 |
+| `npm run reload:force` | 强制中断在途任务并立即重启 8899（仅紧急排查使用） |
 | `npm run workbench:status` | 查看监听 PID、健康状态、引擎版本、静态产物与数据体积 |
 | `npm run workbench:preflight` | 只读预检数据目录与前端产物（不启动服务） |
-| `npm run workbench:watch` | 监听 `backend/` 与 `web/src/` 变化并自动热更新 |
+| `npm run workbench:watch` | 监听 `backend/` 与 `web/src/` 变更并自动热更新 |
 
-`npm start` 由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动：先编译新二进制与候选前端并执行只读预检，在停旧进程前会检查 8899 是否存在 `running` / `prechecking` 任务；改前端样式或页面时优先使用 `npm run reload:web`，改后端且有任务在跑时使用 `npm run reload:wait`。运行日志与上一份前端产物备份保存在 `.build/workbench-8899/`。详见[启动预检](docs/archive/baseline-5c652c8/ops/工作台启动预检.md)与[配置与运行口径](docs/archive/baseline-5c652c8/ops/配置与运行口径.md)。
+以上脚本由 [workbench-8899.sh](scripts/workbench-8899.sh) 驱动，可通过环境变量 `HISTOCK_DATA_DIR` 指定数据目录；运行日志与上一份前端产物备份位于 `.build/workbench-8899/`。
 
-### 独立单二进制部署（无源码 / 无 Node 运行时）
+### 独立单二进制部署
 
-Go 单二进制提供 API、定时调度和 Vue 3 静态资源托管。运行期不依赖 Node.js、Go 工具链或外部数据库，静态资源和数据目录独立于二进制。详细步骤见[部署手册](DEPLOY.md)。
+运行期不依赖 Node.js、Go 工具链或外部数据库：
 
 1. 编译产物：`npm run web:build:prod && npm run backend:build`
-2. 复制同架构的 `backend/bin/hi-stock-server` 和 `backend/public/app/`。新实例使用空数据目录；迁入已有数据时使用停服后取得的成套备份，不复制在线库文件。
-3. 直接运行（可交由 `launchd` / `systemd` 托管）：
-   ```bash
-   ./hi-stock-server \
-     -addr 127.0.0.1:8899 \
-     -data /path/to/data \
-     -static /path/to/app \
-     -cron=true
-   ```
+2. 复制同架构的 `backend/bin/hi-stock-server` 与 `backend/public/app/` 到目标机器。
+3. 预检并启动（可交由 `launchd` / `systemd` 托管）：
 
-### 容器部署
+```bash
+./hi-stock-server -check -data /path/to/data -static /path/to/app
+./hi-stock-server -addr 127.0.0.1:8899 -data /path/to/data -static /path/to/app -cron=true
+```
 
-单容器内置 Go 二进制与前端静态产物，通过卷挂载本机 `./backend/data:/app/data`，不依赖外部数据库容器；宿主端口强制绑定 `127.0.0.1:8899`。同一时间只运行宿主机进程或容器之一（DuckDB 单写进程限制）。
+完整参数、环境变量与只读模式见 [DEPLOY.md](DEPLOY.md)。
+
+### Docker Compose 单容器部署
+
+单容器内置 Go 二进制与前端静态资源，挂载 `./backend/data:/app/data`，宿主端口绑定 `127.0.0.1:8899`：
 
 ```bash
 docker compose build app
 docker compose up -d app
 ```
 
-### 数据迁移与备份
+> 因 DuckDB 单写进程锁限制，同一时间只能运行宿主机进程或容器之一，不要同时指向同一份数据目录。
 
-- 历史 PostgreSQL 迁入：如需从旧 `stock` 库一次性只读导出，可执行：
+### 备份、迁移与安全边界
+
+- **冷备份与还原**：先停服务，成套备份 `backend/data/` 三件套（`market.duckdb`、`oltp.db`、`blobs/`）：
   ```bash
-  cd backend && go build -o bin/migrate-pg ./cmd/migrate-pg
-  ./bin/migrate-pg -env ../.env.local -out ./data -skip-bench
+  scripts/duckdb-snapshot.sh backup          # 停服后打包到 private-backups/duckdb-snapshots/
+  scripts/duckdb-snapshot.sh verify <包路径>  # 校验 sha256 与三件套完整性
+  scripts/duckdb-snapshot.sh restore <包路径> # 还原（会覆盖现有数据，操作前需确认）
   ```
-- 冷备份与迁移：先停服务，将整个 `backend/data/`（`market.duckdb`、`oltp.db`、`blobs/` 必须成套保存）打包备份；热备份可通过系统内置卷快照接口触发。也可用脚本完成打包、校验与还原：
-  ```bash
-  scripts/duckdb-snapshot.sh backup                      # 停服后打包到 private-backups/duckdb-snapshots/
-  scripts/duckdb-snapshot.sh verify <包路径>              # 校验 sha256 与三件套完整性
-  scripts/duckdb-snapshot.sh restore <包路径>             # 还原（覆盖，需确认）
-  ```
-- 反向迁移：仓库只提供 PG → DuckDB 单向工具，没有 DuckDB 写回 PG 的程序。pg 历史现场保留在 `private-backups/唯一备份/`，DuckDB 反向迁移以 `backend/data/` 整包为源。完整口径见[反向迁移与备份](docs/archive/baseline-5c652c8/ops/反向迁移与备份.md)。
-- 安全与 Git 边界：服务无认证，宿主机默认强制仅允许监听 `127.0.0.1`。不要把 `.env.local`、`backend/data/`、`backend/bin/`、`backend/public/app/`、私有备份或运行日志提交到 Git。详见[维护规范](AGENTS.md)。
+- **历史 PostgreSQL 单向迁移**：仓库仅保留 `backend/cmd/migrate-pg` 一次性只读导出工具，不支持从 DuckDB 写回 PostgreSQL。
+- **只读检查**：服务运行期间不要直接用 `duckdb` CLI 打开 `market.duckdb`；请使用 `./backend/bin/hi-stock-server -check` 或通过 8899 只读接口读取（见 [docs/agent-data-guide.md](docs/agent-data-guide.md)）。
+- **安全与 Git 边界**：服务无登录鉴权，默认仅监听 `127.0.0.1`。不要将 `.env.local`、`backend/data/`、`backend/bin/`、`backend/public/app/`、`web/dist/`、日志或私有备份提交到 Git。
+
+## 项目结构与开发
+
+| 路径 | 职责 |
+| --- | --- |
+| `backend/cmd/server/` | Go 主服务入口（HTTP API、SPA 静态托管、内置调度与 `-check` 预检） |
+| `backend/cmd/migrate-pg/` | 历史 PostgreSQL → DuckDB / SQLite / Zstd 一次性迁移工具 |
+| `backend/cmd/verify-parity/` | 接口回归与延迟对照工具 |
+| `backend/internal/storage/` | DuckDB、SQLite WAL、Zstd 块存储与 Schema 初始化 |
+| `backend/internal/executor/` | 大盘、板块、价值、自选、周期与复盘等领域执行器 |
+| `backend/internal/research/` | 隔离 SQL 计算沙箱、引用复核、评测与研究基线工具 |
+| `backend/internal/indicators/` | 向量化技术指标与周期量化计算引擎 |
+| `backend/internal/api/` | `market`、`workbench`、`ops` 领域 HTTP 路由 |
+| `backend/internal/datasource/` | 扶摇 / 金十等行情与消息数据源采集 |
+| `backend/internal/llm/` | 精简 Agent Tool Loop 与 OpenAI / Anthropic 兼容客户端 |
+| `backend/internal/scheduler/` | 定时任务排程、单飞执行与飞书 / 邮件通知 |
+| `backend/internal/httpserver/` | JSON / 错误响应封装与 SPA 静态托管 |
+| `web/` | Vue 3 + Vite + TypeScript 工作台前端（开发构建至 `web/dist/`，正式发布至 `backend/public/app/`） |
+| `scripts/` | 8899 构建热切换（`workbench-8899.sh`）、初始化（`data-init.mjs`）与备份脚本（`duckdb-snapshot.sh`） |
+| `docs/` | 产品 PRD、Agent 数据访问指南与基线归档 |
+| `specs/` | Specz 工程账本与评审说明 |
+
+常用开发与验证命令：
+
+```bash
+npm run backend:test   # Go 全量单元测试（-race）
+npm run typecheck      # 前端 vue-tsc 类型检查
+npm test               # 前端 Vitest 单元测试
+npm run web:build      # 前端验收构建（输出到 web/dist/，不覆盖线上目录）
+```
+
+## 相关文档
+
+- [DESIGN.md](DESIGN.md) — 跨页 UI 规范与明暗双主题契约
+- [DEPLOY.md](DEPLOY.md) — 独立部署、参数、环境变量与排障手册
+- [docs/README.md](docs/README.md) — 文档总入口（含基线历史归档）
+- [docs/product/README.md](docs/product/README.md) — 2.0 自主研究与持续纠偏系统 PRD
+- [docs/agent-data-guide.md](docs/agent-data-guide.md) — 本机 Agent 只读数据访问指南
+- [AGENTS.md](AGENTS.md) — 仓库维护规范与开发边界
+
+## 免责声明
+
+本项目仅供个人学习、技术交流与投资研究辅助使用，不构成任何投资建议、收益承诺或证券交易指令。市场有风险，决策须独立判断并自担风险；使用远端模型或通知渠道时，请注意对应研究材料的外发范围与数据合规要求。
